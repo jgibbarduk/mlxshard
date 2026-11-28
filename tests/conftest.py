@@ -33,6 +33,17 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if SRC.is_dir() and str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+#: Also exported, not just inserted: two tests spawn `sys.executable -c "import
+#: mlxshard..."` in a *child* process, which does not inherit sys.path. They
+#: passed in a checkout where the package happened to be installed and failed in
+#: a clean clone — the one environment a contributor starts from.
+if SRC.is_dir():
+    existing = os.environ.get("PYTHONPATH", "")
+    if str(SRC) not in existing.split(os.pathsep):
+        os.environ["PYTHONPATH"] = (
+            str(SRC) if not existing else f"{SRC}{os.pathsep}{existing}"
+        )
+
 #: Set before mlxshard is imported, so `config.REGISTRY` is built from it.
 _REGISTRY = Path(tempfile.mkdtemp(prefix="mlxshard-tests-")) / "registry.json"
 os.environ.setdefault("MLX_REGISTRY", str(_REGISTRY))
