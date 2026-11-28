@@ -113,6 +113,7 @@ class TestStartUsesTheContext:
 
         cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
         seen = []
+        monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
         monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)
         monkeypatch.setattr(pair, "_await_listener", lambda port, **kw: True)
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)

@@ -20,6 +20,10 @@ def glm(monkeypatch):
     monkeypatch.setattr(model_ops, "_weights_bytes", lambda path: int(15.70 * GIB))
     monkeypatch.setattr(model_ops, "peer_working_set", lambda shell=None: int(11.84 * GIB))
     monkeypatch.setattr(model_ops, "_layer_count", lambda path: 47, raising=False)
+    # This Mac's ceiling is a probe too, and the whole point of the fixture is
+    # that no probe runs. Left unstubbed it reads 0 anywhere MLX is absent (CI)
+    # and the gate fails for a missing library rather than for the split.
+    monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * GIB))
     return "/models/GLM-4.7-Flash-4bit"
 
 
@@ -42,6 +46,7 @@ class TestCapacityBoundaries:
         """
         monkeypatch.setattr(model_ops, "_weights_bytes", lambda path: int(20.0 * GIB))
         monkeypatch.setattr(model_ops, "peer_working_set", lambda shell=None: int(11.84 * GIB))
+        monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * GIB))
         monkeypatch.setattr(model_ops, "_layer_count", lambda path: 47, raising=False)
         assert model_ops._gate_memory("/m", mode="shard") is False
 
@@ -49,6 +54,7 @@ class TestCapacityBoundaries:
         """A tiny peer cannot help however the layers are divided."""
         monkeypatch.setattr(model_ops, "_weights_bytes", lambda path: int(40.0 * GIB))
         monkeypatch.setattr(model_ops, "peer_working_set", lambda shell=None: int(4.0 * GIB))
+        monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * GIB))
         monkeypatch.setattr(model_ops, "_layer_count", lambda path: 47, raising=False)
         assert model_ops._gate_memory("/m", mode="shard") is False
 
@@ -56,6 +62,7 @@ class TestCapacityBoundaries:
         """Can't count the layers? Then the old conservative rule applies."""
         monkeypatch.setattr(model_ops, "_weights_bytes", lambda path: int(15.70 * GIB))
         monkeypatch.setattr(model_ops, "peer_working_set", lambda shell=None: int(11.84 * GIB))
+        monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * GIB))
         monkeypatch.setattr(model_ops, "_layer_count", lambda path: 0, raising=False)
         assert model_ops._gate_memory("/m", mode="shard") is False
 

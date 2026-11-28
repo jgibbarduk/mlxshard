@@ -290,6 +290,9 @@ def test_rank1_launches_only_after_rank0_listens(monkeypatch, tmp_path):
     cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
     calls: list[str] = []
 
+    # Ordering is the subject; the architecture probe shells out to the serving
+    # interpreter, so stub it rather than make it a precondition of this test.
+    monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
     monkeypatch.setattr(pair, "write_hostfile", lambda c, s: calls.append("hostfile"))
     monkeypatch.setattr(pair, "_await_listener",
                         lambda port, **kw: calls.append(f"wait:{port}") or True)
@@ -331,6 +334,7 @@ def test_start_fails_clearly_when_rank0_never_listens(monkeypatch, tmp_path):
     """A rank 0 that never binds must be reported, not waited on forever."""
     cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
     calls: list[str] = []
+    monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
     monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)
     monkeypatch.setattr(pair, "_await_listener", lambda port, **kw: False)
 

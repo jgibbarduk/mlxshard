@@ -19,6 +19,16 @@ from mlxshard import api, models as model_ops, omp, pair  # noqa: E402
 from mlxshard.config import Cluster, model_dir  # noqa: E402
 from mlxshard.registry import ModelEntry, context_window  # noqa: E402
 
+#: Some of these tests read the weights actually installed in the cluster
+#: directory: they assert what the real Qwen3-Coder and GLM configs declare, not
+#: what a fixture says. A machine without the weights — CI, or a fresh clone —
+#: cannot answer that question, so it skips rather than asserting a fact about a
+#: missing file.
+needs_weights = pytest.mark.skipif(
+    not (model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit") / "config.json").is_file(),
+    reason="needs the real model weights installed in the cluster directory",
+)
+
 
 # --------------------------------------------------------------------------
 # Gate ordering: a memory failure must stop before a load is attempted
@@ -442,6 +452,7 @@ class TestShardCapability:
     model actually in use (qwen3_moe) is one of the unsupported ones.
     """
 
+    @needs_weights
     def test_a_model_that_can_shard_is_accepted(self):
         """qwen3_moe gained shard() in mlx-lm 0.32.2 (it had none in 0.31.3).
 
@@ -771,6 +782,7 @@ def test_the_single_mac_budget_is_not_a_loadability_test():
     # tests/smoke/compare/README.md with the measurement.
 
 
+@needs_weights
 def test_sharded_ranks_use_pipeline_parallelism():
     """Tensor parallelism costs 3.5x on a 2-Mac pair; --pipeline is store_true.
 
@@ -809,6 +821,7 @@ def test_sharded_ranks_use_an_fp16_cache_and_single_mode_quantizes():
         assert ("--kv-bits" in rank0) == (mode == "single"), mode
 
 
+@needs_weights
 def test_mla_models_get_an_fp16_cache():
     """Quantized KV is incompatible with GLM's MLA attention.
 
