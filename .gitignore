@@ -49,11 +49,12 @@ defaults.json
 .vscode/
 .github/copilot-instructions.md
 
-# Vendored agent tooling, not product source. `npx skills install` restores the
-# exact set from skills-lock.json (which IS tracked); the copies are third-party
-# skill text and would add 35 directories of noise to every diff.
+# Vendored agent tooling, not product source. `npx skills add` reinstalls the
+# pack; the copies are third-party skill text and would add 35 directories of
+# noise to every diff.
 .agents/
 .omp/
+skills-lock.json
 
 .coverage
 coverage.xml
