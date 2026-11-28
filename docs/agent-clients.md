@@ -31,12 +31,14 @@ A pipelined model holds only its stage — measured on the running pair:
 
 So GLM was billed 15.70 GiB of a 17.76 GiB working set, leaving 1.06 GiB for KV,
 and reported **20,679** tokens. Sized by its actual stage the arithmetic gives
-**48,000** — but that figure describes an otherwise-idle machine. Measured with a
-contended one, prefill completed at **28,032** tokens and killed the peer at
-**34,028** with swap at 92% of 14 GiB from an unrelated Xcode build, so
-`context_budget` now halves the advertised window when swap is past
-`pair.SWAP_DANGER`. The full figure is achievable on a free machine; it is not
-something to promise unconditionally.
+**48,000**, which was never achievable. Measured: prefill completed at **34,030**
+tokens (twice, on an idle machine) and killed rank 1 at **40,028**. Under load it
+died earlier — at 24,320 with swap at 92% of 14 GiB from an unrelated Xcode build
+— so pressure lowers the ceiling without explaining it: the peer is a 16 GiB Mac
+holding most of the layers. Treat **~34k** as the measured ceiling, and note that
+`context_budget` halves the advertised window past `pair.SWAP_DANGER` only
+because that is the factor visible before a load. The guard is not a full model
+of the limit.
 
 Only *sharded* models were affected, and those are the models too big for one
 Mac. The bug therefore penalised every large model, and made the largest look
@@ -184,7 +186,7 @@ Measured on this pair after `mlxshard pull mlx-community/gpt-oss-20b-MXFP4-Q4`
 |---|---|
 | load | pass (8 s once the KV bug below was fixed) |
 | generate | pass |
-| context | pass (arithmetic 48,000; 28,032 measured under load, 34,028 OOM'd) |
+| context | pass to 34,030 measured; 40,028 kills the peer |
 | memory | pass |
 | **tools** | **fail** |
 | decode | **50.6 tok/s on one Mac** (against ~30 for GLM pipelined) |
@@ -247,4 +249,5 @@ only, so an autostarted sharded model could never form a ring at all).
 - A lean omp profile (`.omp/config.yml` per project, `personality: none`,
   `skills.enabled: false`) against GLM's window is untested. The window is
   advertised as 24,000 when swap is past `pair.SWAP_DANGER` and 48,000 when it is
-  not, so the profile has to be measured at both.
+  not, so the profile has to be measured at both. The 48,000 case is itself
+  above the measured ~34k ceiling, so a long turn there will kill the pair.
