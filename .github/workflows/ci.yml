@@ -7,8 +7,8 @@ on:
 
 jobs:
   test:
-    # Apple Silicon only: MLX has no other backend, and half the suite shells
-    # out to the serving interpreter.
+    # Apple Silicon only: MLX has no other backend, and the suite probes the
+    # serving interpreter for mlx_lm and mlx.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,11 +16,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: install
+      - name: tool deps
+        # The package itself is never installed: conftest.py puts src/ on the
+        # path, which is the same mechanism a contributor's clean clone uses.
         run: uv pip install --system pytest huggingface-hub==2.5.0 cyclopts==5.5.3
+      - name: serving runtime
+        # `config.VENV_PY` is a fixed path outside the checkout, and the gates
+        # shell out to it. Without this, 17 tests fail for a missing interpreter
+        # rather than for anything about the change under test.
+        run: |
+          uv venv --python 3.12 "$HOME/mlxshard/.venv"
+          uv pip install --python "$HOME/mlxshard/.venv/bin/python" -r runtime-requirements.lock
       - name: lint
         run: uvx ruff@0.15.21 check src/ tests/
       - name: test
-        # No install step for the package itself: conftest.py puts src/ on the
-        # path, which is also what a contributor's clean clone relies on.
         run: python -m pytest tests/unit -q
