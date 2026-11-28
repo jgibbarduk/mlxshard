@@ -1,6 +1,6 @@
 # Archive
 
-Code kept for its *knowledge*, not for use. Nothing here is imported or run.
+Code kept as reference. Nothing here is imported or run.
 
 ## 2026-11-19-pipeline-sharding-reference.py
 
@@ -18,10 +18,10 @@ in `src/`:
   runs the `lm_head`.
 - Each shard's first layer does `recv_like` from rank+1, its last layer does
   `send` to rank-1, anchored into the KV cache with `mx.depends` so the send
-  stays in the compute graph. Force-evaluating it serializes the stages — that
+  stays in the compute graph. Force-evaluating it serializes the stages, which
   is what produced multi-second stalls.
-- MLX also **broadcasts** the hidden state with `all_gather`. That is required,
-  not redundant.
+- MLX also **broadcasts** the hidden state with `all_gather`, which the protocol
+  requires.
 - Sampling stays on **every** rank, as MLX does.
 
 Superseded by upstream, but these are the traps a future reimplementation would

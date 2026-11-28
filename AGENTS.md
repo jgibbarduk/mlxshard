@@ -4,9 +4,9 @@ Instructions for agents working in this repo. Read before running anything.
 
 ## Two entry points: `mlxshard`, then the Taskfile
 
-**`mlxshard` is the tool.** Anything it does, run it — not a task, not a hand-
-rolled command. It is installed (`uv tool install -e .`), on PATH, and its
-command surface is `src/mlxshard/cli.py`.
+**`mlxshard` is the tool.** Anything it does, run it directly. It is installed
+(`uv tool install -e .`), on PATH, and its command surface is
+`src/mlxshard/cli.py`. The Taskfile covers scaffolding the tool does not.
 
 **The Taskfile is scaffolding**: building interpreters, ssh/Thunderbolt
 bring-up, benchmark harnesses, raw curl probes. If a task is missing for
@@ -17,8 +17,8 @@ mlxshard --help     # what the tool does
 task --list         # what the scaffolding does
 ```
 
-Why this is a rule and not a preference: ad-hoc commands bypass the paths, venvs
-and model names these encode, and every one is a place to get it wrong. Real
+The rule exists because ad-hoc commands bypass the paths, venvs and model names
+these encode, and every one is a place to get it wrong. Real
 examples from this repo — a `python3.12 -m venv` hand-rolled by an agent
 produced an environment that `mlxshard.config` did not point at; a hand-run
 benchmark reported numbers from a prompt cache instead of the model
@@ -121,9 +121,9 @@ Python environments are built by tasks with `uv`, pinned:
   already gone stale once, and a runtime that disappears with an unmounted
   volume fails in a way that reads like a broken model.
 
-## Serving facts that are measured, not assumed
+## Serving facts measured on this pair
 
-State these as facts; they were measured on this pair, not guessed:
+Every number below was measured here:
 
 - **One Mac is a complete install.** `MLX_PEER` is empty by default and every
   peer-touching path must treat that as "single Mac", not as an unreachable
@@ -131,7 +131,7 @@ State these as facts; they were measured on this pair, not guessed:
   `rm` records no tombstone, `list` says `no-peer` instead of `unsupported`, and
   a shard launch refuses *before* `stop` kills anything. Conflating "no peer" with
   "peer down" is the defect class this setting exists to remove.
-- **Mode is chosen by context length, not model size.** Sharding loses on
+- **Prompt length picks the mode.** Sharding loses on
   decode (every token crosses Thunderbolt) and wins on prefill. Crossover is
   ~750 prompt tokens; `ModePolicy` in `mlxshard/config.py` owns the number,
   and `MLX_MODE_BY` / `MLX_MODE_MIN_CONTEXT` override it.
@@ -155,8 +155,8 @@ State these as facts; they were measured on this pair, not guessed:
   healthy pair and relaunching it with `nohup` left the pair at "rank 1 is
   down" indefinitely; a full stop/start reformed it in 13 s. The peer's NECP
   policy denies the connect from a process with no controlling session, so
-  recovery is a RESTART, not a re-attach — which is what the supervisor does.
-- **A sharded model is charged its stage, not the checkpoint.** Rank 0 holds
+  recovery is a RESTART, and that is what the supervisor does.
+- **A sharded model is charged only its own stage.** Rank 0 holds
   ~4.2 GiB of a 15.7 GiB pipelined model (rank 1 holds the rest), so
   `models.resident_weights` bills this Mac for its own layers. Charging the whole
   checkpoint left 1.06 GiB of KV headroom and reported 20,679 tokens for a model
@@ -165,8 +165,8 @@ State these as facts; they were measured on this pair, not guessed:
 
 ## Agent clients: the window is the constraint, and it belongs to the client
 
-The tool serves an OpenAI-compatible endpoint; what breaks in practice is not
-the server but the **client's fixed prompt** not fitting the window.
+The tool serves an OpenAI-compatible endpoint. What breaks in practice is the
+**client's fixed prompt** outgrowing the window.
 `mlx_lm.server` reacts to an over-window prompt by killing its generation thread
 and then answering `404 generation thread died` to *every* later request until
 the pair is restarted. That reads as a broken server, so it is worth knowing the
@@ -180,9 +180,8 @@ Measured on this pair against omp (a Claude-Code-class agent):
 | omp, `disabledServers` trims MCP to 4 | ~18,105 tokens |
 | omp, `--no-tools` | 138 tokens |
 
-So a model's window requirement is a property of the **client's config**, not of
-the model: GLM-4.7-Flash at 48,000 both fails (31.5k prompt) and works (18.1k
-prompt) on the same weights. That is why `use` only *warns* below
+The window a model needs is set by the **client's config**: GLM-4.7-Flash at
+48,000 both fails (31.5k prompt) and works (18.1k prompt) on the same weights. That is why `use` only *warns* below
 `AGENT_PROMPT_FLOOR_TOKENS` and `list` only marks the row.
 
 How to trim an omp client:
@@ -218,6 +217,6 @@ hard ceiling, the harness is the lever with the biggest range.
 
 Run the narrowest thing that exercises the change and report what it printed.
 `task test` for code. For anything serving-related, a run that reaches
-`/health` 200 and returns a coherent completion — not a log line that looks
+`/health` 200 and returns a coherent completion, not just a log line that looks
 right. Measurements carry the sample size and spread; a two-sample ratio with a
 2.5 tok/s stdev is not a result.

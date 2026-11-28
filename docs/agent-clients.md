@@ -7,8 +7,8 @@ which carries the short version.
 ## The failure that started this
 
 `omp` (a Claude-Code-class agent) got `404 generation thread died` on every
-request against a healthy, pipelined GLM-4.7-Flash pair. Not a wedge, not a
-crash — the server was fine.
+request against a healthy, pipelined GLM-4.7-Flash pair. The server was
+healthy; the window was too small.
 
 Root cause: omp's first request was **31,565 prompt tokens** and the model served
 **20,679**. `mlx_lm.server` kills its generation thread when a prompt exceeds the
@@ -32,9 +32,9 @@ A pipelined model holds only its stage — measured on the running pair:
 So GLM was billed 15.70 GiB of a 17.76 GiB working set, leaving 1.06 GiB for KV,
 and reported **20,679** tokens. Sized by its actual stage it serves **48,000**.
 
-Only *sharded* models were affected, and those are by definition the ones too big
-to fit on one Mac — the bug penalised every large model and made the biggest one
-look like the smallest. Fixed in `models.resident_weights`, which accepts both
+Only *sharded* models were affected, and those are the models too big for one
+Mac. The bug therefore penalised every large model, and made the largest look
+like the smallest. Fixed in `models.resident_weights`, which accepts both
 mode vocabularies (`shard` from the launcher, `pipeline`/`tensor` from the plan).
 
 ## 2. The client's fixed prompt is the real constraint
@@ -126,8 +126,8 @@ Sources: [TestDino 11-agent token benchmark](https://dev.to/gautam_dodiya_7b7fb6
 
 ## Model choice: weights bind before KV does
 
-On 24 GiB with ~19 GB usable, the constraint is *weights*, not KV/token — but a
-model with few KV heads leaves far more room for the window. Figures computed
+On 24 GiB with ~19 GB usable, weights bind before KV/token does. A model with few
+KV heads still leaves far more room for the window. Figures computed
 from public `config.json` files `[INFERENCE]`; none measured on this box.
 
 | Model | 4-bit | KV/token | Window on 24 GiB | Note |
@@ -147,8 +147,8 @@ Sources: [gpt-oss-20b config](https://huggingface.co/openai/gpt-oss-20b/raw/main
 
 ## Techniques that do NOT help here
 
-- **Prompt caching** reduces latency, not the window: a cached prefix still
-  occupies context. Irrelevant to a cold start.
+- **Prompt caching** reduces latency. A cached prefix still occupies context, so
+  it is irrelevant to a cold start.
 - **Sliding-window / `--context-shift` / RoPE scaling** help *generation*
   length; they do not let a 31.5k prompt into a 20k window.
 - **Compaction / summarisation** operate on history — there is no history on
@@ -202,10 +202,9 @@ Two separate things were found, one fixed and one not:
    the call arrives as `content` with `finish_reason: "stop"`. The model's call
    is *correct*; the runtime just never turns it into `tool_calls`.
 
-   The `tools` gate therefore fails for a runtime reason, not a model defect, and
-   `_gate_tools` now says so (`UNPARSEABLE_TOOL_FORMATS`). Until mlx-lm grows a
-   harmony parser, **gpt-oss is a chat model here, not an agent** — despite being
-   the fastest and the roomiest.
+   The `tools` gate therefore fails for a runtime reason, and `_gate_tools` now
+   says so (`UNPARSEABLE_TOOL_FORMATS`). Until mlx-lm grows a harmony parser,
+   **gpt-oss is a chat model here, not an agent**, despite decoding at 50.6 tok/s.
 
 ## Peer control: ssh, not a service
 

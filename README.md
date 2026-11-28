@@ -1,6 +1,35 @@
-# mlxshard — one MLX model on this Mac, or across two
+# mlxshard: one MLX model on this Mac, or across two
+
+![Two Macs joined by a Thunderbolt link, one model held in memory](docs/assets/hero.jpg)
 
 A local model server with a small command surface, for coding agents.
+
+```mermaid
+flowchart TB
+    subgraph workflow["getting a model running"]
+        direction LR
+        pull["mlxshard pull<br/>download weights"] --> test["mlxshard test<br/>five gates"] --> use["mlxshard use<br/>serve + point agent"]
+    end
+
+    subgraph here["this Mac"]
+        direction TB
+        sup["supervisor<br/>:8420"]
+        r0["mlx_lm.server<br/>rank 0 · :8421"]
+        sup -->|"start on first use"| r0
+    end
+
+    subgraph theirs["peer Mac, only when sharding"]
+        r1["mlx_lm.server<br/>rank 1"]
+    end
+
+    agent["coding agent"]
+    agent -->|HTTP| sup
+    r0 <-->|"Thunderbolt ring"| r1
+```
+
+The supervisor owns the port your agent talks to, starts the real server on
+first use, and unloads it after five idle minutes. Rank 1 exists only when a
+model is too large for one Mac.
 
 ```sh
 uv tool install -e .          # once; puts mlxshard on PATH
@@ -12,17 +41,16 @@ mlxshard use  Qwen3-Coder-30B-A3B-Instruct-3bit
 
 That downloads the model (to both Macs when `MLX_PEER` is set), proves it
 works, serves it, and points your agent at it. `mlxshard --help` lists the
-rest. The Taskfile is scaffolding
-only — see AGENTS.md.
+rest. The Taskfile is scaffolding only; see AGENTS.md.
 
 **One model resident at a time.** Loading a second model in place needs both
-sets of weights in memory at once, which is a Metal out-of-memory failure
-mid-request rather than a recoverable error. `use` restarts the server on the
-new model instead — 4-12 seconds.
+sets of weights in memory at once. On the 16 GiB peer that is a Metal
+`Insufficient Memory` failure mid-request, so `use` restarts the server on
+the new model instead: 4-12 seconds, measured.
 
-**Context: ~52k tokens measured, not 262k.** The advertised window is unreachable
-on 24 GiB because weights take 12.44 GiB of a 17.76 GiB Metal working set. Three
-things set the real ceiling, all measured on this Mac with a 52,190-token prompt:
+**Context: ~52k tokens on a 24 GiB Mac.** Weights take 12.44 GiB of the 17.76 GiB
+Metal working set, so the advertised 262k window is unreachable. Three settings
+set the real ceiling, all measured here with a 52,190-token prompt:
 
 | Setting | Furthest prefill |
 |---|---|
@@ -30,14 +58,14 @@ things set the real ceiling, all measured on this Mac with a 52,190-token prompt
 | + 8-bit KV cache | 26,624 tokens — *unchanged* |
 | + 256-token prefill steps | **52,190 tokens, completes** |
 
-So the binding constraint was transient attention memory per prefill step, not
-the KV cache. Both fixes are on by default; `mlxshard doctor` reports the config.
+So transient attention memory per prefill step was the binding constraint;
+8-bit KV moved the ceiling by zero tokens. Both fixes are on by default, and
+`mlxshard doctor` reports the config.
 
-**Serving mode is automatic.** A model that fits this Mac is served on it
-alone; only a model too large for one machine is sharded. Measured on
-Qwen3-14B-4bit: 11.3 tok/s on one Mac, 9.75 tok/s sharded. Sharding costs
-~14% of decode speed, and its real limit is memory — the smaller Mac caps total
-weights near 13 GiB.
+**Serving mode is automatic.** A model that fits this Mac is served on it alone;
+only a model too large for one machine is sharded. Measured on Qwen3-14B-4bit:
+11.3 tok/s on one Mac, 9.75 sharded. Sharding costs ~14% of decode speed, and
+its real limit is memory: the smaller Mac caps total weights near 13 GiB.
 
 **One Mac is a complete install.** Sharding is opt-in: set `MLX_PEER` to the
 second Mac's ssh target and both machines get the weights. The numbers below
@@ -56,9 +84,9 @@ MLX_PEER=me@192.168.10.2 mlxshard use Qwen3-Coder-30B-A3B-Instruct-3bit
 
 `MLX_PEER` takes anything `ssh` accepts: `user@host`, or a `~/.ssh/config`
 alias. `MLX_PEER_ROOT` overrides where the peer keeps its copy (default
-`~/mlx-cluster`). No peer, no error — models that fit one Mac never mention it,
-and `list`'s PLAN column says `no-peer` rather than `unsupported` for anything
-that would shard given a second machine.
+`~/mlx-cluster`). A missing peer is not an error: models that fit one Mac never
+mention it, and `list`'s PLAN column says `no-peer` rather than `unsupported`
+for anything that would shard given a second machine.
 
 The engine is upstream `mlx_lm.server`. It sends each request to every rank over
 the same collective the model uses, so the ranks cannot drift apart. An earlier
@@ -80,7 +108,7 @@ mlxshard use  Inkling-2-Mini-LookAtMyQuant-12.8GB  # serve + point omp at it
 ```
 
 `pull`/`test`/`use`/`ps`/`run`/`stop`/`rm` all work; `doctor` reports the packed
-server's own flags. Three things genuinely differ, and are decided by the
+server's own flags. Three things differ, and are decided by the
 checkpoint's `manifest.json` rather than by its name:
 
 | | mlx-lm weights | packed checkpoint |
@@ -99,26 +127,6 @@ acceptance on chat prompts. All five gates pass; a real tool call parses.
 ## Using it
 
 One model runs at a time. `mlxshard` is the whole interface.
-
-**Context: ~52k tokens measured, not 262k.** The advertised window is unreachable
-on 24 GiB because weights take 12.44 GiB of a 17.76 GiB Metal working set. Three
-things set the real ceiling, all measured on this Mac with a 52,190-token prompt:
-
-| Setting | Furthest prefill |
-|---|---|
-| upstream defaults (fp32 KV, 2048-token steps) | 26,624 tokens |
-| + 8-bit KV cache | 26,624 tokens — *unchanged* |
-| + 256-token prefill steps | **52,190 tokens, completes** |
-
-So the binding constraint was transient attention memory per prefill step, not
-the KV cache. Both fixes are on by default; `mlxshard doctor` reports the config.
-
-**Serving mode is automatic.** A model that fits this Mac's memory is served on
-it alone; only a model too large for one machine is sharded across both. This is
-measured, not assumed: Qwen3-14B decodes at 11.3 tok/s on one Mac and 9.75
-tok/s sharded. Sharding costs ~14%, because every rank waits on the other per
-token. (An earlier 0.4 tok/s figure was a measurement error: returned words were
-counted while reasoning tokens consumed the budget.)
 
 ```sh
 mlxshard pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit   # both Macs
@@ -141,7 +149,7 @@ mlxshard stop                              # stop both ranks
 | `run <prompt>` | One completion against the running model. |
 | `image <prompt>` | One mflux PNG. `-o PATH`, `--size WxH` (default 1024×1024), `--seed`, `--steps`, `--json`. Default path `~/Pictures/mlxshard/<slug>-<seed>.png`. |
 | `say <text>` / `speak` | One Libra-TTS WAV. `--voice` (nina, sofia, aliya, maya, omar, jon, bob, sam), `--seed`, `--json`. Default path `~/Music/mlxshard/<slug>.wav`. |
-| `video <prompt>` | One LTX-2.5 mp4 with sound. `--size` (default 768×448), `--frames` (0 = the pack picks the length), `--seed`, `--json`. Minutes, not seconds; default path `~/Movies/mlxshard/<slug>-<seed>.mp4`. |
+| `video <prompt>` | One LTX-2.5 mp4 with sound. `--size` (default 768×448), `--frames` (0 = the pack picks the length), `--seed`, `--json`. Takes minutes. Default path `~/Movies/mlxshard/<slug>-<seed>.mp4`. |
 | `rm <name>` | Delete from both machines (stops the pair first). |
 | `doctor` | Report leaked servers, swap pressure and ring-port state. Exit 1 on a problem. |
 | `stop` | Also clears servers that outlived an earlier command. |
@@ -158,14 +166,14 @@ kind**: a text model proves the five below, an image model proves generation at
 | `load` | Both ranks load the same weights and join the ring. |
 | `generate` | A real completion returns text and a stop reason. |
 | `tools` | A model tool call parses into `tool_calls` — what a coding agent needs. |
-| `context` | A realistic agent-sized prompt completes. Sized by the KV cache the machine can afford, not by the advertised window — 75% of a 262k window is a 140k-token prompt that no 24 GiB Mac can hold. |
+| `context` | A realistic agent-sized prompt completes. Sized by the KV cache the machine can afford; 75% of a 262k window is a 140k-token prompt no 24 GiB Mac can hold. |
 | `memory` | Per-rank weights fit the peer's Metal budget with room for KV cache. |
 
 ### Image, speech and video
 
 Three more runtimes behind the same `list`/`pull`/`test`/`use` surface. All three
-are **one-shot subprocesses on this Mac**, not servers: none uses the Thunderbolt
-ring, so `pull` never copies them to the peer and `use` never starts `pair.start`.
+are **one-shot subprocesses on this Mac**. None uses the Thunderbolt ring, so
+`pull` never copies them to the peer and `use` never starts `pair.start`.
 
 ```sh
 mlxshard pull mflux-community/qwen-image-2-1-turbo-mflux-q4
@@ -180,13 +188,6 @@ resident — so `test` spawns twice. The runtimes need `mflux`, `libra-tts` and
 `ltx-pipelines-mlx` in the *serving* interpreter; the tool env deliberately has
 none of them, so `mlxshard --help` still runs on a bare interpreter.
 
-### Why only one model at a time
-
-Reloading a model in place needs both models' weights resident at once. On the
-16 GiB peer that is a Metal `Insufficient Memory` failure mid-request, not a
-recoverable error. `use` stops the server and starts it again on the new model
-instead — about 4-12 seconds, measured.
-
 ### When it stops answering
 
 The server handles one request at a time. If a client disconnects mid-stream, one
@@ -197,10 +198,10 @@ flight.
 
 ### Proving the model can actually do agent work
 
-Passing the `tools` gate means one call parses. It does not mean the model can
-complete a task. `task smoke:coding` runs a real loop — `read_file`,
-`write_file`, `run_tests` — against a deliberately broken module and requires
-the suite to go green.
+The `tools` gate proves one call parses. Completing a task takes a different
+test: `task smoke:coding` runs a real loop (`read_file`, `write_file`,
+`run_tests`) against a deliberately broken module and requires the suite to go
+green.
 
 Measured on `Qwen3-Coder-30B-A3B-Instruct-3bit`: 6 tests green in 3 tool turns,
 ~12s. The task must state the intended semantics; given failing assertions alone
@@ -214,7 +215,7 @@ treated as a filesystem path and triggers a reload that first destroys the
 currently loaded model, so `use` rewrites the provider entry rather than adding
 a second one.
 
-**The window is usually the client's problem, not the model's.** omp's first
+**The window a model needs depends on the client's config.** omp's first
 request is ~31.5k tokens with its default MCP servers, ~18.1k after
 `disabledServers` trims them, and 138 with `--no-tools` — so the same model can
 fail and work depending only on the client's config. Over the window,
