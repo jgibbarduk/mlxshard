@@ -8,11 +8,13 @@ lies about verification.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
+from types import SimpleNamespace
 
 from mlxshard import editors, pair  # noqa: E402
 from mlxshard.config import Cluster, GATES, hostfile_ports  # noqa: E402
@@ -1002,12 +1004,13 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
             detail = ""
 
         monkeypatch.setattr(cli, "with_disk", lambda: {"m": self._entry()})
+        monkeypatch.setattr(cli.pair, "_serving_mode", lambda p, m, **k: "single")
         monkeypatch.setattr(cli, "servable_context", lambda e, **k: 20679)
         monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start",
                             lambda *a, **k: started.append(k) or Ok())
-        monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
         monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
 
         assert cli.cmd_use("m") == cli.EXIT_OK
@@ -1021,11 +1024,12 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
             detail = ""
 
         monkeypatch.setattr(cli, "with_disk", lambda: {"m": self._entry()})
+        monkeypatch.setattr(cli.pair, "_serving_mode", lambda p, m, **k: "single")
         monkeypatch.setattr(cli, "servable_context", lambda e, **k: 20679)
         monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
-        monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
         monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
 
         cli.cmd_use("m")
@@ -1043,10 +1047,11 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
 
         monkeypatch.setattr(cli, "with_disk", lambda: {"m": self._entry()})
         monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
+        monkeypatch.setattr(cli.pair, "_serving_mode", lambda p, m, **k: "single")
         monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
-        monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
         monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
 
         cli.cmd_use("m")
@@ -1424,3 +1429,137 @@ class TestAnUnparseableToolFormatIsNamedAsTheRuntimesFault:
 
         monkeypatch.setattr(model_ops.api, "chat", lambda *a, **k: Calls())
         assert model_ops._gate_tools(None, "/m/x") is True
+
+
+class TestOmpConfigGetsTheWindowThePairActuallyServes:
+    """`use` wrote 20,679 into omp's config while `ps` reported 48,000.
+
+    The window is a function of the serving mode, and `write_omp_entry` was
+    measuring it with no mode — the whole-model figure — so omp planned turns the
+    sharded pair would refuse. The same mistake made `use`'s low-window warning
+    fire for a pair that serves 48,000.
+    """
+
+    def _entry(self) -> ModelEntry:
+        return ModelEntry(name="GLM", path="/m/glm",
+                          gates={g: "pass" for g in GATES}, verified_at=1.0)
+
+    def test_the_written_window_uses_the_serving_mode(self, monkeypatch, tmp_path):
+        from mlxshard import omp
+
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "omp_context_window",
+                            lambda entry, mode="": 48000 if mode == "shard" else 20679)
+
+        assert omp.write_omp_entry(self._entry(), mode="shard") is True
+        assert "contextWindow: 48000" in target.read_text()
+
+    def test_the_mode_label_follows_the_mode_not_the_fit_answer(self, monkeypatch):
+        """An explicit `--mode shard` on a model that fits is still sharded."""
+        from mlxshard import omp
+        from mlxshard import pair
+
+        monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
+        assert "this Mac" in omp._mode_label("/m/x", mode="single")
+        assert "2 Macs" in omp._mode_label("/m/x", mode="shard")
+        # No mode given: fall back to the fit answer.
+        assert "this Mac" in omp._mode_label("/m/x")
+
+    def test_use_does_not_warn_about_a_window_it_actually_serves(self, monkeypatch, capsys):
+        from mlxshard import cli
+
+        class Ok:
+            ok = True
+            detail = ""
+
+        monkeypatch.setattr(cli, "with_disk", lambda: {"GLM": self._entry()})
+        monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+        monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
+        monkeypatch.setattr(cli.pair, "_serving_mode", lambda p, m, **k: "shard")
+        monkeypatch.setattr(cli, "servable_context",
+                            lambda e, **k: 48000 if k.get("mode") == "shard" else 20679)
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+
+        cli.cmd_use("GLM")
+        assert "warning" not in capsys.readouterr().err
+
+
+def _bench_omp_module():
+    """Load `scripts/bench_omp.py`, which is a script, not an importable module.
+
+    It lives outside the package on purpose (the package only ships what
+    `mlxshard` needs at runtime), so the test loads it by path.
+    """
+    path = Path(__file__).resolve().parents[2] / "scripts" / "bench_omp.py"
+    spec = importlib.util.spec_from_file_location("bench_omp", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestBenchOmpRecordsThroughTheClient:
+    """`task bench:omp` must not claim a number it did not measure.
+
+    omp emits `tokensPerSecond` (wall clock, includes TTFT) and
+    `generationTps` (decode proper). The history's `decode_tps` means decode,
+    so reading the wrong one overstates throughput on any prompt with a slow
+    prefill — which is exactly the case sharding is judged on.
+    """
+
+    def _payload(self, *, gen, wall, ttft):
+        return {"models": [{
+            "stats": {"ttftMs": {"p50": ttft},
+                      "generationTps": {"p50": gen},
+                      "tokensPerSecond": {"p50": wall}},
+            "results": [{"ok": True}],
+        }]}
+
+    def _run(self, monkeypatch, tmp_path, payload, argv=()):
+        bench_omp = _bench_omp_module()
+
+        class Done:
+            returncode = 0
+            stderr = ""
+            stdout = __import__("json").dumps(payload)
+
+        monkeypatch.setattr(bench_omp, "_served_model_name", lambda: "m")
+        monkeypatch.setattr(bench_omp, "_serving_mode", lambda n: "shard")
+        monkeypatch.setattr(bench_omp, "_context", lambda n, m: 48000)
+        monkeypatch.setattr(bench_omp.models, "model_facts",
+                            lambda p: SimpleNamespace(
+                                arch="glm4_moe", kind="MoE", layers=47, gib=16.9))
+        monkeypatch.setattr(bench_omp.subprocess, "run",
+                            lambda *a, **k: Done())
+
+        recorded = {}
+        monkeypatch.setattr(bench_omp.bench_history, "record",
+                            lambda path, row: recorded.update(row))
+        db = tmp_path / "b.db"
+        assert bench_omp.main(["--history", str(db), *argv]) == 0
+        return recorded
+
+    def test_decode_is_generation_not_wall_clock(self, monkeypatch, tmp_path):
+        row = self._run(monkeypatch, tmp_path,
+                        self._payload(gen=25.0, wall=19.4, ttft=740))
+        assert row["decode_tps"] == 25.0, "decode_tps must be generationTps"
+        assert row["prefill_s"] == pytest.approx(0.740)
+        assert row["ctx"] == 48000 and row["mode"] == "shard"
+
+    def test_a_failed_bench_writes_nothing(self, monkeypatch, tmp_path):
+        bench_omp = _bench_omp_module()
+
+        class Done:
+            returncode = 0
+            stderr = ""
+            stdout = '{"models": [{"stats": null, "results": [{"error": "404"}]}]}'
+
+        monkeypatch.setattr(bench_omp, "_served_model_name", lambda: "m")
+        monkeypatch.setattr(bench_omp.subprocess, "run", lambda *a, **k: Done())
+        monkeypatch.setattr(bench_omp.bench_history, "record",
+                            lambda p, r: pytest.fail("recorded a failed run"))
+
+        assert bench_omp.main(["--history", str(tmp_path / "b.db")]) == 2

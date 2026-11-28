@@ -13,7 +13,7 @@ from .registry import ModelEntry, context_window
 from .shell import log
 
 
-def write_omp_entry(entry: ModelEntry) -> bool:
+def write_omp_entry(entry: ModelEntry, *, mode: str = "") -> bool:
     """Point omp's provider at the running pair.
 
     The id is always `default_model`: mlx_lm.server treats any other string as a
@@ -21,6 +21,12 @@ def write_omp_entry(entry: ModelEntry) -> bool:
     all be live at once either, since only one model is resident — so the entry
     is rewritten rather than added alongside. The packed runtime accepts any id,
     so the same value serves both runtimes unchanged.
+
+    `mode` is the mode the pair was started in, and it has to be passed: the
+    window is a function of it. Without it this wrote the whole-model figure —
+    measured: `use` put 20,679 into omp's config for GLM while `ps` reported the
+    48,000 the sharded pair actually serves, so omp planned turns the server
+    would refuse.
     """
     block = (
         f"    {PROVIDER}:\n"
@@ -28,9 +34,9 @@ def write_omp_entry(entry: ModelEntry) -> bool:
         f"        api: openai-completions\n"
         f"        auth: none\n"
         f"        models:\n"
-        f"            - contextWindow: {_context_window(entry)}\n"
+        f"            - contextWindow: {omp_context_window(entry, mode=mode)}\n"
         f"              id: default_model\n"
-        f"              name: {entry.name}{_mode_label(_model_path(entry))}\n"
+        f"              name: {entry.name}{_mode_label(_model_path(entry), mode=mode)}\n"
         f"              maxTokens: 8192\n"
         f"              reasoning: true\n"
     )
@@ -112,15 +118,20 @@ def _context_window(entry: ModelEntry) -> int:
     return omp_context_window(entry)
 
 
-def _mode_label(model_path: str) -> str:
+def _mode_label(model_path: str, *, mode: str = "") -> str:
     """State where the model actually runs, so omp's display name is not a lie.
 
     The entry previously always said "2x Mac, sharded", including when the model
-    was served on this Mac alone.
+    was served on this Mac alone. `mode` is the mode it was started in, which can
+    differ from the fit answer (an explicit `--mode shard` on a model that fits).
     """
     from .pair import fits_one_mac
 
-    return " (this Mac)" if fits_one_mac(model_path) else " (2 Macs, sharded)"
+    if mode:
+        sharded = mode != "single"
+    else:
+        sharded = not fits_one_mac(model_path)
+    return " (2 Macs, sharded)" if sharded else " (this Mac)"
 
 
 def _model_path(entry: ModelEntry) -> str:

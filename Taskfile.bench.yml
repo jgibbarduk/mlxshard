@@ -14,6 +14,16 @@ tasks:
         {{.CLI_ARGS}}
 
 
+  omp:
+    desc: 'Measure through omp, the real client: TTFT/decode into the history'
+    cmds:
+      - >-
+        {{.PY}}
+        scripts/bench_omp.py
+        {{if .MODEL}}--model {{.MODEL}}{{end}}
+        {{.CLI_ARGS}}
+
+
   compare:
     desc: 'Restart in single then sharded, print a table and write docs/benchmarks/'
     cmds:

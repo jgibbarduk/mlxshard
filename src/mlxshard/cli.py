@@ -593,7 +593,13 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     # consequence of being over the window is severe enough to warn about, though:
     # mlx_lm.server kills its generation thread on an over-window prompt and then
     # answers 404 "generation thread died" until the pair restarts.
-    servable = servable_context(entry) or 0
+    # Resolved before the warning, because the window depends on the mode: a
+    # sharded model holds only its own stage and serves much more KV than the
+    # whole-model figure. Measuring it single-Mac here warned about a 20,679
+    # window on a pair that actually serves 48,000.
+    path = _weights_path(entry)
+    serving_mode = pair._serving_mode(path, mode)
+    servable = servable_context(entry, mode=serving_mode) or 0
     if servable and servable < AGENT_PROMPT_FLOOR_TOKENS:
         log(f"warning: {name} serves a {servable}-token window. omp needs "
             f"~31.5k by default and ~18.1k with its MCP servers trimmed; over the "
@@ -601,14 +607,13 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
         log("  trim first: put the unused servers in mcp.json's disabledServers")
         log("  or run with fewer tools: omp -p --no-tools --tools bash,read,write,edit,glob,grep")
 
-    path = _weights_path(entry)
     _report_and_clear_leaks()
     if pair.supervisor_running():
         # The supervisor already owns the client port and loads the model on
         # demand from the recorded default. Starting rank 0 here binds the same
         # port and dies with "Address already in use", which reads as a 420 s
         # "pair did not generate". Hand the choice to the supervisor instead.
-        if not write_omp_entry(entry):
+        if not write_omp_entry(entry, mode=serving_mode):
             log("omp config could not be updated")
             return EXIT_FAIL
         return _hand_to_supervisor(entry)
@@ -623,7 +628,7 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     # after `use Qwen3...` was a different model entirely.
     if not kinds.set_default(entry.kind, entry.name):
         log("serving, but the default could not be recorded next to the registry")
-    if not write_omp_entry(entry):
+    if not write_omp_entry(entry, mode=serving_mode):
         log("pair is running but omp config could not be updated")
         return EXIT_FAIL
     print(f"serving {name} — omp provider '{PROVIDER}' now points at it")

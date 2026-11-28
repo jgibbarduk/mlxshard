@@ -387,7 +387,7 @@ def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
     monkeypatch.setattr(cli, "_repo_kind", lambda *a, **k: "")
     monkeypatch.setattr(cli.pair, "start",
                         lambda *a, **k: started.append(k) or Ok())
-    monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+    monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
     monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
 
     assert cli.cmd_use("Qwen3-8B") == 0

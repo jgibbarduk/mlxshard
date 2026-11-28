@@ -57,6 +57,7 @@ Only these remain as tasks, because they are shell-shaped work the tool does not
 |---|---|
 | unit tests (needs no install) | `task test`, or `uv run --with pytest pytest tests/unit` |
 | benchmark the live server | `task bench` |
+| what a turn feels like through omp, into the history | `task bench:omp` |
 | single vs sharded, with a written report | `task bench:compare` |
 | every model × both modes × context ladder | `task bench:matrix` |
 | pipelined vs tensor-parallel A/B | `task bench:pipeline` |

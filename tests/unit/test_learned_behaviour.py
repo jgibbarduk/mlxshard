@@ -169,7 +169,7 @@ class TestOmpEntry:
         target.write_text("providers:\n    other:\n        baseUrl: http://x\n    "
                           "mlx-shard:\n        baseUrl: http://old\n")
         monkeypatch.setattr(omp, "OMP_MODELS", target)
-        monkeypatch.setattr(omp, "_mode_label", lambda path: " (this Mac)")
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
 
         assert omp.write_omp_entry(ModelEntry(name="Qwen3-Coder-30B-A3B-Instruct-3bit"))
 
@@ -186,7 +186,7 @@ class TestOmpEntry:
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: http://old\n")
         monkeypatch.setattr(omp, "OMP_MODELS", target)
 
-        monkeypatch.setattr(omp, "_mode_label", lambda path: " (this Mac)")
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
         omp.write_omp_entry(ModelEntry(name="m"))
         assert "name: m (this Mac)" in target.read_text()
 
