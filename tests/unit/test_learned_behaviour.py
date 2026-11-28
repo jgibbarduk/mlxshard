@@ -1178,8 +1178,12 @@ class TestOmpAdvertisesTheServableWindow:
         return ModelEntry(name=tmp_path.name, path=str(tmp_path))
 
     def test_a_window_larger_than_the_machine_supports_is_capped(self, tmp_path, monkeypatch):
-        from mlxshard import omp, pair
+        from mlxshard import models, omp, pair
 
+        # Idle machine: this is the arithmetic ceiling, deliberately unpinned from
+        # whatever swap the test machine happens to be in. The pressure case has
+        # its own test in test_core.
+        monkeypatch.setattr(models, "_swap_pressure", lambda: 0.0)
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
         entry = self._entry(tmp_path, model_type="qwen3",
                             max_position_embeddings=262144)
@@ -1190,9 +1194,10 @@ class TestOmpAdvertisesTheServableWindow:
         assert advertised >= 32768, "must not be so timid as to be useless"
 
     def test_a_window_the_machine_can_hold_is_not_inflated(self, tmp_path, monkeypatch):
-        """Qwen3-14B advertises 40,960 and this Mac can serve all of it."""
-        from mlxshard import omp, pair
+        """Qwen3-14B advertises 40,960 and an idle Mac can serve all of it."""
+        from mlxshard import models, omp, pair
 
+        monkeypatch.setattr(models, "_swap_pressure", lambda: 0.0)
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
         monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.74 * 2**30))
         entry = self._entry(tmp_path, model_type="qwen3",

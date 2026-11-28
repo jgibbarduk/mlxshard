@@ -588,6 +588,18 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
     occupy once the weights are resident. The second is computed from actual
     headroom (`working_set - weights`), not from a flat fraction of the working
     set — a fraction ignores how large the model is, which is the whole question.
+
+    A third, and the one this got wrong: swap already in use. The arithmetic above
+    describes what the weights and cache would need on an otherwise-idle machine,
+    and it is confident about windows that a loaded one cannot serve. Measured
+    here: GLM-4.7-Flash advertised 48,000, prefill was fine at 28,032 tokens and
+    killed the peer at 34,028 — with swap at 92% of 14 GiB from an unrelated Xcode
+    build. The same model is documented to OOM at 47k during a 140k prefill while
+    swap sat at 14.3 of 15.4 GB, and to pass once swap was reclaimed. So the
+    pressure is not a footnote to the arithmetic, it decides whether the window is
+    real. Advertising the full figure makes a loaded machine fail a turn the user
+    was told would fit; halving it keeps ordinary agent turns working, and the
+    caller can still raise it with `--context` after freeing memory.
     """
     window = _context_window(name)
     working_set = pair.local_working_set() or 0
@@ -601,7 +613,23 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
     }.get(bits or 8, KV_BYTES_PER_TOKEN)
     headroom = max(0, working_set - weights - ACTIVATION_RESERVE_BYTES)
     affordable = int(headroom / per_token)
-    return max(1024, min(CONTEXT_TARGET_TOKENS, window, affordable))
+    budget = min(CONTEXT_TARGET_TOKENS, window, affordable)
+
+    if _swap_pressure() >= pair.SWAP_DANGER:
+        # Not scaled by how far over the line the machine is: a prefill that dies
+        # takes the whole server with it, and the failure arrives minutes later as
+        # a dropped connection. Under pressure, advertise a window that a
+        # contended machine can still hold.
+        budget = min(budget, CONTEXT_TARGET_TOKENS // 2)
+    return max(1024, budget)
+
+
+def _swap_pressure() -> float:
+    """Swap in use, or 0.0 when it cannot be read.
+
+    Indirected through a function so the tests can pin the policy without a Mac.
+    """
+    return pair.swap_used_fraction()
 
 
 def _gate_context(cluster: Cluster, name: str) -> bool:

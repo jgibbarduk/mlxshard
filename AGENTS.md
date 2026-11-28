@@ -160,8 +160,13 @@ Every number below was measured here:
   ~4.2 GiB of a 15.7 GiB pipelined model (rank 1 holds the rest), so
   `models.resident_weights` bills this Mac for its own layers. Charging the whole
   checkpoint left 1.06 GiB of KV headroom and reported 20,679 tokens for a model
-  that actually serves 48,000 — and only sharded models were hit, i.e. the ones
+  whose arithmetic gives 48,000 — and only sharded models were hit, i.e. the ones
   that were too big to fit in the first place.
+- **An advertised window is only real if the machine is not already swapping.**
+  Measured: GLM prefill completed at 28,032 tokens and killed the peer at 34,028
+  with swap at 92%, so `context_budget` halves the window past
+  `pair.SWAP_DANGER`. A prefill that dies takes the whole server with it and
+  surfaces minutes later as a dropped connection, which reads like a link fault.
 
 ## Agent clients: the window is the constraint, and it belongs to the client
 

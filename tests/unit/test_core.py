@@ -474,6 +474,10 @@ def test_context_gate_is_capped_by_memory_not_the_advertised_window(monkeypatch)
 
     monkeypatch.setattr(model_ops, "_context_window", lambda name: 262_144)
     monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: 19_067_000_000)
+    # Pinned, not measured: the machine's swap decides whether the window is
+    # halved, so reading it here would make this test depend on what else is
+    # running.
+    monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.0)
     budget = model_ops.context_budget("m")
     assert budget == model_ops.CONTEXT_TARGET_TOKENS
     assert budget < 262_144 // 4
@@ -484,6 +488,7 @@ def test_context_gate_still_respects_a_small_window(monkeypatch):
 
     monkeypatch.setattr(model_ops, "_context_window", lambda name: 4096)
     monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: 19_067_000_000)
+    monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.0)
     assert model_ops.context_budget("m") == 4096
 
 
@@ -1563,3 +1568,37 @@ class TestBenchOmpRecordsThroughTheClient:
                             lambda p, r: pytest.fail("recorded a failed run"))
 
         assert bench_omp.main(["--history", str(tmp_path / "b.db")]) == 2
+
+
+class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
+    """A 48,000-token window that dies at 34,028 is worse than a smaller honest one.
+
+    Measured on GLM-4.7-Flash sharded across this pair: prefill completed at
+    28,032 tokens and killed the peer at 34,028, with swap at 92% of 14 GiB from
+    an unrelated Xcode build. The arithmetic said 48,000 was affordable because it
+    modelled an otherwise-idle machine.
+    """
+
+    def _budget(self, monkeypatch, *, swap, ws_gib=17.76, weights_gib=9.68,
+                mode="shard", bits=8):
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
+        monkeypatch.setattr(model_ops.pair, "local_working_set",
+                            lambda: int(ws_gib * 2**30))
+        monkeypatch.setattr(model_ops, "resident_weights",
+                            lambda p, m="": int(weights_gib * 2**30))
+        monkeypatch.setattr(model_ops, "_swap_pressure", lambda: swap)
+        return model_ops.context_budget("m", mode=mode, bits=bits)
+
+    def test_a_loaded_machine_is_not_told_the_full_window(self, monkeypatch):
+        roomy = self._budget(monkeypatch, swap=0.10)
+        loaded = self._budget(monkeypatch, swap=0.92)
+        assert roomy == 48_000
+        assert loaded == 24_000, "pressure must halve the advertised window"
+
+    def test_pressure_still_respects_a_model_that_cannot_hold_even_half(self, monkeypatch):
+        """The cap is a ceiling, not an override: a small model keeps its own."""
+        tiny = self._budget(monkeypatch, swap=0.92, weights_gib=16.0)
+        assert tiny <= 24_000
+        assert tiny >= 1024, "never advertise an unusable window"
