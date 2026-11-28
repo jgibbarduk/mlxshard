@@ -10,8 +10,9 @@ mlxshard test Qwen3-Coder-30B-A3B-Instruct-3bit
 mlxshard use  Qwen3-Coder-30B-A3B-Instruct-3bit
 ```
 
-That downloads the model to both machines, proves it works, serves it, and
-points omp at it. `mlxshard --help` lists the rest. The Taskfile is scaffolding
+That downloads the model (to both Macs when `MLX_PEER` is set), proves it
+works, serves it, and points your agent at it. `mlxshard --help` lists the
+rest. The Taskfile is scaffolding
 only — see AGENTS.md.
 
 **One model resident at a time.** Loading a second model in place needs both
