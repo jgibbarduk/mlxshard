@@ -629,7 +629,13 @@ def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> 
         # Quoted: the value contains JSON braces and a space.
         flags.append(f"--chat-template-args {shlex.quote(template_args)}")
     return (
-        f"env MLX_HOSTFILE={hostfile} MLX_RANK=1 "
+        # PYTHONUNBUFFERED: rank 1's stdout is a pipe (ssh relays it into
+        # rank1.log), and a block-buffered pipe loses whatever was still in the
+        # buffer when the process is killed. A death during prefill is exactly
+        # that case, so its last words are the ones that matter. Same flags as
+        # rank 0 by contract, but rank 0 writes to a file and this writes to a
+        # pipe, so only this side needs it.
+        f"env PYTHONUNBUFFERED=1 MLX_HOSTFILE={hostfile} MLX_RANK=1 "
         f"MLX_RING_SOURCE_IPS={_ring_source_ip(cluster, rank=1)} "
         f"{cluster.peer_python()} "
         f"-m mlx_lm.server " + " ".join(flags)

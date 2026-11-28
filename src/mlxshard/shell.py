@@ -24,15 +24,21 @@ def log(msg: str) -> None:
 
 
 def _open_log(path: str):
-    """Truncate a log for a child's stdout, creating its directory.
+    """Open a log for a child's stdout in APPEND mode, creating its directory.
+
+    Append, not truncate. Truncating destroyed the only evidence of every crash
+    that mattered: a rank that dies mid-prefill is restarted, the restart wipes
+    the file, and the failure that killed it is gone before anyone reads it. That
+    is why a 40k-token prefill death left no traceback to look at — only a server
+    that had stopped answering.
 
     One opener for both detached children, because the two had their own
     `open(path, "wb")` inline. The directory now exists (`~/mlx-cluster/logs`),
     which also means a fixed-name file under `/tmp` can no longer be pre-created
-    as a symlink by another local user before we truncate it.
+    as a symlink by another local user before we open it.
     """
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    return open(path, "wb")
+    return open(path, "ab")
 
 
 class Shell:

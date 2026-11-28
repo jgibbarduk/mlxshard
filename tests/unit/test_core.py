@@ -1602,3 +1602,35 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         tiny = self._budget(monkeypatch, swap=0.92, weights_gib=16.0)
         assert tiny <= 24_000
         assert tiny >= 1024, "never advertise an unusable window"
+
+
+class TestACrashSurvivesTheNextRestart:
+    """A rank that dies leaves no evidence if the restart truncates its log.
+
+    This cost a real investigation: a 40k-token prefill killed rank 1, the pair
+    was restarted, and `rank1.log` was wiped before anyone read it — so the death
+    looked like a silent peer drop with no traceback anywhere, and the kernel had
+    no entry either. Append mode is what makes the next failure diagnosable.
+    """
+
+    def test_the_log_is_appended_not_truncated(self, tmp_path):
+        from mlxshard import shell as shell_mod
+
+        log = tmp_path / "rank1.log"
+        log.write_text("the crash we are trying to read\n")
+
+        handle = shell_mod._open_log(str(log))
+        handle.write(b"the restart's first line\n")
+        handle.close()
+
+        text = log.read_text()
+        assert "the crash we are trying to read" in text, "truncated the evidence"
+        assert "the restart's first line" in text
+
+    def test_rank1_is_launched_unbuffered(self):
+        """Its stdout is a pipe; a killed process loses a buffered tail."""
+        from mlxshard import pair
+        from mlxshard.config import Cluster
+
+        cmd = pair.rank1_command(Cluster(), "/tmp/model", mode="shard")
+        assert "PYTHONUNBUFFERED=1" in cmd
