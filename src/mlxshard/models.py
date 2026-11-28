@@ -76,6 +76,12 @@ ACTIVATION_RESERVE_BYTES = 1_073_741_824
 #: arithmetic claims.
 SHARD_PREFILL_CEILING = 32_000
 
+#: Ceiling when `MLX_PREFILL_STEP` is lowered, which raises the wall by shrinking
+#: transient attention memory per step. Measured at step 128: a 40,030-token prompt
+#: completed with zero OOM against failures at every step-256 setting, and 46,026
+#: still OOM'd at 36,992. 40,000 is the largest size actually proven at 128.
+SHARD_PREFILL_CEILING_SMALL_STEP = 40_000
+
 #: Fraction of the Metal working set a KV cache may occupy. The rest is weights,
 #: activations and the OS.
 KV_BUDGET_FRACTION = 0.35
@@ -646,7 +652,11 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
         # the same pair. The local figure cannot see that, so cap at the last
         # window actually proven here rather than at what this Mac's headroom
         # suggests.
-        budget = min(budget, SHARD_PREFILL_CEILING)
+        from .pair import PREFILL_STEP_SIZE
+
+        ceiling = (SHARD_PREFILL_CEILING_SMALL_STEP
+                   if int(PREFILL_STEP_SIZE) <= 128 else SHARD_PREFILL_CEILING)
+        budget = min(budget, ceiling)
 
     if _swap_pressure() >= pair.SWAP_DANGER:
         # Not scaled by how far over the line the machine is: a prefill that dies

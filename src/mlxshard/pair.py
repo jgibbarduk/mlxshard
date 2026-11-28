@@ -100,7 +100,16 @@ PROMPT_CACHE_BYTES = str(3 * 1024**3)
 #: or 8-bit — so the binding constraint was transient attention memory per step,
 #: not the cache. Measured ceiling on this Mac for that prompt: 26,624 at 2048,
 #: >34,816 at 512, and 52,190 (the whole thing, zero OOM) at 256.
-PREFILL_STEP_SIZE = "256"
+#:
+#: Sharded, 256 is still not enough on the 16 GiB peer: every death lands on a
+#: multiple of the step — 30,208 (118 x 256), 32,512 (127 x 256), 20,224
+#: (79 x 256) — which is the same signature, one step larger. Halving it raises
+#: the ceiling measurably: the 40,030-token prompt that OOM'd at every 256 setting
+#: completed at 128 with zero OOM. It does not remove the wall — 46,026 still OOM'd,
+#: at 36,992 (289 x 128) — so 128 is a larger window, not an unbounded one.
+#: Overridable because the right value depends on the model and the pair:
+#:   MLX_PREFILL_STEP=128 mlxshard serve MODEL
+PREFILL_STEP_SIZE = os.environ.get("MLX_PREFILL_STEP", "256").strip() or "256"
 
 
 @dataclass

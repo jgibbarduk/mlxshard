@@ -1589,6 +1589,9 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         monkeypatch.setattr(model_ops, "resident_weights",
                             lambda p, m="": int(weights_gib * 2**30))
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: swap)
+        # Pinned: a shell that exports MLX_PREFILL_STEP=128 legitimately raises the
+        # ceiling to 40,000, and this test is about the step-256 contract.
+        monkeypatch.setattr(model_ops.pair, "PREFILL_STEP_SIZE", "256")
         return model_ops.context_budget("m", mode=mode, bits=bits)
 
     def test_a_loaded_machine_is_not_told_the_full_window(self, monkeypatch):
@@ -1657,6 +1660,8 @@ class TestAShardedWindowCannotExceedWhatThePairProved:
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(ws_gib * 2**30))
         monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(weights_gib * 2**30))
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: swap)
+        # Pinned: the ambient MLX_PREFILL_STEP must not choose this test's answer.
+        monkeypatch.setattr(model_ops.pair, "PREFILL_STEP_SIZE", "256")
         return model_ops.context_budget("m", mode=mode)
 
     def test_a_sharded_window_is_capped_at_the_proven_figure(self, monkeypatch):
@@ -1741,3 +1746,55 @@ class TestExposingTheApiIsDeliberate:
         assert importlib.reload(cfg).API_HOST == "127.0.0.1"
         monkeypatch.delenv("MLX_API_HOST", raising=False)
         importlib.reload(cfg)
+
+
+class TestThePrefillStepIsWhatKillsLargePrompts:
+    """A 40,030-token prompt died at every step-256 setting and passes at 128.
+
+    Every sharded OOM landed on a multiple of 256 — 30,208 (118x256), 32,512
+    (127x256), 20,224 (79x256) — which is the signature this repo already
+    documented for single-Mac serving: the binding constraint is transient
+    attention memory *per prefill step*, not the KV cache. At 40k the cache is
+    only ~2 GiB, so volume was never the problem; step x context was.
+
+    Measured sharded, same 40k prompt: step 256 OOM at 20,224-32,512; step 128
+    completed 40,030 with zero OOM. So the step is overridable and the default
+    stays 256 for single-Mac, where it already serves 52k.
+    """
+
+    def test_the_step_is_overridable(self, monkeypatch):
+        import importlib
+
+        from mlxshard import pair
+
+        monkeypatch.setenv("MLX_PREFILL_STEP", "128")
+        assert importlib.reload(pair).PREFILL_STEP_SIZE == "128"
+        monkeypatch.delenv("MLX_PREFILL_STEP", raising=False)
+        assert importlib.reload(pair).PREFILL_STEP_SIZE == "256"
+
+
+class TestALowerPrefillStepBuysALargerWindow:
+    """Step 128 raised the proven ceiling from 32k to 40k, so the cap must follow."""
+
+    def _budget(self, monkeypatch, step):
+        import importlib
+
+        from mlxshard import models as model_ops
+        from mlxshard import pair as pair_mod
+
+        monkeypatch.setenv("MLX_PREFILL_STEP", step)
+        importlib.reload(pair_mod)
+        monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
+        monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * 2**30))
+        monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(9.68 * 2**30))
+        monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.0)
+        budget = model_ops.context_budget("m", mode="shard")
+        monkeypatch.delenv("MLX_PREFILL_STEP", raising=False)
+        importlib.reload(pair_mod)
+        return budget
+
+    def test_step_128_allows_forty_thousand(self, monkeypatch):
+        assert self._budget(monkeypatch, "128") == 40_000
+
+    def test_step_256_stays_at_thirty_two(self, monkeypatch):
+        assert self._budget(monkeypatch, "256") == 32_000
