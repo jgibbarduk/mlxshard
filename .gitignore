@@ -1,0 +1,81 @@
+# Downloaded MLX weights live outside this repo (~/mlx-cluster/models). This
+# directory is NOT a placeholder: it collects whatever a tool writes into the
+# checkout — hf-xet download locks (`models/.locks/`), agent-harness metadata —
+# so ignore the whole thing rather than enumerating what happens to be there.
+models/
+
+# Python venv holding mlx-lm and its Metal kernels: 559 MB, rebuildable.
+backends/
+
+# LocalAI runtime leftovers from before the switch to `mlxcluster`.
+# caches, VRAM bookkeeping and chat blobs, not source.
+cache/
+data/
+configuration/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+# ruff writes .ruff_cache/.gitignore itself (`*`), so the directory is invisible
+# to git without a rule here — but relying on a tool to keep ignoring itself is
+# fragile, and `git check-ignore` reports it as unignored.
+.ruff_cache/
+.mypy_cache/
+.pyright/
+# Packaging/build output: `uv build`, and the editable install's metadata.
+dist/
+build/
+*.egg-info/
+
+# macOS
+.DS_Store
+
+# Local run artefacts
+*.log
+hosts.json
+# Registry, gates and defaults for THIS checkout, when redirected away from
+# ~/mlx-cluster (tests do this via MLX_REGISTRY; a developer may too).
+registry.json
+removed.json
+defaults.json
+*.tmp
+*.lock.tmp
+
+# Repowise index and generated editor scaffolding. The index is 6.9 MB of derived
+# data, rebuilt by `repowise init`; the editor files are generated, not authored.
+.repowise/
+.claude/
+.vscode/
+.github/copilot-instructions.md
+
+# Vendored agent tooling, not product source. `npx skills install` restores the
+# exact set from skills-lock.json (which IS tracked); the copies are third-party
+# skill text and would add 35 directories of noise to every diff.
+.agents/
+.omp/
+
+.coverage
+coverage.xml
+htmlcov/
+# Editor state that is per-machine, not project policy.
+.idea/
+*.swp
+*.swo
+
+# Packed-runtime venv (Python 3.15, 391 MB): rebuildable from
+# lamq-requirements.lock with `task packed:setup`.
+# `uv run` creates this on first use. Never commitable: a venv is a
+# build artefact, and this one is a different interpreter than the runtime.
+.venv/
+.venv-lamq/
+
+# Benchmark history: a cache of observations, rebuilt by re-running
+# `task bench:matrix`. Deleting it loses history and nothing else.
+docs/benchmarks/history.db
+
+# A literal "$HOME" directory, from a shell variable inside single quotes in a
+# go-task template. It held 11 GB of model weights and 8 files that reached main
+# once. Nothing legitimate is ever named $HOME.
+$HOME/
+sources/

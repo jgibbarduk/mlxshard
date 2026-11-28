@@ -1,0 +1,130 @@
+"""Pointing omp at whatever is being served.
+
+omp's provider entry is rewritten rather than extended, because `mlx_lm.server`
+treats any model id other than `default_model` as a filesystem path and reloads,
+destroying the resident model. Only one model is resident, so a second live entry
+would be a broken one.
+"""
+
+from __future__ import annotations
+
+from .config import OMP_MODELS, PROVIDER, CLUSTER_DEFAULT
+from .registry import ModelEntry, context_window
+from .shell import log
+
+
+def write_omp_entry(entry: ModelEntry) -> bool:
+    """Point omp's provider at the running pair.
+
+    The id is always `default_model`: mlx_lm.server treats any other string as a
+    literal path and reloads, destroying the resident model. Several ids cannot
+    all be live at once either, since only one model is resident — so the entry
+    is rewritten rather than added alongside. The packed runtime accepts any id,
+    so the same value serves both runtimes unchanged.
+    """
+    block = (
+        f"    {PROVIDER}:\n"
+        f"        baseUrl: http://127.0.0.1:{CLUSTER_DEFAULT.api_port}/v1\n"
+        f"        api: openai-completions\n"
+        f"        auth: none\n"
+        f"        models:\n"
+        f"            - contextWindow: {_context_window(entry)}\n"
+        f"              id: default_model\n"
+        f"              name: {entry.name}{_mode_label(_model_path(entry))}\n"
+        f"              maxTokens: 8192\n"
+        f"              reasoning: true\n"
+    )
+    try:
+        text = OMP_MODELS.read_text()
+    except OSError as exc:
+        log(f"cannot read {OMP_MODELS}: {exc}")
+        return False
+
+    replaced, ok = _replace_provider_block(text, block)
+    if not ok:
+        log(f"no '{PROVIDER}:' provider block found in {OMP_MODELS}")
+        return False
+    OMP_MODELS.write_text(replaced)
+    return True
+
+
+def _replace_provider_block(text: str, block: str) -> tuple[str, bool]:
+    """Swap the provider's YAML block, keeping every other provider intact."""
+    lines = text.splitlines(keepends=True)
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == f"{PROVIDER}:":
+            start = index
+            break
+    if start is None:
+        return text, False
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        stripped = lines[index]
+        if stripped.strip() and not stripped.startswith("        ") and not stripped.startswith("    "):
+            end = index
+            break
+        if stripped.startswith("    ") and not stripped.startswith("        "):
+            end = index
+            break
+    return "".join(lines[:start] + [block] + lines[end:]), True
+
+
+# --------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------
+
+
+
+def omp_context_window(entry: ModelEntry, *, mode: str = "") -> int:
+    """Prompt window to advertise to omp: what this machine can actually serve.
+
+    Capped by KV headroom, not by the trained window. Measured here: 17.76 GiB
+    of Metal working set, so a 7.49 GiB model leaves ~9 GiB for KV — about 48k
+    tokens at 41 KiB/token, against a config that advertises 262,144. Telling
+    omp the trained figure makes it plan turns the server cannot hold, which
+    surfaces as an out-of-memory mid-request rather than a clean refusal.
+
+    `mode` is the serving mode the window is being advertised for: sharded models
+    hold only their share of the weights here, so they have far more KV headroom
+    than a whole-model calculation gives them.
+    """
+    from . import models, packed
+
+    path = _model_path(entry)
+    if packed.is_packed(path):
+        # A packed server refuses anything past the --context it was started
+        # with; its trained window is pure fiction for a client.
+        return packed.context_window()
+
+    trained = context_window(path)
+    if not trained:
+        return 32768
+
+    servable = models.context_budget(path, mode=mode)
+    # context_budget falls back to min(target, window) when it cannot measure
+    # the machine; in that case the trained window is the honest answer.
+    return min(trained, servable) if servable else trained
+
+
+def _context_window(entry: ModelEntry) -> int:
+    """Backwards-compatible alias; prefer `omp_context_window`."""
+    return omp_context_window(entry)
+
+
+def _mode_label(model_path: str) -> str:
+    """State where the model actually runs, so omp's display name is not a lie.
+
+    The entry previously always said "2x Mac, sharded", including when the model
+    was served on this Mac alone.
+    """
+    from .pair import fits_one_mac
+
+    return " (this Mac)" if fits_one_mac(model_path) else " (2 Macs, sharded)"
+
+
+def _model_path(entry: ModelEntry) -> str:
+    """Resolved weights directory for an entry."""
+    from .config import entry_path
+
+    return entry_path(entry)

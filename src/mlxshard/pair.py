@@ -1,0 +1,1302 @@
+"""Starting and stopping the two-rank pair.
+
+Hard-won invariants, each from a failure this pair actually produced:
+
+1. Both ranks get a **byte-identical** `--model`. `mlx_lm.server` compares only
+   world size, so two different paths would serve two different sets of weights
+   with HTTP 200 and no error anywhere.
+2. Exactly one model is resident. Reloading in place needs the sum of both
+   models' weights at once and OOMs the 16 GiB peer even after
+   `mx.clear_cache()`.
+3. Readiness means "a real completion came back", not "the port is open":
+   `/health` is created before the model thread loads the weights.
+4. Both ranks are started with the same ring hostfile, and rank 1 is launched
+   **immediately** after rank 0 -- never after a wait for rank 0's port. In a
+   2-rank ring rank 1 connects before it accepts (rank 0 does the reverse), and
+   `mx.distributed.init` runs before the weights load, so rank 0 binds within
+   seconds; a rank 1 that starts late burns its 5 connect attempts
+   (`CONN_ATTEMPTS`, 1 s exponential) and reports ETIMEDOUT as if the cable
+   were faulty. `MLX_RING_SOURCE_IPS` pins the egress address on both ranks;
+   without it the kernel picks by route lookup and the SYN can leave on Wi-Fi.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+from . import api
+from .config import (
+    LAMQ_PY,
+    ModePolicy,
+    Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
+    TEMPLATE_ARGS, VENV_PY, capabilities, model_dir, model_type_of,
+)
+from .shell import Shell, log
+
+#: Swap in use above which a load should be expected to fail on memory pressure
+#: rather than on model size. Measured: an OOM at prefill with 93% of swap used,
+#: on a model that then passed every gate once the swap was reclaimed.
+SWAP_DANGER = 0.80
+
+#: KV-cache quantization, passed to the server shim. 8-bit roughly halves KV
+#: memory and leaves attention quality effectively unchanged in practice; 4-bit
+#: doubles it again but is not yet measured for quality on these models.
+KV_BITS = 8
+
+#: Start quantizing at the first token. Upstream defaults to 5000, which lets the
+#: cache grow in fp32 first -- the allocation that actually overflows. 0 spends the
+#: saving from the beginning.
+QUANTIZED_KV_START = 0
+
+
+#: Fraction of this machine's Metal working set a model may occupy when served
+#: on one Mac. Measured: a 7.74 GiB model at 44% of the 24 GiB Pro's working set
+#: decoded at 11.3 tok/s, so this leaves real KV headroom rather than scraping by.
+SINGLE_RANK_BUDGET = 0.75
+
+#: Fraction of a rank's working set the sharded half may occupy. Measured: a
+#: 15.7 GiB model at 7.85 GiB/rank loaded and then died on its first generation
+#: with a Metal `Insufficient Memory` command-buffer failure, while a 7.7 GiB
+#: model at 3.87 GiB/rank ran fine. This was a bare 0.55 inside
+#: `models._gate_memory`; it lives here because `discover` needs the same number
+#: to decide whether a split is feasible at all.
+SHARD_RANK_BUDGET = 0.55
+
+#: How long a shard start may take before it is called a failure, in seconds.
+#: Measured cold load for a 15.7 GiB model on this pair is ~60 s, so this is
+#: several times the observed figure rather than a tight bound.
+READY_TIMEOUT = 420.0
+
+#: Upstream defaults `--max-tokens` to 512, which truncates a coding turn
+#: mid-edit and shows up as `finish_reason: "length"`. In distributed mode the
+#: batch trimming path never runs, so `--prompt-cache-size` (entry count) is the
+#: only cache control that applies.
+#:
+#: Four entries, not one. A resident prefix is worth 140x: measured on
+#: Qwen3-4B-OBL-262k, a 15k-token prompt costs 37.9 s cold and 0.27 s warm. With
+#: a single slot, a second omp session (or any `mlx run`) evicts the conversation
+#: already in progress, and the user pays the whole prefill again. The byte cap
+#: below remains the real memory budget, so entries are evicted by size.
+MAX_TOKENS = "8192"
+PROMPT_CACHE_ENTRIES = "4"
+
+#: Hard cap on total prompt-cache bytes. The entry count alone is not a memory
+#: budget: four 26k-token caches at 8-bit KV is ~5.6 GiB, which exceeds the 5.3 GiB
+#: of headroom this Mac has after the weights, and Metal then fails mid-prefill
+#: with "Insufficient Memory". 3 GiB leaves room for activations.
+PROMPT_CACHE_BYTES = str(3 * 1024**3)
+
+#: Tokens per prefill step. Upstream defaults to 2048, and with it the same 52k
+#: prompt OOM'd at exactly 26,624 tokens (13 x 2048) whether the KV cache was fp16
+#: or 8-bit — so the binding constraint was transient attention memory per step,
+#: not the cache. Measured ceiling on this Mac for that prompt: 26,624 at 2048,
+#: >34,816 at 512, and 52,190 (the whole thing, zero OOM) at 256.
+PREFILL_STEP_SIZE = "256"
+
+
+@dataclass
+class StartResult:
+    """Outcome of a start attempt, with enough detail to explain a failure."""
+
+    ok: bool
+    detail: str = ""
+    seconds: float = 0.0
+
+
+def stop(shell: Shell | None = None) -> None:
+    """Kill both ranks. Idempotent: a stopped pair is not an error."""
+    shell = shell or Shell()
+    shell.local(["pkill", "-9", "-f", SERVER_PATTERN])
+    shell.peer_kill()
+    time.sleep(1.0)
+
+
+#: How the peer is asked about its own rank. Deliberately plain ssh commands
+#: rather than an HTTP or gRPC service on the peer:
+#:
+#: * the peer is headless and does not have this package installed;
+#: * `Shell.remote` already exists, already sets the PATH rank 1 needs, and is
+#:   the one module allowed to touch a machine;
+#: * a daemon would add a port, auth, a plist and a version handshake to answer
+#:   four questions — is it running, which model, what does it log, kill it.
+#:
+#: What was actually missing was not an interface but SUPERVISION: nothing
+#: restarted a dead rank 1, because `pair.start` held it in a single ssh session
+#: whose exit left the peer with an orphan that NECP then blocks (see
+#: `Shell.remote_detached`). These verbs are what a supervisor can call.
+def peer_state(shell: Shell | None = None) -> dict:
+    """The peer's rank 1 as it reports itself: running, pid, model.
+
+    One ssh round trip, because every caller wants all of it at once and the peer
+    is the peer — three extra round trips is three chances for a 30 s timeout on
+    a sleeping machine.
+    """
+    shell = shell or Shell()
+    probe = (
+        f"p=$(pgrep -f {shlex.quote(SERVER_PATTERN)} | head -1); "
+        'if [ -n "$p" ]; then echo "running=yes"; echo "pid=$p"; '
+        f'echo "model=$(ps -o args= -p \"$p\" | tr \" \" \"\\n\" '
+        '| grep -A1 -- \"--model\" | tail -1)"; '
+        'else echo "running=no"; fi; '
+        f'test -f {shlex.quote(RANK1_LOG)} && '
+        f'tail -n 5 {shlex.quote(RANK1_LOG)}'
+    )
+    out = shell.remote(probe, timeout=30).stdout or ""
+    state: dict = {"running": False, "pid": "", "model": ""}
+    for line in out.splitlines():
+        key, _, value = line.partition("=")
+        if key == "running":
+            state["running"] = value == "yes"
+        elif key in ("pid", "model"):
+            state[key] = value
+    return state
+
+
+def peer_kill(shell: Shell | None = None) -> bool:
+    """Kill rank 1 on the peer. True when it is gone afterwards.
+
+    Verified rather than assumed: `pkill` exits 0 for "matched and signalled",
+    which is not the same as "dead", and a rank 0 restart against a surviving
+    rank 1 binds a second ring.
+    """
+    shell = shell or Shell()
+    shell.peer_kill()
+    for _ in range(10):
+        if not shell.peer_running():
+            return True
+        time.sleep(0.5)
+    shell.remote(f"pkill -9 -f {shlex.quote(SERVER_PATTERN)} 2>/dev/null || true",
+                 timeout=30)
+    return not shell.peer_running()
+
+
+def peer_start(shell: Shell | None = None, *, model_path: str = "",
+               mode: str = "shard") -> StartResult:
+    """Start rank 1 on the peer as a detached process, and confirm it is alive.
+
+    Ownership is the difference from `start`: `start` holds rank 1 inside an ssh
+    session this process keeps open, which is right for a foreground `serve` and
+    wrong for a supervisor whose own lifetime is unrelated to the pair's.
+
+    That ssh session is not a convenience. `Shell.remote_detached` documents the
+    measurement: a rank 1 orphaned (ppid 1, no controlling session) has every
+    connect denied by the peer's NECP policy engine, `errno=65 EHOSTUNREACH`, and
+    the pair never forms. So a detached rank 1 is expected NOT to join a ring —
+    this verb exists for the cases that do not need a ring (restarting rank 1 so
+    its process exists after an eviction, `peer_kill`, diagnostics), and the ring
+    case still goes through `start`.
+
+    `StartResult` matches `start`, so callers have one shape.
+    """
+    shell = shell or Shell()
+    started = time.time()
+    if not model_path:
+        return StartResult(False, "peer_start needs a model path", 0.0)
+    if shell.peer_running():
+        return StartResult(True, "rank 1 already running", 0.0)
+
+    command = rank1_command(shell.cluster, model_path, mode=mode)
+    launched = shell.remote(
+        f"mkdir -p $(dirname {shlex.quote(RANK1_LOG)}); "
+        f"nohup {command} > {shlex.quote(RANK1_LOG)} 2>&1 & echo started",
+        timeout=60,
+    )
+    if launched.returncode != 0:
+        return StartResult(
+            False,
+            f"could not launch rank 1 on the peer: "
+            f"{(launched.stderr or launched.stdout or '').strip()[:200]}",
+            time.time() - started,
+        )
+    # "Started" is not "joined": the process can exit within a second on a bad
+    # path or a missing model, and reporting that as success is the failure this
+    # whole verb exists to avoid.
+    for _ in range(30):
+        if shell.peer_running():
+            return StartResult(True, "rank 1 running", time.time() - started)
+        time.sleep(1.0)
+    return StartResult(
+        False,
+        "rank 1 exited immediately; its output is in the ssh session's log, not "
+        "on the peer — see the peer's own process list with `mlxshard ps`",
+        time.time() - started,
+    )
+
+
+_WORKING_SET_PROBE = (
+    "import mlx.core as mx; "
+    "print(int(mx.device_info()['max_recommended_working_set_size']))"
+)
+
+
+def local_working_set() -> int:
+    """This machine's Metal ceiling in bytes, or 0 when MLX is unavailable.
+
+    Two paths, because the CLI no longer necessarily runs on an MLX interpreter.
+    Installed as a `uv tool`, the CLI lives in an isolated env with no `mlx` at
+    all, so the in-process import fails and this used to return 0 silently. A
+    zero ceiling makes `_gate_memory` reject *every* model as too large, which
+    looks like a model problem rather than a packaging one.
+
+    The in-process import is still tried first: when the CLI happens to run on
+    venv312 (as tests and the old launcher did) it is exact and free. Otherwise
+    the probe is re-run under the interpreter that will actually serve the model,
+    which is the same interpreter `rank0_command` launches.
+
+    The interpreter is read from config rather than passed in: it must be the
+    one `rank0_command` launches, and a parameter would let a caller silently
+    probe a different environment than the one that serves.
+    """
+    try:
+        import mlx.core as mx
+
+        return int(mx.device_info()["max_recommended_working_set_size"])
+    except Exception:  # noqa: BLE001 - a probe must not crash the CLI
+        pass
+
+    if not VENV_PY.is_file():
+        return 0
+    try:
+        out = subprocess.run(
+            [str(VENV_PY), "-c", _WORKING_SET_PROBE],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        return int(out.stdout.strip()) if out.returncode == 0 else 0
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return 0
+
+
+def swap_used_fraction() -> float:
+    """Fraction of this machine's swap in use, or 0.0 when unmeasurable.
+
+    A load that would fit Metal's working set can still fail when the machine is
+    already deep in swap: Metal then reports "Insufficient Memory" from a command
+    buffer at prefill, which looks exactly like a model too large to run. It is
+    not - it is other processes' memory having been paged out and never released.
+    Observed here: a 140k-token prefill OOM'd at 47k while swap sat at 14.3 of
+    15.4 GB; the same model loaded and passed every gate after the swap was
+    reclaimed.
+    """
+    try:
+        out = subprocess.run(
+            ["sysctl", "-n", "vm.swapusage"],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    numbers = re.findall(r"(?:total|used)\s*=\s*([\d.]+)M", out)
+    if len(numbers) < 2:
+        return 0.0
+    total, used = float(numbers[0]), float(numbers[1])
+    return used / total if total > 0 else 0.0
+
+
+def weights_bytes(model_path: str) -> int:
+    """Total size of a model's weights, or 0 when unreadable.
+
+    Recursive on purpose. Three layouts put weights below the top level:
+    `transformer/0.safetensors` in an mflux image pack, `mlx-4bit/` in a tiered
+    repo, and `steering.safetensors` beside `.npz` members in a packed
+    checkpoint. A top-level scan reports all three as 0 bytes, which inverts
+    "does not fit" into "fits trivially" and silently corrupts the serving-mode
+    decision.
+
+    Packed checkpoints are asked separately because their real weights are
+    `.npz`, which no safetensors glob sees.
+    """
+    from . import packed
+
+    if packed.is_packed(model_path):
+        return packed.weights_bytes(model_path)
+
+    total = 0
+    try:
+        for entry in Path(model_path).rglob("*.safetensors"):
+            total += entry.stat().st_size
+    except OSError:
+        return 0
+    return total
+
+
+def fits_one_mac(model_path: str) -> bool:
+    """Can this machine hold the whole model with room for KV cache?
+
+    Sharding is not free: measured 9.75 tok/s across both Macs against 11.3 on
+    this one alone, because every rank waits on the other per token. So shard
+    only when a model genuinely does not fit here.
+    """
+    return bool(fit_report(model_path)["fits"])
+
+
+def fit_report(model_path: str, *, working_set: int | None = None) -> dict:
+    """The single/shard decision, with the numbers behind it.
+
+    `fits_one_mac` answers yes/no; this answers "and how close?". The budget is
+    `working_set * SINGLE_RANK_BUDGET`, and every caller that computed it inline
+    (a quantisation task, a catalog classifier) could disagree with this one
+    after a constant change. One helper, so they cannot.
+
+    `working_set` lets a caller that classifies many models hoist the probe: it
+    is one subprocess, and `list` would otherwise pay for it per model.
+    """
+    weights = weights_bytes(model_path)
+    working_set = working_set if working_set is not None else local_working_set()
+    budget = int(working_set * SINGLE_RANK_BUDGET) if working_set else 0
+    return {
+        "weights_gib": weights / 2**30,
+        "budget_gib": budget / 2**30,
+        "fits": bool(weights and budget and weights <= budget),
+        "headroom_gib": (budget - weights) / 2**30 if budget else 0.0,
+    }
+
+
+#: How a model would actually be served. One vocabulary for `list`'s PLAN column,
+#: `ps`'s observed column, and the launcher's `--pipeline` decision, so the three
+#: cannot describe the same model three different ways.
+#:
+#: `single` is one Mac (fastest measured: 11.3 tok/s against 9.75 sharded).
+#: `pipeline` and `tensor` are both sharded; pipeline is the difference between
+#: 45.3 and 12.1 tok/s on this pair, and only 9 of 125 architectures implement it.
+#: `unsupported` means the model does not fit here and the architecture cannot be
+#: split at all, so no command would serve it.
+#: `no-peer` means it would shard fine but no second Mac is configured, so the
+#: plan is one environment variable away rather than impossible.
+SERVE_SINGLE = "single"
+SERVE_PIPELINE = "pipeline"
+SERVE_TENSOR = "tensor"
+SERVE_UNSUPPORTED = "unsupported"
+SERVE_NO_PEER = "no-peer"
+
+
+def _pipeline_override() -> bool | None:
+    """`MLX_FORCE_PIPELINE=0|1` as an explicit answer, else None.
+
+    Only `task bench:pipeline` sets it: that comparison must run both arms on one
+    model, including the arm the architecture check would refuse.
+    """
+    forced = os.environ.get("MLX_FORCE_PIPELINE", "").strip()
+    return (forced == "1") if forced in ("0", "1") else None
+
+
+def plan_from_facts(facts: dict, *, fits: bool, peer: bool = True) -> str:
+    """The serve plan from an architecture's capability facts and the fit answer.
+
+    Pure, so `list` classifies a whole table from ONE capability probe instead of
+    forking one per model. `facts` is a `config.capabilities` row (`found`,
+    `shard_owner`, `has_pipeline`).
+
+    `fits` means "this Mac can hold the whole model", which is `fit_report`. It
+    is checked first because one Mac is always the fastest configuration and the
+    architecture's capabilities are then irrelevant.
+
+    `peer` is whether a second Mac is configured. A model that does not fit here
+    and would shard fine is `no-peer`, not `unsupported`: one of those is fixed
+    by setting `MLX_PEER`, and reporting them the same way would tell a
+    single-Mac user their model is impossible when it is not.
+    """
+    if fits:
+        return SERVE_SINGLE
+    if not facts.get("found"):
+        return SERVE_UNSUPPORTED
+    forced = _pipeline_override()
+    has_pipeline = forced if forced is not None else bool(facts.get("has_pipeline"))
+    if not (has_pipeline or facts.get("shard_owner")):
+        return SERVE_UNSUPPORTED
+    if not peer:
+        return SERVE_NO_PEER
+    return SERVE_PIPELINE if has_pipeline else SERVE_TENSOR
+
+
+def serve_plan(model_path: str, *, mode: str = "", context_tokens: int | None = None,
+               facts: dict | None = None, peer: bool | None = None) -> str:
+    """How `use`/`serve` would serve this model, given an optional forced mode.
+
+    The single source of truth for `list`'s PLAN column and the expected half of
+    `ps`: both ask "what would starting this do?", and the launcher answers it
+    with the same two inputs — `_serving_mode`, then whether the architecture
+    implements `pipeline()` (via `plan_from_facts`, which also owns the
+    `MLX_FORCE_PIPELINE` override).
+
+    `facts` lets a caller that already holds a `capability_table` row skip the
+    probe; `list` passes one per model from a single bulk probe. `peer` defaults
+    to the configured cluster, and is a parameter so a test can ask the question
+    without a machine.
+    """
+    resolved = _serving_mode(model_path, mode, context_tokens=context_tokens)
+    if resolved == "single":
+        # No probe needed: one Mac is one Mac whatever the architecture can do.
+        return SERVE_SINGLE
+    if facts is None:
+        facts = capabilities(model_type_of(model_path), VENV_PY)
+    if peer is None:
+        peer = CLUSTER_DEFAULT.peer_configured
+    return plan_from_facts(facts, fits=False, peer=peer)
+
+
+def serve_plans(entries: dict) -> dict[str, str]:
+    """Serve plan for each registry entry, from ONE capability probe.
+
+    `serve_plan` per entry would fork twice each (the capability probe and the
+    Metal ceiling), so both machine constants are read once and handed to the pure
+    `plan_from_facts`. `list` is the caller; the decision itself stays in this
+    module so the table, `ps` and the launcher share one answer.
+
+    Paths come from `config.entry_path`, not `model_dir(name)`: a model pulled
+    into an external store has no weights under its derived directory, and every
+    such model would otherwise report "single" for the wrong reason.
+    """
+    from .config import capability_table, entry_path, model_type_of
+
+    try:
+        table = capability_table(VENV_PY)
+    except Exception:  # noqa: BLE001 - a missing interpreter is `doctor`'s job
+        table = {}
+    working_set = local_working_set()
+    peer = CLUSTER_DEFAULT.peer_configured
+    plans: dict[str, str] = {}
+    for name, entry in entries.items():
+        path = entry_path(entry)
+        fits = bool(fit_report(path, working_set=working_set)["fits"])
+        type_name = model_type_of(path)
+        facts = table.get(type_name, {"found": False}) if type_name else {"found": False}
+        plans[name] = plan_from_facts(facts, fits=fits, peer=peer)
+    return plans
+
+
+def supports_pipelining(model_path: str) -> bool:
+    """Whether this architecture implements `pipeline()` in mlx-lm.
+
+    `--pipeline` is not universal: 9 of 125 model modules implement it, and
+    `mlx_lm.sharded_load` raises `The model does not support pipelining but a
+    pipeline_group was provided` for the rest. Passing it unconditionally left
+    rank 1 dead while rank 0 answered HTTP 503 repeatedly — measured on
+    Qwen3-14B, whose `qwen3` module supports tensor `shard()` but has no
+    `pipeline`.
+
+    Detection mirrors `sharded_load`, which hasattr-checks `model.model.pipeline`:
+    some class in the module must define it. The class name varies (`pipeline`
+    sits on `Qwen3_5TextModel`, not `Model` or `TextModel`), so every class the
+    module defines is checked rather than guessing one name.
+
+    This is `plan_from_facts(...) == SERVE_PIPELINE` for a model that does not
+    fit, so the launcher and the PLAN column cannot disagree about whether a
+    model gets `--pipeline`.
+    """
+    forced = _pipeline_override()
+    if forced is not None:
+        return forced
+    model_type = model_type_of(model_path)
+    if not model_type:
+        return False
+    return bool(capabilities(model_type, VENV_PY).get("has_pipeline"))
+
+
+def rank0_command(cluster: Cluster, model_path: str, *, mode: str = "single") -> list[str]:
+    """The rank 0 argv. Also asserted by tests: paths must not diverge.
+
+    Runs upstream `mlx_lm.server` directly: as of mlx-lm 0.32.2 it has native
+    `--kv-bits`, `--kv-group-size` and `--quantized-kv-start`, which is exactly
+    what `mlxshard.server_shim` patched in by hand on 0.31.3.
+
+    KV quantization is skipped for MLA architectures. `glm4_moe_lite`'s attention
+    calls `.swapaxes` on what `cache.update_and_fetch` returns, but
+    `QuantizedKVCache` returns a pair of 3-tuples instead of a tensor, so a
+    quantized cache raises `AttributeError: 'list' object has no attribute
+    'swapaxes'` on the first token. GLM must run fp16.
+    """
+    argv = [
+        str(cluster.venv_py), "-m", "mlx_lm.server",
+        "--model", model_path,
+        "--host", "127.0.0.1",
+        "--port", str(cluster.api_port),
+        "--max-tokens", MAX_TOKENS,
+        "--prompt-cache-size", PROMPT_CACHE_ENTRIES,
+        "--prompt-cache-bytes", PROMPT_CACHE_BYTES,
+        "--prefill-step-size", PREFILL_STEP_SIZE,
+        "--log-level", "INFO",
+    ]
+    if mode == "shard" and supports_pipelining(model_path):
+        # Pipeline parallelism, not tensor parallelism. Measured on this pair,
+        # same model and prompt: tensor parallel 12.1 tok/s, pipeline 45.3.
+        # `--pipeline` is store_true upstream, so without it mlx_lm splits every
+        # layer across the ranks and all 48 pay a Thunderbolt round trip per
+        # token instead of only the stage boundary.
+        #
+        # Only where the architecture implements pipeline(): passing it to one
+        # that does not makes sharded_load raise on rank 1 while rank 0 serves
+        # HTTP 503 forever. Those models fall back to tensor parallelism.
+        argv += ["--pipeline"]
+    kv = kv_bits_for(model_path, mode=mode)
+    if mode == "single" and kv:
+        argv += ["--kv-bits", str(KV_BITS),
+                 "--quantized-kv-start", str(QUANTIZED_KV_START)]
+    template_args = template_args_for(model_path)
+    if template_args:
+        argv += ["--chat-template-args", template_args]
+    return argv
+
+
+#: Model types whose attention is incompatible with a quantized KV cache.
+#:
+#: Two distinct causes, both fatal at load rather than degrades:
+#:
+#: * **MLA** caches a latent plus a rope key and reads them back as tensors; the
+#:   quantized cache returns a tuple-of-tuples instead, so the first token raises
+#:   `AttributeError: 'list' object has no attribute 'swapaxes'`.
+#: * **Sliding-window** models get a `RotatingKVCache`, and mlx-lm does not
+#:   implement quantisation for it at all: `NotImplementedError: RotatingKVCache
+#:   Quantization NYI`. Measured on gpt-oss-20b — it is the only model here that
+#:   hits this path, and the failure arrives after the weights have loaded.
+MLA_MODEL_TYPES = frozenset({"glm4_moe_lite", "deepseek_v2", "deepseek_v3",
+                             "deepseek_v32", "kimi_k25",
+                             # Rotating (sliding-window) cache: no quantizer.
+                             "gpt_oss"})
+
+
+def template_args_for(model_path: str) -> str:
+    """Chat-template arguments for this model, or "" when none are needed."""
+    return TEMPLATE_ARGS.get(model_type_of(model_path), "")
+
+
+def kv_bits_for(model_path: str, *, mode: str = "single") -> int:
+    """KV quantization bits for this model in this mode; 0 means fp16 cache.
+
+    Always 0 when sharding. Measured on this pair: the same 3bit
+    Qwen3-Coder-30B sharded across two ranks answers coherently with an fp16
+    cache ("```python\\nreversed_string = lambda s: s[::-1]\\n```") but returns
+    incoherent token soup with `--kv-bits 8`, while a single Mac is coherent
+    either way. The quantized cache's dtype takes part in the attention
+    collectives, so the two ranks disagree numerically as soon as it is on.
+    """
+    if mode == "shard":
+        return 0
+    model_type = model_type_of(model_path)
+    if not model_type:
+        return KV_BITS  # unknown config: keep the documented default
+    return 0 if model_type in MLA_MODEL_TYPES else KV_BITS
+
+
+def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> str:
+    """The rank 1 shell command. Same flags as rank 0, by contract.
+
+    KV quantization belongs on both ranks or neither: the ranks run identical
+    collectives, and a cache of a different dtype changes which collective the
+    attention issues. `kv_bits_for` already returns 0 for architectures that cannot
+    be quantized, so one call keeps the two in step.
+    """
+    kv = kv_bits_for(model_path, mode=mode)
+    template_args = template_args_for(model_path)
+    # $HOME-relative, not absolute: the peer may have a different home path,
+    # and rank 0 must not bake its own path into rank 1's command. Derived from
+    # cluster.hostfile so a non-default hostfile is still honoured, rather than
+    # hardcoding ~/mlx-cluster/hosts.json and silently ignoring the cluster.
+    hostfile = "$HOME/" + str(cluster.hostfile).replace(str(HOME) + "/", "", 1)
+
+    # A plain `env VAR=... python ...` command, deliberately: remote_detached
+    # runs it as `nohup {cmd} &`, and nohup takes a command, not a compound
+    # statement. A retry loop here needs `sh -c`, which wraps the whole script
+    # in single quotes and stops $HOME and $(seq ...) expanding -- rank 1 then
+    # dies with "No such file or directory: $HOME/..." on every attempt. It also
+    # cannot help: rank 1 must join before rank 0 binds, so a retry that starts
+    # late fails the same way. This form is the one that served the pair.
+    flags = [
+        # Quoted: this string is executed by the peer's shell, and a model name is
+        # registry data (hand-editable, and `pull --name` takes it from the user).
+        # Unquoted, a name with a space splits the flag and one with `;` runs a
+        # second command on the peer.
+        f"--model {shlex.quote(model_path)}",
+        f"--max-tokens {MAX_TOKENS}",
+        f"--prompt-cache-size {PROMPT_CACHE_ENTRIES}",
+        f"--prompt-cache-bytes {PROMPT_CACHE_BYTES}",
+        f"--prefill-step-size {PREFILL_STEP_SIZE}",
+    ]
+    if mode == "shard" and supports_pipelining(model_path):
+        # Same parallelism strategy as rank 0, or the pair cannot split layers.
+        # Both ranks must agree: one with `--pipeline` and one without form
+        # different groups and the load fails.
+        flags.append("--pipeline")
+    if kv:
+        flags.append(f"--kv-bits {kv} --quantized-kv-start {QUANTIZED_KV_START}")
+    if template_args:
+        # Quoted: the value contains JSON braces and a space.
+        flags.append(f"--chat-template-args {shlex.quote(template_args)}")
+    return (
+        f"env MLX_HOSTFILE={hostfile} MLX_RANK=1 "
+        f"MLX_RING_SOURCE_IPS={_ring_source_ip(cluster, rank=1)} "
+        f"{cluster.peer_python()} "
+        f"-m mlx_lm.server " + " ".join(flags)
+    )
+
+
+def write_hostfile(cluster: Cluster, shell: Shell) -> str:
+    """Write the ring hostfile from the machines' *live* addresses.
+
+    A stale hostfile is the most misleading failure this setup has: MLX tries to
+    bind an address the machine no longer has and reports `Couldn't bind socket
+    (error: 49)`, which reads like a missing Thunderbolt link. The addresses are
+    link-local and change when the cable moves or the machines reboot, so they
+    are discovered here rather than cached.
+    """
+    mine = _interface_address(cluster.local_iface)
+    if not mine:
+        raise RuntimeError(
+            f"no Thunderbolt address on this Mac: check the cable and that "
+            f"{cluster.local_iface} has an address"
+        )
+    if not cluster.peer_configured:
+        raise RuntimeError(
+            "no peer configured: set MLX_PEER to the second Mac's ssh target"
+        )
+    theirs = _peer_address(cluster)
+    if not theirs:
+        raise RuntimeError(
+            f"no Thunderbolt address on the peer: it is configured as "
+            f"{cluster.peer} but {cluster.local_iface}'s subnet has no address "
+            f"there — check the cable and the peer's ssh reachability"
+        )
+    content = json.dumps([f"{mine}:{cluster.ring_port}", f"{theirs}:{cluster.ring_port}"])
+    cluster.hostfile.write_text(content + "\n")
+    # The peer copy must be verified, not assumed. A failed ssh here leaves a
+    # stale hostfile on rank 1 while rank 0 has a fresh one -- both ranks then
+    # bind/connect to different addresses and MLX reports the error-60 timeout.
+    # Shell.local turns a timeout into returncode 124 rather than raising, and
+    # subprocess.TimeoutExpired is not an OSError, so a bare try/except cannot
+    # catch this; the returncode has to be checked.
+    written = shell.remote(
+        f'printf %s {shlex.quote(content)} > {shlex.quote(str(cluster.hostfile))}',
+        timeout=30,
+    )
+    if written.returncode != 0:
+        raise RuntimeError(
+            f"could not write the hostfile on the peer (rc={written.returncode}): "
+            f"{(written.stderr or '').strip()[:200]}"
+        )
+    return content
+
+
+def _interface_address(iface: str) -> str:
+    """IPv4 address of a local interface, or ''."""
+    result = subprocess.run(
+        ["ifconfig", iface], capture_output=True, text=True, timeout=10,
+    )
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "inet":
+            return parts[1]
+    return ""
+
+
+def _peer_address(cluster: Cluster, shell: Shell | None = None) -> str:
+    """The peer's address on the same Thunderbolt subnet as this machine.
+
+    Through `Shell.remote` rather than a raw ssh call: that is the one place that
+    sets the peer's PATH, and a second ssh convention here is exactly the drift
+    `shell.py`'s "only module that touches the machines" contract exists to stop.
+    """
+    local = _interface_address(cluster.local_iface)
+    subnet = local.rsplit(".", 1)[0] if local.count(".") == 3 else ""
+    if not subnet:
+        return ""
+    result = (shell or Shell(cluster)).remote("ifconfig", timeout=30)
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "inet" and parts[1].startswith(subnet + "."):
+            return parts[1]
+    return ""
+
+
+def _ring_source_ip(cluster: Cluster, *, rank: int) -> str:
+    """The Thunderbolt address a rank should connect from, for MLX_RING_SOURCE_IPS.
+
+    MLX binds this before `connect()` (PR #4757). Without it the kernel picks
+    the egress interface by route lookup, which on a Mac whose Wi-Fi holds a
+    link-local route can send the ring's SYN out the wrong interface -- the
+    socket sits in SYN_SENT and the rank dies with `Couldn't connect (error:
+    60)` while `ping` and a plain `nc` to the same endpoint still work.
+
+    Rank 0 is this Mac, rank 1 the peer, matching the hostfile order.
+    """
+    return _interface_address(cluster.local_iface) if rank == 0 else _peer_address(cluster)
+
+
+def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
+          ready_timeout: float = READY_TIMEOUT, mode: str = "",
+          context_tokens: int | None = None) -> StartResult:
+    """Serve one model and prove it can generate.
+
+    A packed LookAtMyQuant checkpoint takes a different path entirely: different
+    interpreter, different module, and no ranks at all. It is dispatched before
+    anything below so no mlx-lm assumption is applied to it.
+
+    `mode` is "single" (this Mac only), "shard" (both Macs), or "" to decide.
+    Deciding uses `ModePolicy`: by default it shards once the expected prompt
+    exceeds ~750 tokens (measured crossover 690-760, cache defeated), because
+    sharding loses on short prompts -- every token crosses Thunderbolt -- and
+    wins once prefill dominates: 1.77s vs 1.70s at 950 tokens, 6.79s vs 5.45s
+    at 3.5k. A model too large for one Mac always shards. `MLX_MODE_BY=fit`
+    restores the older size-only rule.
+    """
+    shell = shell or Shell(cluster)
+    started = time.time()
+
+    if not os.path.exists(model_path):
+        return StartResult(False, f"model path missing on this machine: {model_path}")
+
+    from . import packed
+
+    if packed.is_packed(model_path):
+        if mode == "shard":
+            return StartResult(
+                False, "packed LookAtMyQuant checkpoints decode on one Mac; "
+                       "there is no shard() to split", 0.0)
+        return _start_packed(cluster, model_path, shell, started, ready_timeout)
+
+    mode = _serving_mode(model_path, mode, context_tokens=context_tokens)
+
+    # Preflight BEFORE `stop`: every refusal it can return is a configuration or
+    # capability problem, and none of them is improved by having killed a model
+    # that was serving happily. It used to run after the stop, so `serve` on a
+    # doomed configuration took down the working server and then declined to
+    # replace it.
+    if mode == "shard":
+        refusal = _shard_preflight(cluster, model_path, shell, started)
+        if refusal is not None:
+            return refusal
+
+    # Swap pressure fails a load with Metal's "Insufficient Memory", which reads
+    # as a model too large to run. It is not: the same model loads once the
+    # paged-out memory is released. Say so instead of letting the user chase a
+    # model-size problem that does not exist.
+    pressure = swap_used_fraction()
+    if pressure >= SWAP_DANGER:
+        log(f"warning: {pressure:.0%} of swap in use — a load may fail with "
+            f"'Insufficient Memory' for reasons unrelated to model size. "
+            f"Free memory first (close apps, then: sudo purge).")
+
+    stop(shell)
+
+    # A previous run's rank 0 can survive a kill long enough to keep 5555 bound;
+    # MLX then fails with `Couldn't bind socket (error: 49)` and the message
+    # reads like a missing Thunderbolt address rather than a stuck port.
+    if not _port_free(cluster.ring_port):
+        return StartResult(
+            False, f"ring port {cluster.ring_port} is still in use — "
+                   f"another rank 0 is running; retry, or run: lsof -nP -iTCP:{cluster.ring_port}",
+            time.time() - started,
+        )
+
+    env = _server_env(cluster, mode)
+    log(f"{'single Mac' if mode == 'single' else 'rank 0'}: loading {model_path}")
+    shell.spawn(rank0_command(cluster, model_path, mode=mode),
+                log_path=RANK0_LOG, env=env)
+
+    # In a 2-rank ring rank 1 connects *before* it accepts (rank 0 does the
+    # reverse), and MLX gives it only CONN_ATTEMPTS=5 at 1s/2s/4s/8s -- about
+    # 15 s. Rank 0 takes ~4 s to bind (measured), so the first attempts land
+    # inside that window and are lost; a rank 1 started with rank 0 then dies
+    # with `[ring] Couldn't connect (error: 60)` and rank 0 is left in
+    # accept_connections forever. Measured on this pair: waiting for the
+    # listener and then launching rank 1 produced `Rank 1 connecting to 0` ->
+    # `Rank 1 accepting` and a serving pair.
+    #
+    # The wait only reads the socket table. It must never connect: MLX accepts
+    # once per address and closes the listener afterwards, so a probe would be
+    # consumed as the peer's handshake.
+    if mode == "shard":
+        if not _await_listener(cluster.ring_port, deadline=started + ready_timeout):
+            stop(shell)
+            return StartResult(
+                False,
+                f"rank 0 never listened on {cluster.ring_port}; no peer was "
+                f"launched, see {RANK0_LOG}",
+                time.time() - started,
+            )
+        log("rank 1: joining")
+        shell.remote_detached(rank1_command(cluster, model_path, mode=mode),
+                                 timeout=60)
+
+    ready = _await_generation(cluster, shell, model_path, ready_timeout)
+    elapsed = time.time() - started
+    if not ready:
+        # The held ssh exiting means rank 1 died, which is a different failure
+        # from a slow load and needs its own message.
+        died = shell.rank1_failed() if mode == "shard" else ""
+        if died:
+            return StartResult(False, died, elapsed)
+        return StartResult(
+            False, f"pair did not generate within {ready_timeout:.0f}s; "
+                   f"see {RANK0_LOG} and peer {RANK1_LOG}", elapsed,
+        )
+    if mode == "shard" and not shell.peer_running():
+        return StartResult(False, f"rank 1 exited during startup; see peer {RANK1_LOG}",
+                           elapsed)
+    where = "1 Mac" if mode == "single" else "2 ranks"
+    log(f"ready in {elapsed:.0f}s ({where})")
+    return StartResult(True, f"ready ({where})", elapsed)
+
+
+def _start_packed(cluster: Cluster, model_path: str, shell: Shell,
+                  started: float, ready_timeout: float) -> StartResult:
+    """Start `lamq serve` on a packed checkpoint and prove it generates.
+
+    Single process, no ring, no peer: the runtime decodes on this Mac and has no
+    distributed path. Readiness is still a real completion, because `/health`
+    answers before the 12.7 GB of packed weights finish loading — measured cold
+    load here is ~14 s, so the same `_await_generation` probe applies.
+    """
+    from . import packed
+
+    if not packed.python_available():
+        return StartResult(
+            False,
+            f"no packed-model runtime at {LAMQ_PY}; install it with: "
+            f"python3 -m venv {LAMQ_PY.parent.parent} && "
+            f"{LAMQ_PY.parent}/pip install "
+            f"git+https://github.com/ShinMegamiBoson/lookatmyquant.git",
+            time.time() - started,
+        )
+
+    pressure = swap_used_fraction()
+    if pressure >= SWAP_DANGER:
+        log(f"warning: {pressure:.0%} of swap in use — a load may fail with "
+            f"'Insufficient Memory' for reasons unrelated to model size. "
+            f"Free memory first (close apps, then: sudo purge).")
+
+    stop(shell)
+
+    argv = packed.serve_argv(cluster, model_path,
+                             drafter=packed.drafter_for(model_path))
+    log(f"this Mac: loading {model_path}")
+    shell.spawn(argv, log_path=RANK0_LOG, env=_server_env(cluster, "single"))
+
+    if not _await_generation(cluster, shell, model_path, ready_timeout):
+        return StartResult(
+            False, f"packed model did not generate within {ready_timeout:.0f}s; "
+                   f"see {RANK0_LOG}", time.time() - started,
+        )
+    log(f"ready in {time.time() - started:.0f}s (1 Mac)")
+    return StartResult(True, "ready (1 Mac)", time.time() - started)
+
+
+def _server_env(cluster: Cluster, mode: str) -> dict[str, str]:
+    """Environment for rank 0, with this repo importable and the rank set.
+
+    PYTHONPATH is set explicitly rather than inherited: the server runs
+    `python -m mlxshard.server_shim`, and a launch from another directory
+    would otherwise fail with ModuleNotFoundError *after* the model had already
+    been unloaded.
+
+    The rank variables are the difference between the two modes. In single mode
+    they must be absent, not empty: with a rank set, `mlx_lm.server` tries to
+    form a ring, waits ~12s for a peer, then refuses to serve.
+    """
+    env = os.environ.copy()
+    repo_root = str(Path(__file__).resolve().parents[1])
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        repo_root if not existing else f"{repo_root}{os.pathsep}{existing}"
+    )
+    if mode == "shard":
+        env.update({
+            "MLX_HOSTFILE": str(cluster.hostfile),
+            "MLX_RANK": "0",
+            # Pin the source address the ring connects from. Without it MLX
+            # calls connect() with no source bound and the kernel picks the
+            # egress interface by route lookup -- and on this pair Wi-Fi owns
+            # the default route, so the SYN can leave on en1 and never reach
+            # the peer (mlx PR #4757, shipped in v0.32.5, which is installed).
+            # It must match the rank being launched: rank 0 binds this Mac's
+            # address on `local_iface`.
+            "MLX_RING_SOURCE_IPS": _ring_source_ip(cluster, rank=0),
+        })
+    else:
+        env.pop("MLX_HOSTFILE", None)
+        env.pop("MLX_RANK", None)
+        env.pop("MLX_RING_SOURCE_IPS", None)
+    return env
+
+
+def _serving_mode(model_path: str, mode: str, *,
+                  context_tokens: int | None = None,
+                  policy: ModePolicy | None = None) -> str:
+    """Resolve the serving mode, deciding when the caller did not.
+
+    An explicit "single" or "shard" is honoured as given -- the user asked for
+    it, including when they asked for the option that costs decode speed. Any
+    other value, including "", means decide.
+
+    The default policy decides on context length, because that is what the
+    measurements show: sharding loses on short prompts (every token crosses
+    Thunderbolt) and wins once prefill dominates. `by="fit"` restores the older
+    rule of sharding only when the model is too big for one Mac. A model that
+    does not fit is always sharded whatever the context is.
+    """
+    if mode in ("single", "shard"):
+        return mode
+    policy = policy or ModePolicy.from_env()
+    if not fits_one_mac(model_path):
+        return "shard"
+    if policy.by == "context" and context_tokens is not None:
+        if context_tokens >= policy.min_context_tokens:
+            return "shard"
+    return "single"
+
+
+def _shard_preflight(cluster: Cluster, model_path: str, shell: Shell,
+                     started: float) -> StartResult | None:
+    """Everything that must be true before either rank launches.
+
+    Returns a refusal, or None to proceed. All three checks must happen before
+    the first spawn: an unshardable model otherwise costs a full cold load on
+    both machines before failing with a tensor-group error that reads like a link
+    problem. This used to be repeated three times in `start`, which is what made
+    the function read as a maze of `mode == "shard"` branches.
+
+    Order matters: "this architecture cannot shard on any number of Macs" is a
+    better answer than "no peer is configured", because configuring one would not
+    help.
+    """
+    from .models import supports_sharding
+
+    ok, reason = supports_sharding(model_path)
+    if not ok:
+        return StartResult(
+            False,
+            f"cannot shard: {reason}. Serve it on one Mac instead "
+            f"(drop --mode shard).",
+            0.0,
+        )
+
+    if not cluster.peer_configured:
+        return StartResult(
+            False,
+            "cannot shard: no peer is configured, and this model does not fit "
+            "this Mac alone. Set MLX_PEER to the second Mac's ssh target "
+            "(e.g. MLX_PEER=me@10.0.0.2) and copy the weights there with "
+            "`mlxshard sync mirror`, or pick a model that fits one Mac.",
+            time.time() - started,
+        )
+
+    if not _peer_has_model(model_path, shell):
+        name = Path(model_path).name
+        return StartResult(
+            False,
+            f"the peer does not have {name}. Sync it first: mlxshard sync mirror "
+            f"(mlxshard sync status lists what is missing).",
+            time.time() - started,
+        )
+
+    try:
+        write_hostfile(cluster, shell)
+    except (RuntimeError, OSError) as exc:
+        return StartResult(False, str(exc), time.time() - started)
+    return None
+
+
+def _peer_has_model(model_path: str, shell: Shell) -> bool:
+    """Whether the peer has this model's config, defaulting to True.
+
+    True whenever the probe cannot run — an unreachable ssh, or a caller whose
+    Shell implements no `remote` at all. Refusing a launch on an unanswerable
+    question would block starts that work: the launch itself still fails loudly
+    if the peer genuinely cannot load. Only a definitive "absent" refuses.
+
+    Compared by directory name under the shared models root, which is identical
+    on both machines by design.
+    """
+    name = Path(model_path).name
+    if not name:
+        return True
+    remote = getattr(shell, "remote", None)
+    if remote is None:
+        return True
+    try:
+        res = remote(
+            f"test -f {shlex.quote(str(model_dir(name)))}/config.json && echo y",
+            timeout=60,
+        )
+    except Exception:  # noqa: BLE001 - a probe must never decide by crashing
+        return True
+    if res is None:
+        return True
+    rc = getattr(res, "returncode", None)
+    # 1 is the *test command* reporting absence — a real answer, so refuse.
+    # Anything else (255 from ssh, 124 timeout) means the probe did not run:
+    # default to present rather than block a launch on an unanswerable question.
+    if rc == 1:
+        return False
+    if rc != 0:
+        return True
+    return "y" in (getattr(res, "stdout", "") or "")
+
+
+def _await_generation(cluster: Cluster, shell: Shell, model_path: str,
+                      budget: float) -> bool:
+    """Wait for the first successful completion, sampling until the budget ends.
+
+    The completion itself performs the sharded load, so this both waits and
+    verifies: if the ranks disagree about weights the collective shapes differ
+    and the request never returns text.
+    """
+    deadline = time.time() + budget
+    attempts = 0
+    while time.time() < deadline:
+        attempts += 1
+        reply = api.chat(
+            cluster,
+            messages=[{"role": "user", "content": "Say OK."}],
+            # Enough budget that a reasoning model can finish thinking and
+            # still emit an answer; 8 tokens is entirely consumed by reasoning.
+            max_tokens=64,
+            timeout=min(120.0, budget),
+        )
+        # `completed`, not `ok`: a choice came back, so both ranks ran the same
+        # collectives. Whether it said words is not a readiness question.
+        if reply.completed:
+            return True
+        if attempts % 5 == 0:
+            log(f"  still loading ({reply.error[:80]})")
+        time.sleep(2.0)
+    return False
+
+
+def is_wedged(cluster: Cluster = CLUSTER_DEFAULT, *,
+              probe_timeout: float = 15.0) -> bool | None:
+    """True when wedged, False when generating, None when busy.
+
+    The server handles one request at a time, so a probe against a pair that is
+    mid-generation simply queues behind it and times out. That is "busy", not
+    "wedged", and conflating them would restart a healthy pair during a real
+    agent turn.
+    """
+    """True when the pair accepts HTTP but cannot produce a token.
+
+    A client that disconnects mid-stream leaves rank 1 waiting inside a
+    generation collective that rank 0 has already abandoned. The processes stay
+    alive and `/health` keeps answering 200, so nothing else notices: the next
+    request simply never returns. A short completion is the only honest probe.
+    """
+    if not api.healthy(cluster):
+        return False
+    reply = api.chat(
+        cluster, messages=[{"role": "user", "content": "hi"}],
+        max_tokens=1, timeout=probe_timeout,
+    )
+    if reply.completed:
+        return False
+    if not reply.error.startswith("HTTP"):
+        return None          # timed out behind another request: busy
+    return True              # the server answered and refused: genuinely wedged
+
+
+def restart(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None,
+            model_path: str = "") -> StartResult:
+    """Stop a wedged pair and start it again on the same weights."""
+    shell = shell or Shell(cluster)
+    stop(shell)
+    return start(cluster, model_path, shell=shell)
+
+
+def status(cluster: Cluster = CLUSTER_DEFAULT,
+           shell: Shell | None = None) -> tuple[bool, bool]:
+    """(serving, peer participating).
+
+    In single-Mac mode the peer is legitimately absent, so "serving and no peer"
+    means one Mac, not a broken pair. Callers distinguish the two with
+    `fits_one_mac` rather than treating a missing peer as a fault.
+
+    Note this is HTTP health, not liveness. A sharded pair whose rank 1 has died
+    still has a live rank 0, but health answers 503 -- so `serving` is False for
+    a process that exists. `live_ranks` is the pair to that question.
+    """
+    shell = shell or Shell(cluster)
+    return api.healthy(cluster), shell.peer_running()
+
+
+def live_ranks(cluster: Cluster = CLUSTER_DEFAULT,
+               shell: Shell | None = None) -> tuple[bool, bool]:
+    """(this Mac has a server process, the peer has one).
+
+    Deliberately separate from `status`: health says whether the pair can serve,
+    liveness says whether anything is running at all. Reporting the first as if
+    it were the second is how "rank 1 died" reads as "no model running".
+    """
+    shell = shell or Shell(cluster)
+    local = subprocess.run(["pgrep", "-f", SERVER_PATTERN],
+                           capture_output=True, text=True, check=False)
+    return bool(local.stdout.strip()), shell.peer_running()
+
+
+def _await_listener(port: int, *, deadline: float,
+                    interval: float = 0.5) -> bool:
+    """Block until something LISTENs on `port`, or the deadline passes.
+
+    Polls the socket table via `_listening_pids`; never connects. See that
+    function for why a connect probe would be harmful.
+    """
+    while time.time() < deadline:
+        if _listening_pids(port):
+            return True
+        time.sleep(interval)
+    return bool(_listening_pids(port))
+
+
+def _listening_pids(port: int) -> list[str]:
+    """PIDs with a LISTEN socket on `port`, on any local address.
+
+    Uses lsof rather than a connect probe for two reasons. A listener bound to
+    a specific address (rank 0 binds its Thunderbolt address, not loopback) is
+    invisible to `connect_ex(("127.0.0.1", port))` -- measured: a socket bound to
+    a non-loopback address reported "free". And a connect is actively harmful
+    here: MLX's ring accepts exactly one connection, so probing a live rank 0
+    consumes its accept and wedges it with `[ring] Couldn't connect (error: 60)`.
+    """
+    out = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _port_free(port: int, host: str = "") -> bool:
+    """True when nothing is listening on a local TCP port.
+
+    `host` is accepted for call compatibility and ignored: the question is
+    always "is this port taken on this machine", and a listener may be bound to
+    any address. Checking only loopback missed the ring listener entirely.
+    """
+    return not _listening_pids(port)
+
+
+# --------------------------------------------------------------------------
+# Leaked servers: the failure that wedges the next start
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Leak:
+    """A process that should not outlive its command."""
+
+    pid: int
+    where: str  # "this Mac" or "peer"
+    #: Seconds the process has been alive, when it could be measured.
+    age: float = 0.0
+    detail: str = ""
+
+
+#: A server alive longer than this without answering its API is a leak, not a
+#: load in progress: a cold load measured 5-6s, so minutes of silence is stuck.
+LEAK_AGE_SECONDS = 600.0
+
+
+def supervisor_running() -> bool:
+    """True when the idle-eviction supervisor owns the client port."""
+    out = subprocess.run(
+        ["pgrep", "-f", "mlxshard.supervisor"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    return bool(out.strip())
+
+
+def _local_server_pids() -> list[tuple[int, float]]:
+    """PIDs and ages of local model-serving processes."""
+    out = subprocess.run(
+        ["pgrep", "-f", SERVER_PATTERN],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    pids: list[tuple[int, float]] = []
+    for token in out.split():
+        pid = int(token)
+        age = subprocess.run(
+            ["ps", "-o", "etime=", "-p", str(pid)],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        pids.append((pid, _parse_etime(age)))
+    return pids
+
+
+def _parse_etime(text: str) -> float:
+    """Seconds from ps's `etime` (`[[dd-]hh:]mm:ss`), or 0.0 if unparseable."""
+    text = text.strip()
+    if not text:
+        return 0.0
+    days = 0.0
+    if "-" in text:
+        head, text = text.split("-", 1)
+        days = float(head)
+    parts = [float(p) for p in text.split(":") if p]
+    if len(parts) == 3:
+        hours, minutes, seconds = parts
+    elif len(parts) == 2:
+        hours, minutes, seconds = 0.0, parts[0], parts[1]
+    else:
+        return 0.0
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *,
+               shell: Shell | None = None) -> list[Leak]:
+    """Servers running where nothing should be serving.
+
+    A wedged rank 0 keeps port 5555 bound, and the next start then fails with
+    `Couldn't bind socket (error: 49)`, which reads like a missing Thunderbolt
+    address. The same thing happens to the peer: a detached rank 1 outlives the
+    CLI that spawned it and holds its ring socket until killed by hand.
+
+    A server that is *serving* (its API answers) is not a leak, however long it
+    has run — only orphans are reported.
+
+    The supervisor is explicitly not a leak. It holds the client port with no model
+    loaded, which is its entire purpose: an unloaded model cannot answer /health, so
+    treating "listening but not healthy" as an orphan would report the idle state as
+    a fault on every quiet morning.
+    """
+    shell = shell or Shell(cluster)
+    leaks: list[Leak] = []
+    if supervisor_running():
+        return leaks
+
+    serving = api.healthy(cluster)
+    if not serving:
+        for pid, age in _local_server_pids():
+            leaks.append(Leak(pid=pid, where="this Mac", age=age,
+                              detail="not answering on its API"))
+        if shell.peer_running():
+            leaks.append(Leak(pid=0, where="peer", detail="peer worker still running"))
+
+    # A bound ring port with nothing serving means a rank 0 that lost its client.
+    if not serving and not _port_free(cluster.ring_port):
+        leaks.append(Leak(pid=0, where=f"port {cluster.ring_port}",
+                          detail="ring port held while nothing serves"))
+
+    return leaks
+
+
+def kill_leaks(cluster: Cluster = CLUSTER_DEFAULT, *,
+               shell: Shell | None = None) -> list[Leak]:
+    """Kill every leaked server, returning what was found. Idempotent."""
+    shell = shell or Shell(cluster)
+    leaks = find_leaks(cluster, shell=shell)
+    if not leaks:
+        return []
+    shell.local(["pkill", "-9", "-f", SERVER_PATTERN])
+    shell.peer_kill()
+    return leaks
+
+
+def _port_holder(port: int) -> str:
+    """Process holding a local TCP port, for a diagnostic message."""
+    out = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    lines = [line for line in out.splitlines()[1:] if line.strip()]
+    return lines[0].split()[0] if lines else ""

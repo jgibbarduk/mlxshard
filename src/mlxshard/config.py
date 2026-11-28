@@ -1,0 +1,547 @@
+"""Cluster configuration and paths.
+
+Every path in this tool must be *identical on both Macs*, because
+`mlx_lm.server` sends the request string — including the model path — to rank 1
+and both ranks resolve it independently. Two different paths means two
+different sets of weights, served with no error.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .proc import parse_result, with_sentinel
+from .kinds import GATES_BY_KIND
+
+HOME = Path.home()
+CLUSTER = Path(os.environ.get("MLX_CLUSTER") or HOME / "mlx-cluster")
+
+#: Weights live here, at the same absolute path on both machines — that
+#: identity is load-bearing, because `mlx_lm.server` sends the model path to
+#: rank 1 and each rank resolves it locally. The directory may hold symlinks
+#: into an external store on either machine; every reader resolves them.
+MODELS = CLUSTER / "models"
+
+#: `MLX_REGISTRY` exists so the test suite cannot write to the real registry. It
+#: did: two fixture entries (`m`, then `img`, both path-less and 0 B) ended up in
+#: `~/mlx-cluster/registry.json`, where they are indistinguishable from a corrupt
+#: registry. Only this path is redirectable -- weights stay where they are, because
+#: tests legitimately read real model directories.
+REGISTRY = Path(os.environ.get("MLX_REGISTRY") or CLUSTER / "registry.json")
+
+#: Which model each kind's one-shot command should use when none is named.
+#: Written by `use`, read by `image`/`say`/`video`. Preferences, not evidence, so
+#: a damaged file is replaced rather than being fatal.
+DEFAULTS = CLUSTER / "defaults.json"
+
+#: Names deliberately deleted from this Mac, so `sync prune` can finish the job on
+#: the peer. Written by `rm`; read and cleared by `sync prune`.
+#:
+#: A tombstone rather than an inference, because the peer cannot tell *why* it has
+#: a directory this Mac lacks: pulled there directly, copied by hand, or mirrored
+#: and since deleted here. Guessing "not here means deleted here" would make a
+#: one-way mirror able to erase the only copy of a model, so `rm` records the
+#: intent and nothing else is ever pruned.
+REMOVED = CLUSTER / "removed.json"
+
+#: Benchmark history: one row per measurement. A cache of observations,
+#: never a source of truth -- deleting it loses history and nothing else.
+BENCH_HISTORY = CLUSTER / "benchmarks.db"
+HOSTFILE = CLUSTER / "hosts.json"
+
+#: Where the long-lived children write their output. One definition, because
+#: `pair`, `shell` and `supervisor` each used to spell their own `/tmp/...`
+#: string: three constants for one concern, and `open(path, "wb")` on a fixed
+#: `/tmp` name follows a pre-created symlink. Under the cluster directory they
+#: are per-user, and `Taskfile.yml`'s `logs*` tasks read these same paths.
+LOGS = CLUSTER / "logs"
+RANK0_LOG = str(LOGS / "rank0.log")
+#: Rank 1's stdout as seen from here: `remote_detached` holds the ssh child open
+#: and redirects it into this local file. Nothing is written on the peer.
+RANK1_LOG = str(LOGS / "rank1.log")
+SUPERVISED_LOG = str(LOGS / "supervised.log")
+#: The interpreter that serves models -- NOT the interpreter running the tool.
+#: It cannot live in the checkout: venvs are build artefacts, and this one is
+#: 403 MB that git must never see. It also cannot be `venv312` any more, because
+#: `~/mlx-cluster/backends` used to be a symlink into this repo, which made
+#: "delete the venv from the checkout" silently mean "delete the live server".
+#: A real directory outside the tree makes that impossible.
+#: Rebuild with: uv venv --python 3.12 ~/mlxshard/.venv, then
+#: uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
+VENV_PY = (HOME / "mlxshard" / ".venv" / "bin" / "python")
+
+#: The second Mac, as an ssh target (`user@host` or a `~/.ssh/config` alias).
+#:
+#: Empty by default: one Mac is a complete install. Sharding is a choice, and a
+#: tool that assumes a second machine fails on every single-Mac install with an
+#: ssh error that names a host the user never configured. Set it when the peer
+#: exists; `sync`, `pull`'s mirror step and shard launches then use it.
+PEER = os.environ.get("MLX_PEER", "").strip()
+
+#: Where the peer keeps its copy of the cluster directory. Only consulted when a
+#: peer is configured; the peer's own `MLX_CLUSTER` is the authority for paths
+#: the peer resolves itself.
+PEER_ROOT = os.environ.get("MLX_PEER_ROOT", "~/mlx-cluster")
+
+API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
+RING_PORT = int(os.environ.get("MLX_RING_PORT", "5555"))
+
+#: The only model id `mlx_lm.server` maps to `--model`. Any other value is
+#: treated as a literal path and triggers a reload that first destroys the
+#: resident model, so clients must always send this exact string.
+DEFAULT_MODEL_ID = "default_model"
+
+#: Window below which an agent client probably needs a trimmed prompt.
+#:
+#: Advisory, not a gate: how much the agent needs is a property of ITS config,
+#: not of the model. Measured on this machine with omp — the client this tool
+#: points at — the first request is:
+#:
+#:   ~31,565 tokens  default config (12 MCP servers)
+#:   ~18,105 tokens  after `disabledServers` trimmed MCP to 4
+#:      ~138 tokens  `--no-tools`
+#:
+#: So a 20,679-token window both fails and works depending only on the client's
+#: settings, which this tool cannot see. Below this floor `use` warns and
+#: `list` marks the row; neither refuses, because refusing blocked a working
+#: setup. Over the window the failure is ungraceful — `mlx_lm.server` kills its
+#: generation thread and answers 404 "generation thread died" until restarted.
+AGENT_PROMPT_FLOOR_TOKENS = 32_000
+
+#: omp's provider config, rewritten by `mlx use`.
+OMP_MODELS = Path(os.environ.get("MLX_OMP_MODELS", HOME / ".omp" / "agent" / "models.yml"))
+PROVIDER = "mlx-shard"
+
+#: Pattern matching any process serving a model, whichever module launched it.
+#:
+#: It must cover BOTH `-m mlx_lm.server` (the old direct launch) and
+#: `-m mlxshard.server_shim` (the current one). Matching only the former made
+#: `stop` silently leave the real server running, so a restart bound a second one
+#: and a stale unpatched server kept answering requests.
+#:
+#: `lamq serve` / `runtime_mlx serve` is the packed-model runtime (LookAtMyQuant).
+#: It is a third launch path with the same failure mode: missing from this
+#: pattern, a packed server survives `mlx stop` and the next start binds a second
+#: one. Both spellings are needed — the console script's argv starts with the
+#: `lamq` path, the module form with `-m runtime_mlx` — and the ` serve` suffix
+#: keeps a one-shot `lamq generate` from being killed mid-run.
+SERVER_PATTERN = "mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq serve"
+
+#: Interpreter of the packed-model runtime. Packed LookAtMyQuant models are not
+#: safetensors and `mlx_lm` cannot load them at all, so they run in their own
+#: venv. The venv lives IN THIS REPO (`.venv-lamq`, built by `task packed:setup`)
+#: rather than on external storage: such paths have already gone stale once, and
+#: a runtime that vanishes with an unmounted volume fails in a way that reads
+#: like a broken model.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+LAMQ_PY = Path(os.environ.get(
+    "MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
+
+#: Context window a packed model is served with. `lamq serve` defaults to the
+#: same number, but it is passed explicitly so omp's fallback (used when a model's
+#: config.json declares no window) agrees with what the server actually enforces.
+LAMQ_CONTEXT = int(os.environ.get("MLX_LAMQ_CONTEXT", "32768"))
+
+#: `manifest.json` format prefix identifying a packed runtime model. Presence of
+#: the file, not the model name, is what selects the runtime.
+PACKED_FORMAT_PREFIX = "inkling2-packed"
+
+#: Chat-template arguments per model type, passed as `--chat-template-args`.
+#:
+#: GLM's template emits ` thinking` whenever `enable_thinking` is undefined, and a
+#: reasoning model will spend the entire token budget inside it -- 2000 tokens
+#: produced zero words of answer. Naming the flag explicitly is what makes a
+#: comparison against a non-reasoning model meaningful.
+#:
+#: `qwen3_5` is the same failure with a second cause: these packs ship an EMPTY
+#: `chat_template` in `tokenizer_config.json` while the real 9004-character template
+#: (which does read `enable_thinking`) lives in `tokenizer.json`. Whatever loads it
+#: ends up without the switch, so the model reasons until the budget ends and
+#: returns `content: null` -- measured: 2000 tokens gave 0 chars, 4000 gave 0 chars.
+#: The `test` gates passed anyway because they read `reasoning`, not `content`.
+TEMPLATE_ARGS = {
+    "glm4_moe_lite": '{"enable_thinking": false}',
+    "qwen3_5": '{"enable_thinking": false}',
+    "qwen3_5_text": '{"enable_thinking": false}',
+    # Ornith declares `qwen3_5_moe`, not `qwen3_5_moe_text`; its resolved template
+    # (7536 chars) reads enable_thinking, so it needs the flag under the name the
+    # config actually uses. Measured per pack rather than guessed from a family.
+    "qwen3_5_moe": '{"enable_thinking": false}',
+    "qwen3_5_moe_text": '{"enable_thinking": false}',
+}
+
+REMOTE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+#: Reuse MLX's own allowlist (`mlx_lm/utils.py:_download`). It already excludes
+#: the .bin/.pth/.msgpack/.h5/.ot originals that MLX cannot load, so a pull
+#: fetches safetensors and config only.
+#:
+#: `*.safetensors` (not `model*.safetensors`) because the other three runtimes
+#: keep their weights beside their components: an mflux pack is
+#: `transformer/0.safetensors`, `text_encoder/0..2.safetensors`, `vae/0.safetensors`,
+#: and the narrow pattern matched **0.01 of 9.28 GB** of it. `fnmatch` treats `/`
+#: as an ordinary character, so one pattern covers the nested layouts as well as
+#: the flat one.
+MLX_ALLOW_PATTERNS = [
+    "*.json",
+    "*.safetensors",
+    # Packed LookAtMyQuant checkpoints carry their weights as per-layer `.npz`
+    # members, and their routers/norms in `steering.safetensors` — which the
+    # safetensors pattern above now covers, but the `.npz` members are the bulk.
+    "*.npz",
+    # A Libra-TTS pack keeps its English/Chinese frontends in `frontend/*.tsv`
+    # and `frontend/*.txt`; without the `.tsv` the pack loads and then fails on
+    # the first sentence, because the lexicon it reads is missing.
+    "*.tsv",
+    # ONNX graphs, for the CPU backend of the voice runtime.
+    "*.onnx",
+    "*.py",
+    "tokenizer.model",
+    "*.tiktoken",
+    "tiktoken.model",
+    "*.txt",
+    "*.jsonl",
+    "*.jinja",
+]
+
+#: Per-gate results recorded in the registry, **per kind**. A text model is usable
+#: only when all five of its gates pass, because each covers a failure this
+#: cluster has actually produced: two ranks holding different weights, a model
+#: that loads but cannot generate, a template that cannot express tool calls, a
+#: prompt that OOMs the 16 GiB peer, and weights that leaves no room for KV cache.
+#:
+#: The table itself lives in `kinds.py` so `registry`, `cli` and the runtime
+#: modules can share one definition; `GATES` stays as the LLM tuple because
+#: dozens of call sites and tests mean "the text gates" when they say GATES.
+GATES = GATES_BY_KIND["llm"]
+
+#: Where one-shot runtimes write their files. `~/Pictures/mlxshard/` for images
+#: and video (a user's photo library), `~/Music/mlxshard/` for speech.
+PICTURES = HOME / "Pictures" / "mlxshard"
+SPEECH = HOME / "Music" / "mlxshard"
+VIDEOS = HOME / "Movies" / "mlxshard"
+
+
+def model_dir(name: str) -> Path:
+    """Weights directory for a model name.
+
+    The name is a registry key, and the registry is a plain JSON file a user (or
+    a hand-placed symlink's basename) can put anything into. `Path("/base") /
+    "/etc"` discards the base entirely and `..` walks out, so `rm` would delete
+    and `pull` would write outside the models directory. Refused here, at the one
+    place the join happens, so every caller inherits the guard.
+    """
+    if name:
+        candidate = Path(name)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise ValueError(f"model name escapes the models directory: {name!r}")
+    return MODELS / name
+
+
+def weights_dir(target: object) -> Path:
+    """A registry name or an already-absolute weights path, as a directory.
+
+    Both spellings are legitimate: an entry's `path` need not be the derived
+    directory (`pull --name`, or weights placed by hand), while a command argument
+    is a name. Three modules had their own `Path(x); model_dir(x)` dance and each
+    resolved the wrong half for one of the two cases.
+    """
+    path = target if isinstance(target, Path) else Path(str(target))
+    return path if path.is_absolute() else model_dir(str(path))
+
+
+def entry_path(entry: object) -> str:
+    """Where one registry entry's weights actually live, as a string.
+
+    `entry.path` is recorded when a model was pulled into an external store or
+    symlinked in from one; the derived directory is the fallback for everything
+    that was pulled normally. Four modules had their own copy of this line, which
+    is how `show`, `use`, the gates and the supervisor could disagree about the
+    directory a model is served from.
+    """
+    recorded = getattr(entry, "path", "") or ""
+    return str(recorded) if recorded else str(model_dir(str(getattr(entry, "name", ""))))
+
+
+def hostfile_ports(path: Path = HOSTFILE) -> list[int]:
+    """Ring ports from the hostfile, for a pre-flight sanity check."""
+    try:
+        hosts = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    ports: list[int] = []
+    for host in hosts:
+        _, _, port = str(host).rpartition(":")
+        if port.isdigit():
+            ports.append(int(port))
+    return ports
+
+
+@dataclass(frozen=True)
+class Cluster:
+    """Where the two halves live. Injected so tests need no real machines."""
+
+    peer: str = PEER
+    peer_root: str = PEER_ROOT
+    venv_py: Path = VENV_PY
+    hostfile: Path = HOSTFILE
+    api_port: int = API_PORT
+    ring_port: int = RING_PORT
+    #: The Thunderbolt interface carrying the ring, e.g. en4.
+    local_iface: str = "en4"
+    remote_path: str = REMOTE_PATH
+
+    @property
+    def peer_configured(self) -> bool:
+        """Whether a second Mac is configured at all.
+
+        The distinction matters everywhere: "no peer" is a valid single-Mac
+        install, while "peer configured but unreachable" is a fault. Callers that
+        cannot tell them apart report a missing cable on a machine with no cable
+        slot, or worse, fail a command the user could have completed alone.
+        """
+        return bool(self.peer.strip())
+
+    @property
+    def api_base(self) -> str:
+        return f"http://127.0.0.1:{self.api_port}"
+
+    def peer_python(self) -> str:
+        """The peer's interpreter, expressed as a $HOME-relative shell word."""
+        return str(self.venv_py).replace(str(HOME), "$HOME", 1)
+
+
+CLUSTER_DEFAULT = Cluster()
+
+
+#: How the serving mode is chosen when the caller did not say.
+#:
+#: Measured on this pair (Qwen3-Coder-30B, 64 tokens out) — sharding loses on
+#: short prompts because every token crosses Thunderbolt, and wins on prefill
+#: because two Macs process the prompt together:
+#:
+#:     ctx      307   1177   3497   7267
+#:     single  0.9s   1.8s   5.0s  10.2s
+#:     shard   1.1s   1.7s   4.1s   7.8s
+#:
+#: So context length, not model size, is what should decide.
+MODE_BY_DEFAULT = "context"
+
+#: Prompt length above which sharding is worth its per-token cost, in tokens.
+#:
+#: Measured with prompt caching defeated (unique prefix per request, so prefill
+#: always runs), 5 repeats each, stdev 0.1-1.3%:
+#:
+#:     ctx      197    488    950   1879   3503
+#:     single  0.59s  1.03s  1.77s  3.41s  6.79s
+#:     shard   0.77s  1.13s  1.70s  2.98s  5.45s
+#:     ratio    0.77   0.91   1.04   1.14   1.25  (>1 means shard wins)
+#:
+#: Bracketing every pair of points puts the crossover at 690-760. 750 is that
+#: value; the shard advantage is only 4% at the crossover and grows to 25% at
+#: 3.5k, so the exact figure matters far less than not sharding short prompts.
+MODE_MIN_CONTEXT_DEFAULT = 750
+
+
+@dataclass(frozen=True)
+class ModePolicy:
+    """Which serving mode to choose, and on what evidence.
+
+    `by` is "context" (the default: shard long prompts) or "fit" (the previous
+    behaviour: shard only when the model is too big for one Mac). Configurable
+    because the crossover moves with model, quantization and machine.
+    """
+
+    by: str = MODE_BY_DEFAULT
+    min_context_tokens: int = MODE_MIN_CONTEXT_DEFAULT
+
+    @classmethod
+    def from_env(cls) -> ModePolicy:
+        """Read the policy from the environment, ignoring unusable values."""
+        by = os.environ.get("MLX_MODE_BY", "").strip().lower()
+        if by not in ("context", "fit"):
+            by = MODE_BY_DEFAULT
+        raw = os.environ.get("MLX_MODE_MIN_CONTEXT", "").strip()
+        try:
+            threshold = int(raw)
+        except ValueError:
+            threshold = MODE_MIN_CONTEXT_DEFAULT
+        if threshold <= 0:
+            threshold = MODE_MIN_CONTEXT_DEFAULT
+        return cls(by=by, min_context_tokens=threshold)
+
+
+# --------------------------------------------------------------------------
+# Reading a model's config
+# --------------------------------------------------------------------------
+
+def read_config(model_path: str) -> dict:
+    """A model directory's `config.json`, or {} when it cannot be read.
+
+    One reader for every caller: an unreadable or malformed config is a normal
+    state (a partial download, a directory that is not a model), not an error
+    the caller should have to distinguish from "this key is absent".
+    """
+    import json
+    from pathlib import Path
+
+    try:
+        blob = json.loads((Path(model_path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return blob if isinstance(blob, dict) else {}
+
+
+def model_type_in(config: dict) -> str:
+    """The architecture type a config *payload* declares, or "".
+
+    Multimodal wrappers nest the language model's type under `text_config`
+    (Inkling, Qwen3.5, Gemma-4), so the top level is preferred and `text_config`
+    is the fallback. This used to be copied into four call sites, each with a
+    subtly different fallback.
+
+    Split from `model_type_of` because `discover` reads a config over HTTP, not
+    from a model directory, and the nesting rule must not be re-implemented for
+    that second source.
+    """
+    top = config.get("model_type")
+    if isinstance(top, str) and top:
+        return top
+    text = config.get("text_config")
+    if isinstance(text, dict):
+        nested = text.get("model_type")
+        if isinstance(nested, str) and nested:
+            return nested
+    return ""
+
+
+def model_type_of(model_path: str) -> str:
+    """The architecture type a model directory declares, or "" when it declares none."""
+    return model_type_in(read_config(model_path))
+
+
+_PROBE_BODY = r"""
+import contextlib, importlib, inspect, io, json, pkgutil, sys
+
+
+def describe(module):
+    # The three facts, for a module that imported cleanly.
+    model = getattr(module, "Model", None)
+    owner = ""
+    if inspect.isclass(model):
+        owner = next((cls.__module__ for cls in model.__mro__
+                      if "shard" in cls.__dict__), "")
+    has_pipeline = any(
+        inspect.isclass(obj)
+        and any("pipeline" in base.__dict__ for base in obj.__mro__)
+        for obj in vars(module).values()
+    )
+    return {"found": True, "shard_owner": owner, "has_pipeline": has_pipeline}
+
+
+def probe(model_type, remapping):
+    # Facts for one type, or {"found": False} when its module will not import.
+    #
+    # stdout is captured during the import because mlx-lm modules print there --
+    # `olmo` prints a pip hint and then calls `sys.exit(1)` when `hf_olmo` is
+    # missing -- and catching BaseException is what keeps that SystemExit from
+    # ending the whole dump.
+    name = remapping.get(model_type, model_type)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            module = importlib.import_module("mlx_lm.models." + name)
+    except BaseException as exc:
+        return {"found": False, "module": name, "error": type(exc).__name__}
+    return describe(module)
+
+
+def main():
+    target = sys.argv[1]
+    try:
+        from mlx_lm.utils import MODEL_REMAPPING
+    except ImportError:
+        MODEL_REMAPPING = {}
+    if target == "*":
+        import mlx_lm.models as package
+        names = {m.name for m in pkgutil.iter_modules(package.__path__)}
+        names |= set(MODEL_REMAPPING)
+    else:
+        names = {target}
+    facts = {t: probe(t, MODEL_REMAPPING) for t in sorted(names)}
+    print(RESULT_PREFIX + json.dumps(facts), flush=True)
+
+
+main()
+"""
+
+#: The one place a `python -c` capability probe string is built.
+_CAPABILITIES_PROBE = with_sentinel(_PROBE_BODY)
+
+#: The probe's argv[1] meaning "every architecture". Any other value names one.
+#: The whole table costs one subprocess (~1.2 s for all 136) where a per-model
+#: call costs ~1.17 s each, which is what made `discover` unaffordable.
+_BULK_TARGET = "*"
+
+
+def capabilities(model_type: str, python: Path | None = None) -> dict:
+    """What `model_type` can do, asked of the interpreter that will serve it.
+
+    Returns `found` (bool), `shard_owner` (str, "" when the architecture
+    implements no `shard()`) and `has_pipeline` (bool), plus `module`/`error`
+    when the module would not import.
+
+    This exists because a `uv tool` install has no mlx-lm: introspecting a module
+    from the CLI process is impossible there, and both capability checks used to
+    silently answer "no" — refusing sharding for every model. Running the
+    introspection in the serving interpreter is the same idea as
+    `peer_working_set`, which already asks the *peer* for its ceiling.
+
+    An unreachable interpreter yields `{"found": False}` rather than raising, so
+    callers keep one code path; `doctor` is where a missing interpreter is
+    reported.
+    """
+    if not model_type:
+        return {"found": False}
+    return _run_probe(model_type, python).get(model_type, {"found": False})
+
+
+def capability_table(python: Path | None = None) -> dict[str, dict]:
+    """Every mlx-lm architecture's facts, from ONE child process.
+
+    The bulk form of `capabilities`, for callers that classify many model types
+    in one run (`discover`). Keyed by model type, including the remapped aliases
+    (`mistral`) that mlx-lm serves through another module.
+
+    An unreachable interpreter yields `{}`, the same "ask nothing, answer
+    nothing" contract as the single-type form.
+    """
+    return _run_probe(_BULK_TARGET, python)
+
+
+def _run_probe(target: str, python: Path | None) -> dict[str, dict]:
+    """One capability subprocess, `target` being a model type or `_BULK_TARGET`.
+
+    `python` defaults to the serving interpreter, never the CLI's own: the facts
+    are about mlx-lm as *it* will import it, and the tool env has no mlx-lm at
+    all. A probe that cannot run returns {} rather than raising, because every
+    caller has a working fallback (`found: False`) and `doctor` is where a broken
+    interpreter belongs.
+
+    The payload is read with `proc.parse_result`, not `json.loads(stdout)`:
+    a module that prints a pip hint on import puts that text ahead of the JSON.
+    """
+    python = python or VENV_PY
+    if python is None or not Path(python).is_file():
+        return {}
+    try:
+        out = subprocess.run(
+            [str(python), "-c", _CAPABILITIES_PROBE, target],
+            capture_output=True, text=True, timeout=300, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return parse_result(out.returncode, out.stdout) or {}

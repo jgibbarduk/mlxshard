@@ -1,0 +1,536 @@
+"""Hold the client port and unload the model when it goes unused.
+
+`mlx_lm.server` has no idle eviction: it loads at startup and holds the weights
+until killed, so a 12 GiB model sits resident all day even if no editor ever calls
+it. There is also no unload endpoint — the only routes are POST completions plus
+`GET /health` and `GET /v1/models`, so nothing can be asked to release memory.
+
+So the eviction lives here. The supervisor owns the port clients talk to, starts
+the real server on a private port on first use, forwards traffic to it, and kills
+it after `idle` seconds without a request. The next request starts it again,
+paying the cold load (5-18s measured) only when somebody is actually working.
+
+Design constraints, each of which shaped the code:
+
+- **One model, one port.** Clients keep pointing at the same address forever; the
+  server's lifecycle is invisible to them. That is what makes this safe to put
+  behind an editor's provider config.
+- **Idle means no request in flight**, not merely no recent start. A long
+  completion must not be killed mid-stream, so the timer only runs between
+  requests.
+- **A cold start must not lose the request.** The client has already sent its body
+  by the time we know the server is down, so the body is read first and replayed
+  once the server answers. Without this the first request after every idle period
+  would fail.
+"""
+
+from __future__ import annotations
+
+import http.client
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
+from .shell import Shell
+
+#: Bytes to read at a time when forwarding a response body.
+CHUNK = 64 * 1024
+
+#: How long to wait for a cold server to answer /health before giving up. A cold
+#: load measured 5-18s here; the margin covers a large model on a busy machine.
+STARTUP_TIMEOUT = 300.0
+
+
+@dataclass
+class Idle:
+    """Bookkeeping for the eviction timer."""
+
+    seconds: float
+    #: Monotonic time of the last completed or started request.
+    last_activity: float = field(default_factory=time.monotonic)
+    #: Requests currently being served; eviction is impossible while this is > 0.
+    in_flight: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def touch(self) -> None:
+        with self.lock:
+            self.last_activity = time.monotonic()
+
+    def begin(self) -> None:
+        with self.lock:
+            self.in_flight += 1
+            self.last_activity = time.monotonic()
+
+    def end(self) -> None:
+        with self.lock:
+            self.in_flight -= 1
+            self.last_activity = time.monotonic()
+
+    def should_evict(self, now: float | None = None) -> bool:
+        with self.lock:
+            if self.in_flight or self.seconds <= 0:
+                # `seconds <= 0` is the documented "never unload": `run` used to
+                # translate 0 into `None`, and `serve_forever` then fell back to
+                # the constructor's 300 s default, so `--idle 0` evicted the model
+                # every five minutes instead of never.
+                return False
+            return (now or time.monotonic()) - self.last_activity >= self.seconds
+
+
+class Supervisor:
+    """Owns the client-facing port; starts and evicts the model on demand."""
+
+    def __init__(self, cluster: Cluster = CLUSTER_DEFAULT, *,
+                 idle_seconds: float = 300.0,
+                 upstream_port: int | None = None) -> None:
+        self.cluster = cluster
+        self.idle = Idle(idle_seconds)
+        self.upstream = upstream_port or (cluster.api_port + 1)
+        self._process: subprocess.Popen | None = None
+        #: The Shell holding rank 1's ssh session, when a sharded model is up.
+        #: Kept on the instance because the ssh child must stay alive for as long
+        #: as rank 1 runs (see Shell.remote_detached) — and because stopping the
+        #: supervisor has to be able to kill the peer's rank too.
+        self._shell: Shell | None = None
+        self._mode = "single"
+        self._lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._evictions = 0
+        self._starts = 0
+        self._repairs = 0
+
+    # -- model lifecycle ---------------------------------------------------
+
+    def running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def start(self) -> bool:
+        """Start the real server on the private port and wait for /health.
+
+        A sharded model needs BOTH ranks, and rank 1 must be launched the same way
+        `pair.start` does it: inside an ssh session this process holds open,
+        after rank 0 is listening. Without that the supervisor only ever started
+        rank 0, so an autostarted sharded model could not form a ring at all —
+        `mlxshard ps` showed "rank 1 is down" forever, and nothing could bring it
+        up because the supervisor owned the port.
+
+        Ordered exactly like `pair.start`: spawn rank 0, wait for the ring
+        listener, then launch rank 1. A rank 1 started alongside rank 0 loses
+        MLX's five connection attempts and dies with `Couldn't connect
+        (error: 60)`.
+        """
+        from .pair import _await_listener, _server_env
+
+        with self._lock:
+            if self.running():
+                return True
+            path = _resident_path()
+            mode = _resident_mode(path)
+            if mode == "shard" and not self.cluster.peer_configured:
+                # Refuse before spawning: rank 0 alone would bind the port, hold
+                # the weights, and never serve, which reads as a broken model
+                # rather than a missing setting.
+                raise RuntimeError(
+                    "the resident model does not fit this Mac and no peer is "
+                    "configured to shard it across: set MLX_PEER to the second "
+                    "Mac's ssh target, or pick a model that fits here"
+                )
+            self._mode = mode
+            shell = Shell(self.cluster)
+            self._shell = shell
+            log_path = SUPERVISED_LOG
+
+            argv = _supervised_argv(self.cluster, path, self.upstream,
+                                    mode=mode)
+            self._process = shell.spawn(argv, log_path=log_path,
+                                        env=_server_env(self.cluster, mode))
+            self._starts += 1
+
+        if mode == "shard":
+            from .pair import rank1_command
+
+            # A single-rank server binds the private port before its weights are
+            # ready, so ranking on /health alone would launch rank 1 too late.
+            # The ring listener is the right signal — and it must never be
+            # probed with a connect (see pair.start).
+            if not _await_listener(self.cluster.ring_port, deadline=time.time()
+                                   + STARTUP_TIMEOUT):
+                self._kill()
+                raise RuntimeError(
+                    f"rank 0 never listened on {self.cluster.ring_port}; "
+                    f"rank 1 was not launched — see {log_path}")
+            shell.remote_detached(rank1_command(self.cluster, path, mode=mode),
+                                  timeout=60)
+
+        if not _await_health(self.upstream, STARTUP_TIMEOUT, self._stopping):
+            self._kill()
+            raise RuntimeError(
+                f"model did not become healthy within {STARTUP_TIMEOUT:.0f}s; "
+                f"see {log_path}"
+            )
+        return True
+
+    def _kill(self) -> None:
+        with self._lock:
+            process, self._process = self._process, None
+            shell, self._shell = self._shell, None
+            mode, self._mode = self._mode, "single"
+        # The peer's rank FIRST, and unconditionally: an evicted sharded model
+        # must not leave rank 1 holding the ring on the peer, or the next start
+        # finds the peer busy and the pair never re-forms. `pair.stop` is the one
+        # definition of "kill both ranks", so it is what runs here.
+        if mode == "shard" or shell is not None:
+            from .pair import stop as stop_pair
+
+            try:
+                stop_pair(shell or Shell(self.cluster))
+            except Exception:  # noqa: BLE001 - a dead peer must not block teardown
+                pass
+        if process is None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+
+    def evict(self) -> None:
+        """Unload the model. Safe to call when nothing is running."""
+        if self.running():
+            self._kill()
+            self._evictions += 1
+
+    def stop(self) -> None:
+        self._stopping.set()
+        self._kill()
+
+    def idle_loop(self, interval: float = 5.0) -> None:
+        """Evict on a timer, and repair a collapsed sharded pair.
+
+        Two jobs, both on the same slow tick: the model is unloaded after the
+        idle period, and a sharded pair whose rank 1 died is restarted.
+
+        The repair exists because a detached rank 1 does NOT rejoin a ring —
+        measured: after killing rank 1 on a healthy pair, launching it again with
+        `nohup` left the pair at "rank 1 is down" indefinitely, while a full
+        restart reformed it in 13 s. The peer's NECP policy denies the connect
+        from a process with no controlling session (`Shell.remote_detached`), so
+        the only repair that works is tearing both ranks down and starting again.
+
+        Restarting is gated on `running()`: a stopped model is supposed to be
+        stopped, and only a rank 0 that is alive but unhealthy is a collapse.
+        """
+        while not self._stopping.wait(interval):
+            if self.idle.should_evict():
+                self.evict()
+                continue
+            self._repair_if_collapsed()
+
+    def _repair_if_collapsed(self) -> None:
+        """Restart a live-but-unhealthy sharded pair. Never raises."""
+        if not self.running() or self._mode != "shard":
+            return
+        if _healthy_once(self.upstream):
+            return
+        # A request may be in flight, which makes the probe fail for a healthy
+        # pair. The idle bookkeeping already knows.
+        if self.idle.in_flight:
+            return
+        try:
+            self._kill()
+            self.start()
+            self._repairs += 1
+        except Exception:  # noqa: BLE001 - a repair must not kill the supervisor
+            pass
+
+
+def _resident_path() -> str:
+    """Weights the supervisor should serve, in the order the user chose them.
+
+    Three sources, most explicit first, because "whichever verified entry sorts
+    first" was the old behaviour and it silently served the wrong model after an
+    idle eviction — the registry is written name-sorted, so that was alphabetical,
+    not the model `use` had just started.
+
+    1. `defaults.json`'s `llm` entry, written by `use`.
+    2. The omp provider block, for a `use` that predates the default being
+       recorded.
+    3. The only verified LLM on disk, when there is exactly one.
+    """
+    from . import kinds
+    from .config import weights_dir
+    from .registry import load_registry
+
+    models = load_registry()
+    chosen = kinds.default_name(kinds.DEFAULT_KIND)
+    if chosen and chosen in models:
+        return str(weights_dir(models[chosen].path or chosen))
+
+    verified = [
+        m for m in models.values()
+        if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND
+    ]
+    if len(verified) == 1:
+        return str(weights_dir(verified[0].path or verified[0].name))
+    if not verified:
+        raise RuntimeError("no verified model — run: mlxshard test <name>")
+    raise RuntimeError(
+        "several verified models and no default recorded — run: mlxshard use <name>"
+    )
+
+
+def _supervised_argv(cluster: Cluster, model_path: str, port: int,
+                     *, mode: str = "single") -> list[str]:
+    """The server argv, re-pointed at the private port the supervisor forwards to.
+
+    Built from `pair.rank0_command` so every serving decision — KV bits, prefill
+    step, cache cap, template args, model path — stays in one place. Only the port
+    differs.
+
+    A packed LookAtMyQuant checkpoint is not `mlx_lm.server` at all: it decodes in
+    its own interpreter, so `pair.start`'s dispatch is mirrored here. Without this
+    the proxy started `mlx_lm.server` over `.npz` weights, which survives as a
+    hundred 503s with the real error buried in the supervised log.
+    """
+    from . import packed
+    from .pair import rank0_command
+
+    if packed.is_packed(model_path):
+        return packed.serve_argv(cluster, model_path, port=port)
+    argv = list(rank0_command(cluster, model_path, mode=mode))
+    argv[argv.index("--port") + 1] = str(port)
+    return argv
+
+
+def _resident_mode(path: str) -> str:
+    """The serving mode the supervisor should start for `path`.
+
+    Asked of `pair._serving_mode` rather than guessed, so the supervisor picks the
+    same mode `use`/`serve` would for the same model — an autostarted pair that
+    chose differently from a hand-started one would be a second policy.
+    """
+    from .pair import _serving_mode
+
+    return _serving_mode(path, "")
+
+
+def _healthy_once(port: int, timeout: float = 5.0) -> bool:
+    """One health probe, for the repair check (not the startup wait)."""
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/health", timeout=timeout
+        ) as response:
+            return response.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def _await_health(port: int, timeout: float, stop: threading.Event) -> bool:
+    """Poll the private port until the server reports healthy or time expires."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if stop.is_set():
+            return False
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/health", timeout=5
+            ) as response:
+                if response.status == 200:
+                    return True
+        except (urllib.error.URLError, OSError):
+            pass
+        time.sleep(0.5)
+    return False
+
+
+#: Hop-by-hop headers that must not be forwarded either way.
+HOP_HEADERS = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+})
+
+
+def forward(method: str, path: str, headers: dict[str, str], body: bytes,
+            port: int, timeout: float = 3600.0) -> tuple[int, list[tuple[str, str]], bytes]:
+    """One request to the real server, read fully.
+
+    Reading the response fully rather than streaming keeps this small and correct
+    for both the JSON and the SSE paths: `mlx_lm.server` sends no Content-Length on
+    SSE, so the body ends at EOF, which `http.client` already handles.
+    """
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    send = {k: v for k, v in headers.items() if k.lower() not in HOP_HEADERS}
+    try:
+        connection.request(method, path, body=body or None, headers=send)
+        response = connection.getresponse()
+        payload = response.read()
+        response_headers = [
+            (k, v) for k, v in response.getheaders()
+            if k.lower() not in HOP_HEADERS
+        ]
+        return response.status, response_headers, payload
+    finally:
+        connection.close()
+
+
+def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
+    """Serve one client connection.
+
+    The body is read in full before the server is started, because the client has
+    already sent it: a cold start would otherwise drop the first request after
+    every idle period, which is precisely the request a user is waiting for.
+    """
+    try:
+        request = _read_request(conn)
+    except OSError:
+        return
+    if request is None:
+        return
+    method, path, headers, body = request
+
+    supervisor.idle.begin()
+    try:
+        if not supervisor.running():
+            supervisor.start()
+        status, response_headers, payload = forward(
+            method, path, headers, body, supervisor.upstream
+        )
+    except Exception as exc:  # noqa: BLE001 - a proxy must answer, not crash
+        status, response_headers = 503, [("Content-Type", "application/json")]
+        payload = (
+            b'{"error": {"message": "model unavailable: '
+            + str(exc).replace('"', "'").encode()[:200]
+            + b'"}}'
+        )
+    finally:
+        supervisor.idle.end()
+
+    _write_response(conn, status, response_headers, payload)
+
+
+def _read_request(conn: socket.socket):
+    """Parse one HTTP/1.x request. Returns (method, path, headers, body) or None."""
+    conn.settimeout(30)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(CHUNK)
+        if not chunk:
+            return None
+        data += chunk
+        if len(data) > 10 * 1024 * 1024:
+            return None
+    head, _, rest = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    if not lines or len(lines[0].split()) < 2:
+        return None
+    method, path = lines[0].split()[0], lines[0].split()[1]
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            key, _, value = line.partition(":")
+            headers[key.strip()] = value.strip()
+
+    try:
+        length = int(headers.get("Content-Length") or 0)
+    except ValueError:
+        # A malformed length is a client bug, not a proxy bug: returning the
+        # partially read request would forward a truncated body as complete.
+        return None
+    body = rest
+    while len(body) < length:
+        chunk = conn.recv(CHUNK)
+        if not chunk:
+            break
+        body += chunk
+    return method, path, headers, body[:length]
+
+
+def _write_response(conn: socket.socket, status: int,
+                    headers: list[tuple[str, str]], payload: bytes) -> None:
+    reason = {200: "OK", 400: "Bad Request", 404: "Not Found",
+              500: "Internal Server Error", 503: "Service Unavailable"}.get(
+                  status, "OK")
+    lines = [f"HTTP/1.1 {status} {reason}"]
+    for key, value in headers:
+        lines.append(f"{key}: {value}")
+    lines.append(f"Content-Length: {len(payload)}")
+    lines.append("Connection: close")
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+    try:
+        conn.sendall(head + payload)
+    except OSError:
+        pass
+
+
+def serve_forever(supervisor: Supervisor, *, idle_seconds: float | None = None) -> int:
+    """Listen on the client port until interrupted, evicting on idle.
+
+    A connection-per-thread server keeps a slow completion from blocking the
+    eviction timer or a second editor's request. Requests are serialised by the
+    model anyway; this only stops one client from starving the others of *liveness*.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    port = supervisor.cluster.api_port
+    listener.bind(("127.0.0.1", port))
+    listener.listen(64)
+    listener.settimeout(1.0)
+
+    if idle_seconds is not None:
+        supervisor.idle.seconds = idle_seconds
+    threading.Thread(target=supervisor.idle_loop, daemon=True).start()
+    print(
+        f"supervisor on http://127.0.0.1:{port}/v1 "
+        f"(model on :{supervisor.upstream}, unloads after "
+        f"{supervisor.idle.seconds:.0f}s idle)",
+        flush=True,
+    )
+    try:
+        while not supervisor._stopping.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(
+                target=handle_connection, args=(conn, supervisor), daemon=True
+            ).start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        listener.close()
+        supervisor.stop()
+    return 0
+
+
+def run(idle: float = 300.0) -> int:
+    """Serve until killed. `idle` of 0 or less means never unload."""
+    return serve_forever(Supervisor(), idle_seconds=idle)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for `python -m mlxshard.supervisor`.
+
+    Kept as a module entry point because launchd starts this as a long-lived
+    daemon with a ProgramArguments list; routing it through the `mlxshard`
+    console script would make the plist depend on PATH resolution, and a job
+    that fails to launch is a silent autostart failure.
+
+    Argument parsing is delegated to the shared App so there is one definition
+    of the flag, not two.
+    """
+    from .cli import main as cli_main
+
+    return cli_main(["supervisor"] + list(sys.argv[1:] if argv is None else argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

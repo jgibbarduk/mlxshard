@@ -1,0 +1,43 @@
+version: '3'
+
+# Benchmarks and their history. Included as `task bench:*`.
+tasks:
+
+  # ========================================================== benchmarks
+  default:
+    desc: 'Measure decode/prefill for the model now serving, no restarts'
+    cmds:
+      - >-
+        {{.PY}}
+        tests/smoke/mode_bench/run.py
+        --model {{.MODEL | default .MODEL_DEFAULT}}
+        {{.CLI_ARGS}}
+
+
+  compare:
+    desc: 'Restart in single then sharded, print a table and write docs/benchmarks/'
+    cmds:
+      - >-
+        {{.PY}}
+        tests/smoke/mode_bench/run.py
+        --model {{.MODEL | default .MODEL_DEFAULT}}
+        --compare {{.CLI_ARGS}}
+
+
+  matrix:
+    desc: 'Every cached model, single vs sharded, across a context ladder'
+    cmds:
+      - >-
+        {{.PY}}
+        tests/smoke/mode_bench/matrix.py
+        {{.CLI_ARGS}}
+
+
+  pipeline:
+    desc: 'Repeatable A/B: pipelined vs tensor-parallel sharding on one model'
+    cmds:
+      - >-
+        {{.PY}}
+        tests/smoke/mode_bench/run.py
+        --model {{.MODEL | default "Qwen3-14B-4bit"}}
+        --pipeline-ab --repeat {{.REPEAT | default 3}} {{.CLI_ARGS}}

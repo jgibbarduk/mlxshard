@@ -1,0 +1,27 @@
+version: '3'
+
+# End-to-end proofs that the served model can actually work. Included as `task smoke:*`.
+tasks:
+
+
+  coding:
+    desc: Prove the served model can fix a broken module with real tools
+    cmds:
+      - '{{.PY}} tests/smoke/coding_task/agent.py'
+
+
+  longctx:
+    desc: Repair a bug ~50k tokens back in the prompt, graded by running the tests
+    cmds:
+      - '{{.PY}} tests/smoke/long_context/run.py'
+
+
+  compare:
+    desc: 'Two models head to head: task smoke:compare -- MODEL_A MODEL_B'
+    cmds:
+      - '{{.PY}} tests/smoke/compare/run.py {{.CLI_ARGS}}'
+
+  glm4bit:
+    desc: 'The two GLM-4.7-Flash 4-bit quantizations, head to head'
+    cmds:
+      - '{{.PY}} tests/smoke/compare/run.py --a GLM-4.7-Flash-4bit --b GLM-4.7-Flash-MLX-4bit {{.CLI_ARGS}}'

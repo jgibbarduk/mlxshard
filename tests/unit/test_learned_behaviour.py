@@ -1,0 +1,1258 @@
+"""Regression tests for faults found while bringing up the pair.
+
+Each test names a failure that actually happened on this hardware, so a future
+change that reintroduces it fails here instead of at 2 a.m. The comments are the
+evidence: they record the measurement, not a guess.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from mlxshard import api, models as model_ops, omp, pair  # noqa: E402
+from mlxshard.config import Cluster, model_dir  # noqa: E402
+from mlxshard.registry import ModelEntry, context_window  # noqa: E402
+
+
+# --------------------------------------------------------------------------
+# Gate ordering: a memory failure must stop before a load is attempted
+# --------------------------------------------------------------------------
+
+
+class TestGateShortCircuit:
+    """A definite memory failure stopped at the memory gate.
+
+    Loading a model that cannot fit OOM-kills a rank and leaves the peer holding
+    a ring socket, which then has to be cleared by hand. So `test_model` must
+    return before `pair.start` when memory is already known to be insufficient.
+    """
+
+    def test_memory_failure_never_attempts_a_load(self, monkeypatch):
+        def boom(*args, **kwargs):
+            raise AssertionError("pair.start must not run after a memory failure")
+
+        monkeypatch.setattr(model_ops, "_gate_memory", lambda *a, **k: False)
+        monkeypatch.setattr(model_ops.pair, "start", boom)
+
+        results = model_ops.test_model(Cluster(), ModelEntry(name="m"))
+
+        assert results == {"memory": False}
+
+    def test_a_failed_load_never_reaches_generation(self, monkeypatch):
+        monkeypatch.setattr(model_ops, "_gate_memory", lambda *a, **k: True)
+        monkeypatch.setattr(
+            model_ops.pair, "start",
+            lambda *a, **k: pair.StartResult(ok=False, detail="rank 1 never joined"),
+        )
+
+        def no_chat(*args, **kwargs):
+            raise AssertionError("must not chat when the load failed")
+
+        monkeypatch.setattr(model_ops.api, "chat", no_chat)
+
+        results = model_ops.test_model(Cluster(), ModelEntry(name="m"))
+
+        assert results["load"] is False
+        assert "generate" not in results
+
+
+# --------------------------------------------------------------------------
+# The tool gate: a parsed call is the pass condition, not any text
+# --------------------------------------------------------------------------
+
+
+class TestToolGate:
+    def test_gate_passes_only_on_a_parsed_tool_call(self, monkeypatch):
+        replies = [
+            api.Reply(ok=True, completed=True, text="", tool_calls=[{"name": "get_time"}]),
+            # A model that answers in prose without calling is a failure: an
+            # agent cannot act on prose.
+            api.Reply(ok=True, completed=True, text="It is noon in Paris.", tool_calls=None),
+        ]
+        calls = []
+
+        def fake_chat(cluster, *, messages, tools=None, **kwargs):
+            calls.append(tools)
+            return replies[len(calls) - 1]
+
+        monkeypatch.setattr(model_ops.api, "chat", fake_chat)
+
+        assert model_ops._gate_tools(Cluster()) is True
+        assert model_ops._gate_tools(Cluster()) is False
+        # The tool schema must actually be sent, or a model cannot call anything.
+        assert all(t and t[0]["function"]["name"] == "get_time" for t in calls)
+
+
+# --------------------------------------------------------------------------
+# Generation budget: a reasoning model needs room to think
+# --------------------------------------------------------------------------
+
+
+def test_generate_gate_allows_for_a_think_block(monkeypatch):
+    """16 tokens is entirely consumed by a reasoning model's think block.
+
+    That returns finish_reason="length" with empty content, which read as a
+    generation failure for a completely healthy model. So the generate gate must
+    ask for room to think and still answer.
+    """
+    seen = {}
+
+    def fake_chat(cluster, *, messages, tools=None, **kwargs):
+        seen["max_tokens"] = kwargs.get("max_tokens", 64)
+        return api.Reply(ok=True, completed=True, text="OK")
+
+    monkeypatch.setattr(model_ops, "_gate_memory", lambda *a, **k: True)
+    monkeypatch.setattr(model_ops.pair, "start",
+                        lambda *a, **k: pair.StartResult(ok=True, detail=""))
+    monkeypatch.setattr(model_ops.api, "chat", fake_chat)
+    monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
+    monkeypatch.setattr(model_ops, "_gate_context", lambda cluster, name: True)
+
+    results = model_ops.test_model(Cluster(), ModelEntry(name="m"))
+
+    assert results["generate"] is True
+    assert seen["max_tokens"] >= 256
+
+
+# --------------------------------------------------------------------------
+# Sharding is opt-in: the peer is slower than one Mac
+# --------------------------------------------------------------------------
+
+
+def test_sharding_is_chosen_by_size_not_by_preference(monkeypatch, tmp_path):
+    """Sharded decode measured 9.75 tok/s against 11.3 tok/s on one Mac.
+
+    Sharding is therefore never the default: it is chosen only when the weights
+    genuinely do not fit here.
+    """
+    (tmp_path / "model.safetensors").write_bytes(b"\0" * 4096)
+
+    monkeypatch.setattr(pair, "local_working_set", lambda: 19_000_000_000)
+    monkeypatch.setattr(pair, "weights_bytes", lambda p: 10_000_000_000)
+    assert pair.fits_one_mac(str(tmp_path)) is True
+
+    monkeypatch.setattr(pair, "weights_bytes", lambda p: 40_000_000_000)
+    assert pair.fits_one_mac(str(tmp_path)) is False
+
+
+# --------------------------------------------------------------------------
+# The omp provider entry: only one model can be resident
+# --------------------------------------------------------------------------
+
+
+class TestOmpEntry:
+    """`mlx_lm.server` treats any model id but `default_model` as a path.
+
+    Sending a different id reloads the model and destroys the resident one, so
+    the entry must always use `default_model` and always be rewritten in place
+    rather than appended.
+    """
+
+    def test_entry_uses_default_model_id_only(self, monkeypatch, tmp_path):
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    other:\n        baseUrl: http://x\n    "
+                          "mlx-shard:\n        baseUrl: http://old\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path: " (this Mac)")
+
+        assert omp.write_omp_entry(ModelEntry(name="Qwen3-Coder-30B-A3B-Instruct-3bit"))
+
+        text = target.read_text()
+        assert text.count("mlx-shard:") == 1
+        assert "id: default_model" in text
+        assert "baseUrl: http://old" not in text
+        # Other providers must survive untouched.
+        assert "other:" in text and "http://x" in text
+
+    def test_name_states_where_the_model_runs(self, monkeypatch, tmp_path):
+        """The name said "2x Mac, sharded" even when serving on one Mac."""
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: http://old\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+
+        monkeypatch.setattr(omp, "_mode_label", lambda path: " (this Mac)")
+        omp.write_omp_entry(ModelEntry(name="m"))
+        assert "name: m (this Mac)" in target.read_text()
+
+    def test_missing_provider_block_is_reported_not_silently_appended(
+        self, monkeypatch, tmp_path
+    ):
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    other:\n        baseUrl: http://x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+
+        assert omp.write_omp_entry(ModelEntry(name="m")) is False
+        assert target.read_text() == "providers:\n    other:\n        baseUrl: http://x\n"
+
+
+# --------------------------------------------------------------------------
+# Context window: unknown is not a default
+# --------------------------------------------------------------------------
+
+
+class TestContextWindow:
+    def test_reads_the_models_own_config(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("mlxshard.config.model_dir", lambda name: tmp_path)
+        (tmp_path / "config.json").write_text('{"max_position_embeddings": 262144}')
+        assert context_window("m") == 262144
+
+    def test_unreadable_config_is_zero_not_a_default(self, monkeypatch, tmp_path):
+        """0 lets a caller choose a fallback; a fake 4096 hides a real model."""
+        monkeypatch.setattr("mlxshard.config.model_dir", lambda name: tmp_path)
+        assert context_window("m") == 0
+        (tmp_path / "config.json").write_text("not json")
+        assert context_window("m") == 0
+
+
+# --------------------------------------------------------------------------
+# Swap pressure: the OOM that looked like a too-large model
+# --------------------------------------------------------------------------
+
+
+class TestSwapPressure:
+    """An OOM at prefill looked like a model too large to run. It was not.
+
+    A 140k-token prefill failed with Metal's "Insufficient Memory" at 47k tokens
+    while swap sat at 14.3 of 15.4 GB. The same model then loaded and passed
+    every gate once the swap was reclaimed, so model size was never the problem.
+    """
+
+    def test_parses_used_over_total(self, monkeypatch):
+        monkeypatch.setattr(
+            pair.subprocess, "run",
+            lambda *a, **k: type("R", (), {
+                "stdout": "vm.swapusage: total = 15360.00M  used = 14310.56M  "
+                          "free = 1049.44M  (encrypted)"})(),
+        )
+        assert pair.swap_used_fraction() == pytest.approx(0.9316, abs=0.001)
+
+    def test_unmeasurable_swap_is_zero_not_a_false_alarm(self, monkeypatch):
+        monkeypatch.setattr(
+            pair.subprocess, "run",
+            lambda *a, **k: type("R", (), {"stdout": ""})(),
+        )
+        assert pair.swap_used_fraction() == 0.0
+
+    def test_warns_before_a_load_that_pressure_will_fail(self, monkeypatch, tmp_path):
+        """The warning is the whole point: it redirects the user from "model too
+        big" to "free memory", which is what actually fixed it here."""
+        logged: list[str] = []
+        monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.93)
+        monkeypatch.setattr(pair, "log", lambda message: logged.append(message))
+        monkeypatch.setattr(pair, "stop", lambda *a, **k: None)
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
+        monkeypatch.setattr(pair, "fits_one_mac", lambda path: True)
+
+        class Abort(Exception):
+            pass
+
+        def stop_here(self, *args, **kwargs):
+            raise Abort
+
+        model = tmp_path / "m"
+        model.mkdir()
+        shell = type("S", (), {
+            "local": lambda self, *a: type("P", (), {"returncode": 1, "stdout": ""})(),
+            "peer": lambda self, *a: type("P", (), {"returncode": 1, "stdout": ""})(),
+            "peer_kill": lambda self: None,
+            "spawn": stop_here,
+        })()
+
+        with pytest.raises(Abort):
+            pair.start(Cluster(), str(model), shell=shell)
+
+        assert any("swap" in message for message in logged), logged
+
+
+
+# --------------------------------------------------------------------------
+# Leaked servers: an orphan rank holds the ring port and wedges the next start
+# --------------------------------------------------------------------------
+
+
+class TestLeakGuard:
+    """A wedged rank 0 keeps port 5555 bound, and the next start then fails with
+    `Couldn't bind socket (error: 49)`, which reads like a missing Thunderbolt
+    address rather than a stuck process."""
+
+    def test_a_serving_process_is_never_a_leak(self, monkeypatch):
+        """A long-lived server that answers its API is the intended state."""
+        monkeypatch.setattr(pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: True)
+        monkeypatch.setattr(pair, "_local_server_pids", lambda: [(123, 99999.0)])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
+        assert pair.find_leaks(Cluster(), shell=_QuietShell()) == []
+
+    def test_an_orphan_that_does_not_answer_is_a_leak(self, monkeypatch):
+        monkeypatch.setattr(pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
+        monkeypatch.setattr(pair, "_local_server_pids", lambda: [(123, 30.0)])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
+        leaks = pair.find_leaks(Cluster(), shell=_QuietShell())
+        assert [leak.pid for leak in leaks] == [123]
+        assert leaks[0].age == 30.0
+
+    def test_a_held_ring_port_is_reported_even_with_no_local_pid(self, monkeypatch):
+        """The port is the symptom that actually breaks the next start."""
+        monkeypatch.setattr(pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
+        monkeypatch.setattr(pair, "_local_server_pids", lambda: [])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: False)
+        leaks = pair.find_leaks(Cluster(), shell=_QuietShell())
+        assert any("port" in leak.where for leak in leaks)
+
+    def test_a_running_peer_is_a_leak_when_nothing_serves(self, monkeypatch):
+        monkeypatch.setattr(pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
+        monkeypatch.setattr(pair, "_local_server_pids", lambda: [])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
+        leaks = pair.find_leaks(Cluster(), shell=_PeerUpShell())
+        assert any(leak.where == "peer" for leak in leaks)
+
+    def test_the_idle_supervisor_is_not_a_leak(self, monkeypatch):
+        """It holds the client port with no model loaded — that is its purpose.
+
+        An unloaded model cannot answer /health, so treating "listening but not
+        healthy" as an orphan reported the idle state as a fault every quiet morning.
+        """
+        monkeypatch.setattr(pair, "supervisor_running", lambda: True)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
+        monkeypatch.setattr(pair, "_local_server_pids", lambda: [])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: False)
+        assert pair.find_leaks(Cluster(), shell=_PeerUpShell()) == []
+
+    def test_killing_leaks_is_idempotent(self, monkeypatch):
+        killed: list[str] = []
+        monkeypatch.setattr(pair, "find_leaks", lambda *a, **k: [])
+        assert pair.kill_leaks(Cluster(), shell=_QuietShell()) == []
+        assert killed == []
+
+
+class _QuietShell:
+    def local(self, *a, **k):
+        return type("P", (), {"returncode": 0, "stdout": ""})()
+
+    def peer_running(self, *a, **k):
+        return False
+
+    def peer_kill(self, *a, **k):
+        return None
+
+
+class _PeerUpShell(_QuietShell):
+    def peer_running(self, *a, **k):
+        return True
+
+
+class _RefusingShell(_QuietShell):
+    """Shell that fails any command, so a launch would be visible as a failure."""
+
+    def remote(self, *a, **k):
+        raise AssertionError("shard precheck must not contact the peer")
+
+    def spawn(self, *a, **k):
+        raise AssertionError("shard precheck must not launch a rank")
+
+
+def test_etime_parsing_covers_every_ps_shape():
+    """ps prints [[dd-]hh:]mm:ss; a wrong parse showed a 7s process as 20783 days."""
+    assert pair._parse_etime("01:26") == 86
+    assert pair._parse_etime("1-17:55:14") == 150914
+    assert pair._parse_etime("2-16:11:35") == 231095
+    assert pair._parse_etime("") == 0.0
+
+
+def test_duration_is_not_confused_with_a_timestamp():
+    """`human_age` takes a timestamp; passing a duration claimed 20783 days.
+
+    The leak message showed a process alive for seconds as 'up 20783 days ago',
+    so durations need their own formatter.
+    """
+    from mlxshard.formatting import human_duration
+
+    assert human_duration(7) == "7 seconds"
+    assert human_duration(90) == "1 minute"
+    assert human_duration(7200) == "2 hours"
+    assert "days" in human_duration(200000)
+
+
+# --------------------------------------------------------------------------
+# Sharding capability: most architectures cannot be split
+# --------------------------------------------------------------------------
+
+
+_FIND_UNSHARDED = r"""
+import contextlib, importlib, io, pathlib
+import mlx_lm
+
+base = pathlib.Path(mlx_lm.__file__).parent / "models"
+for path in sorted(base.glob("*.py")):
+    name = path.stem
+    if name.startswith("_"):
+        continue
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            arch = importlib.import_module("mlx_lm.models." + name)
+    except BaseException:
+        continue
+    model_cls = getattr(arch, "Model", None)
+    if model_cls is None:
+        continue
+    if not any("shard" in c.__dict__ for c in model_cls.__mro__):
+        print(name)
+        break
+"""
+
+
+def _unsharded_model_type() -> str:
+    """An mlx-lm architecture whose Model really has no shard(), found by class.
+
+    Resolving by MRO rather than by source text is the point: a subclass can
+    inherit `shard()` while its own file never contains `def shard`.
+
+    Discovered in the *serving* interpreter, not this process. The suite must run
+    anywhere (`uv run --with pytest pytest`), and mlx-lm is deliberately absent
+    from the tool environment -- a bare in-process import made four tests depend
+    on the checkout happening to be run from the mlx venv. Asking the interpreter
+    that actually serves models is both honest and the production path.
+    """
+    import subprocess
+
+    from mlxshard.config import VENV_PY
+
+    out = subprocess.run([str(VENV_PY), "-c", _FIND_UNSHARDED],
+                         capture_output=True, text=True, timeout=300, check=False)
+    return out.stdout.strip().splitlines()[0] if out.stdout.strip() else ""
+
+
+
+class TestShardCapability:
+    """97 of 125 mlx-lm model modules implement no `shard()`.
+
+    Starting a sharded server on the others costs a full cold load on both
+    machines before failing with "The model does not support tensor parallelism
+    but a tensor_group was provided", which reads like a link fault. The coder
+    model actually in use (qwen3_moe) is one of the unsupported ones.
+    """
+
+    def test_a_model_that_can_shard_is_accepted(self):
+        """qwen3_moe gained shard() in mlx-lm 0.32.2 (it had none in 0.31.3).
+
+        So the coder can now be split across both Macs, which it could not when
+        this was first measured.
+        """
+        from mlxshard.config import model_dir
+
+        ok, reason = model_ops.supports_sharding(
+            str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+        )
+        assert ok is True, reason
+
+    def test_a_model_without_shard_is_rejected_with_a_reason(self, tmp_path):
+        """Most architectures still implement no shard(); the check must name it.
+
+        Only 24 of 137 modules in 0.32.2 (17 of 119 in 0.31.3) can be split, so an
+        unsupported model must be refused with the reason rather than after a cold
+        load on both machines.
+        """
+        model = tmp_path / "m"
+        model.mkdir()
+        # Pick a type genuinely lacking shard() by resolving its class, not its
+        # module text: a subclass inherits shard() without containing `def shard`,
+        # and the text check this replaced reported such models as unshardable.
+        unsupported = _unsharded_model_type()
+        assert unsupported, "no known-unshardable module to test against"
+        (model / "config.json").write_text(
+            json.dumps({"model_type": unsupported})
+        )
+
+        ok, reason = model_ops.supports_sharding(str(model))
+        assert ok is False
+        assert unsupported in reason and "shard" in reason
+
+    def test_a_subclass_inherits_shard_without_declaring_it(self, tmp_path):
+        """`qwen3_5_moe` has no `def shard` of its own; it extends `qwen3_5`.
+
+        The old text check refused it, which refused `Ornith-1.5-35B-A3B` and any
+        other MoE built on that base — a model this pair can actually split.
+        """
+        from mlxshard.config import capabilities
+
+        # The claim under test is about mlx-lm's class hierarchy, which lives in
+        # the serving interpreter. capabilities() reports the MRO-resolved owner,
+        # so a non-empty owner IS the proof that a subclass inherited shard().
+        facts = capabilities("qwen3_5_moe")
+        assert facts.get("found") is True
+        assert facts.get("shard_owner"), facts
+
+        model = tmp_path / "m"
+        model.mkdir()
+        (model / "config.json").write_text('{"model_type": "qwen3_5_moe"}')
+        ok, reason = model_ops.supports_sharding(str(model))
+        assert ok is True, reason
+
+    def test_unreadable_config_is_rejected_not_assumed_supported(self, tmp_path):
+        ok, reason = model_ops.supports_sharding(str(tmp_path))
+        assert ok is False
+        assert "config" in reason
+
+    def test_start_refuses_a_doomed_shard_before_launching_ranks(
+        self, monkeypatch, tmp_path
+    ):
+        """The refusal must happen before any process starts.
+
+        qwen3_moe became shardable in 0.32.2, so this uses an architecture that is
+        still genuinely unsupported rather than assuming the coder cannot split.
+        """
+        unsupported = _unsharded_model_type()
+        assert unsupported, "no known-unshardable module to test against"
+        model = tmp_path / "m"
+        model.mkdir()
+        (model / "config.json").write_text(json.dumps({"model_type": unsupported}))
+
+        def boom(*args, **kwargs):
+            raise AssertionError("no rank may be launched for an unshardable model")
+
+        monkeypatch.setattr(pair, "spawn", boom, raising=False)
+        monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
+
+        result = pair.start(Cluster(peer="peer@example.test"), str(model), mode="shard",
+                            shell=_RefusingShell())
+        assert result.ok is False
+        assert "cannot shard" in result.detail
+
+
+def test_a_failed_shard_probe_does_not_erase_serving_gates(monkeypatch, tmp_path):
+    """A forced shard run is a probe, not the serving configuration.
+
+    This actually happened: a shard-mode `load` failure on an unshardable arch
+    overwrote a genuine single-Mac pass, and the model dropped out of `use` even
+    though it serves fine on one Mac.
+    """
+    from mlxshard import cli
+
+    serving = ModelEntry(
+        name="m",
+        gates={"load": "pass", "generate": "pass", "tools": "pass",
+               "context": "pass", "memory": "pass"},
+    )
+    saved: dict = {}
+
+    monkeypatch.setattr(cli, "with_disk", lambda: {"m": serving})
+    monkeypatch.setattr(cli, "save_registry",
+                        lambda models, **kwargs: saved.update(models))
+    # `cmd_test` now resolves through `_registry_including_disk`, which also
+    # persisting newly-found disk models is by design. Stub it so this test is
+    # about the gate contract, not about what happens to be in ~/mlx-cluster.
+    monkeypatch.setattr(cli, "with_disk", lambda: {"m": serving})
+    from mlxshard import models as model_ops
+
+    monkeypatch.setattr(model_ops, "test_model",
+                        lambda *a, **k: {"memory": True, "load": False})
+
+    code = cli.cmd_test("m", mode="shard")
+
+    assert code != 0
+    # The contract: a failed FORCED probe must not record gates. Asserting on
+    # what was written to `m` specifically, not on the whole registry being
+    # untouched -- discovery legitimately adds other entries.
+    assert not (saved.get("m") and saved["m"].gates), \
+        "a failed probe must not be written to the registry"
+
+
+# --------------------------------------------------------------------------
+# Quantized KV cache: the only lever that materially raises usable context
+# --------------------------------------------------------------------------
+
+
+class TestKvQuantization:
+    """KV quantization raised usable context from ~23.6k to ~52k tokens.
+
+    On mlx-lm 0.31.3 this needed a local shim because the server never passed
+    kv_bits to stream_generate. 0.32.2 added native flags, so what remains worth
+    testing is that the launcher still asks for the quantization and for it to
+    start at token zero.
+    """
+
+    def test_quantization_starts_at_the_first_token(self):
+        """Upstream defaults to 5000, which lets the fp32 cache grow first.
+
+        That growth is the allocation that actually overflows, so the saving has
+        to apply from the beginning rather than after the damage.
+        """
+        assert pair.QUANTIZED_KV_START == 0
+
+    def test_the_installed_server_supports_the_flags_we_pass(self):
+        """A downgrade would otherwise fail at launch with argparse rejecting them.
+
+        Checked against the real parser in the venv that serves, not a mock.
+        """
+        import subprocess
+
+        out = subprocess.run(
+            [str(pair.CLUSTER_DEFAULT.venv_py) if hasattr(pair, "CLUSTER_DEFAULT")
+             else sys.executable, "-m", "mlx_lm.server", "--help"],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        help_text = out.stdout + out.stderr
+        for flag in ("--kv-bits", "--quantized-kv-start", "--prefill-step-size",
+                     "--prompt-cache-bytes"):
+            assert flag in help_text, f"{flag} missing from mlx_lm.server --help: {help_text[-300:]}"
+
+
+def test_the_server_is_launched_with_kv_quantization():
+    """The requirement is that the KV cache is quantized; how it is achieved is not.
+
+    On mlx-lm 0.31.3 that needed a local shim. From 0.32.2 upstream has native
+    `--kv-bits`, so the shim is gone and the flag is passed directly. This asserts
+    the requirement, not the mechanism, so either implementation satisfies it.
+    """
+    from mlxshard.config import Cluster
+
+    argv = pair.rank0_command(Cluster(), "/models/x")
+    assert "--kv-bits" in argv, argv
+    assert argv[argv.index("--kv-bits") + 1] == str(pair.KV_BITS)
+    # Quantize from the first token: upstream's 5000 default lets the fp32 cache
+    # grow first, which is the allocation that overflows.
+    assert "--quantized-kv-start" in argv
+    assert argv[argv.index("--quantized-kv-start") + 1] == "0"
+
+
+def test_the_process_pattern_matches_both_launch_modules():
+    """`stop` matched only `mlx_lm.server`, so launching through the shim made
+    stop a no-op: the real server kept running, a restart bound a second one, and
+    the stale unpatched server carried on answering. Hours went into debugging
+    code that was never loaded."""
+    import re
+
+    from mlxshard.config import SERVER_PATTERN
+
+    pattern = re.compile(SERVER_PATTERN)
+    assert pattern.search(
+        "/venv/bin/python -m mlxshard.server_shim --model /models/x"
+    )
+    assert pattern.search("/venv/bin/python -m mlx_lm.server --model /models/x")
+    # and must not match this test runner or an editor buffer mentioning it
+    assert not pattern.search("/venv/bin/python -m pytest tests/unit")
+
+
+def test_prefill_step_size_is_configurable_and_passed_through():
+    """Prefill step size, not KV size, was the binding constraint on context.
+
+    The same 52k-token prompt OOM'd at exactly 26,624 tokens (13 x 2048) with
+    either an fp16 or an 8-bit KV cache, so quantization was not the limit.
+    Dropping --prefill-step-size to 512 moved the ceiling to at least 34,816,
+    because each step's transient attention buffers scale with step size.
+    """
+    from mlxshard.config import Cluster
+
+    argv = pair.rank0_command(Cluster(), "/models/x")
+    assert "--prefill-step-size" in argv
+    value = int(argv[argv.index("--prefill-step-size") + 1])
+    # 2048 is upstream's default and is what failed here.
+    assert value < 2048, value
+
+
+# --------------------------------------------------------------------------
+# Long-context harness: grading must test the code, not count answers
+# --------------------------------------------------------------------------
+
+
+def test_a_plausible_but_incomplete_repair_scores_zero(tmp_path):
+    """Real failure: the model found both bugs but returned only two functions,
+    dropping the dataclass the module defines. Applying it raised NameError at
+    import, so the suite errored out.
+
+    An answer-counting grader would have called that a success. Grading writes the
+    reply back and runs the real tests, so it does not.
+    """
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]
+                            / "tests" / "smoke" / "long_context"))
+    import plant_bugs
+    from generate import build
+
+    project, _ = build(tmp_path)
+    plant_bugs.plant(project)
+    ok, detail = plant_bugs.check_planted(project)
+    assert ok, detail
+
+    # A logically-correct but incomplete fragment: right fixes, missing dataclass.
+    fragment = (
+        "```python\n"
+        "def index_helper_0(values):\n"
+        "    return sum(v.weight for v in values) / len(values)\n"
+        "```\n"
+    )
+    code = re.search(r"```(?:python)?\n(.*?)```", fragment, re.DOTALL).group(1)
+
+    from run import grade
+
+    passed, output = grade(project, fragment)
+    assert passed is False
+    assert "Index0" in output or "NameError" in output
+
+
+def test_rm_handles_symlinked_weights_and_reports_real_bytes(tmp_path, monkeypatch):
+    """`mlx rm` reported success while freeing nothing.
+
+    Three models were symlinks into an external store. `shutil.rmtree`
+    raises on a symlink and the old code caught that as FileNotFoundError and
+    passed, so the command printed "deleted" having removed nothing.
+    """
+    from mlxshard import cli
+
+    real = tmp_path / "external-store" / "m"
+    real.mkdir(parents=True)
+    (real / "config.json").write_text("{}")
+    (real / "weights.safetensors").write_bytes(b"\0" * 2048)
+
+    link = tmp_path / "models" / "m"
+    link.parent.mkdir()
+    link.symlink_to(real)
+
+    monkeypatch.setattr(cli, "model_dir", lambda name: link)
+    monkeypatch.setattr(cli, "load_registry",
+                        lambda: {"m": ModelEntry(name="m")})
+    monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
+    monkeypatch.setattr(cli.Shell, "peer_running", lambda self, *a, **k: False)
+    monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: False)
+    # A real Shell.remote returns a completed result; returning None made the
+    # peer-delete check crash instead of being exercised.
+    monkeypatch.setattr(
+        cli.Shell, "remote",
+        lambda self, *a, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+
+    assert cli.cmd_rm("m") == 0
+    assert not real.exists(), "the real bytes must be gone, not just the link"
+    assert not link.is_symlink(), "a dangling symlink must not be left behind"
+
+
+# --------------------------------------------------------------------------
+# Discovery must not register a cache alias alongside the model it mirrors
+# --------------------------------------------------------------------------
+
+
+def test_discovery_skips_hf_cache_style_directory_names(tmp_path):
+    """`mlx-community--Foo-4bit` is an exo/HF cache directory name.
+
+    Registering it alongside the real `Foo-4bit` symlink gave `use` a 0-byte alias
+    to pick instead of the weights.
+    """
+    from mlxshard.registry import discover
+
+    real = tmp_path / "Foo-4bit"
+    real.mkdir()
+    (real / "config.json").write_text("{}")
+
+    alias = tmp_path / "mlx-community--Foo-4bit"
+    alias.mkdir()
+    (alias / "config.json").write_text("{}")
+
+    found = {e.name for e in discover(tmp_path, {})}
+    assert found == {"Foo-4bit"}, found
+
+
+def test_the_single_mac_budget_is_not_a_loadability_test():
+    """GLM is 88.4% of the working set, above the 75% rule, and still serves.
+
+    It loaded and answered "OK" in 16s on one Mac, so the rule is a KV-headroom
+    budget rather than a statement that a model cannot run. Recording the
+    distinction stops the next reader treating `fits_one_mac` as authoritative.
+    """
+    assert pair.SINGLE_RANK_BUDGET == 0.75
+    # 15.70 / 17.76 = 88.4%, which fails the rule yet loads. The numbers are in
+    # tests/smoke/compare/README.md with the measurement.
+
+
+def test_sharded_ranks_use_pipeline_parallelism():
+    """Tensor parallelism costs 3.5x on a 2-Mac pair; --pipeline is store_true.
+
+    Measured on Qwen3-Coder-30B 3bit, same prompt and 200 tokens: tensor
+    parallel 12.1 tok/s, pipeline 42.5. Upstream defaults `--pipeline` off, so
+    every layer is split across the ranks and all 48 pay a Thunderbolt round
+    trip per token instead of only the stage boundary. Both ranks must agree on
+    the strategy or the layers cannot be split at all.
+    """
+    from mlxshard.config import Cluster
+
+    path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+    for mode in ("single", "shard"):
+        rank0 = pair.rank0_command(Cluster(), path, mode=mode)
+        rank1 = pair.rank1_command(Cluster(), path, mode=mode)
+        assert ("--pipeline" in rank0) == (mode == "shard"), mode
+        assert ("--pipeline" in rank1) == (mode == "shard"), mode
+
+
+def test_sharded_ranks_use_an_fp16_cache_and_single_mode_quantizes():
+    """A quantized KV cache makes a sharded pair emit incoherent tokens.
+
+    Measured on this pair with Qwen3-Coder-30B 3bit: sharded, the reply is
+    "```python\nreversed_string = lambda s: s[::-1]\n```" with an fp16 cache
+    and token soup with `--kv-bits 8`; a single Mac is coherent either way. So
+    the flags must be absent in shard mode on BOTH ranks, and present in single
+    mode -- the ranks still agree, which is what keeps the collectives in step.
+    """
+    from mlxshard.config import Cluster
+
+    path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+    for mode in ("single", "shard"):
+        rank0 = pair.rank0_command(Cluster(), path, mode=mode)
+        rank1 = pair.rank1_command(Cluster(), path, mode=mode)
+        assert ("--kv-bits" in rank0) == ("--kv-bits" in rank1), mode
+        assert ("--kv-bits" in rank0) == (mode == "single"), mode
+
+
+def test_mla_models_get_an_fp16_cache():
+    """Quantized KV is incompatible with GLM's MLA attention.
+
+    `glm4_moe_lite` calls `.swapaxes` on the cache's return value, but
+    `QuantizedKVCache.update_and_fetch` returns a pair of 3-tuples rather than a
+    tensor, so `--kv-bits 8` fails on the first token with
+    `AttributeError: 'list' object has no attribute 'swapaxes'`.
+    """
+    # The installed GLM. The mlx-community 4-bit build of the same model was
+    # deleted after the lmstudio quantization proved better on graded tasks and
+    # passed the context gate; the architecture is identical, so this assertion
+    # is about `glm4_moe_lite`, not about which quantization is on disk.
+    assert pair.kv_bits_for(str(model_dir("GLM-4.7-Flash-MLX-4bit"))) == 0
+    assert pair.kv_bits_for(
+        str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+    ) == pair.KV_BITS
+
+
+def test_an_unreadable_config_keeps_the_default_rather_than_disabling(tmp_path):
+    """Guessing "unquantized" would silently give up half the context budget."""
+    assert pair.kv_bits_for(str(tmp_path)) == pair.KV_BITS
+
+
+def test_a_symlinked_model_reports_its_registered_name(tmp_path, monkeypatch):
+    """The server reports the resolved path, which is the symlink's target.
+
+    Three models are symlinks into an external store, so `mlx ps` displayed
+    `mlx-community--GLM-4.7-Flash-4bit` at 0 B instead of `GLM-4.7-Flash-4bit` at
+    23.8 GB -- the alias matched no registry entry.
+    """
+    from mlxshard import cli
+
+    real = tmp_path / "external" / "mlx-community--Foo-4bit"
+    real.mkdir(parents=True)
+    link = tmp_path / "models" / "Foo-4bit"
+    link.parent.mkdir()
+    link.symlink_to(real)
+
+    monkeypatch.setattr(cli, "load_registry", lambda: {"Foo-4bit": ModelEntry(name="Foo-4bit")})
+    monkeypatch.setattr(cli, "model_dir", lambda name: link)
+
+    assert cli._registered_name_for(real) == "Foo-4bit"
+
+
+def test_an_unknown_served_path_falls_back_to_its_directory_name(tmp_path):
+    from mlxshard import cli
+
+    monkeypatch_free = tmp_path / "NotRegistered-4bit"
+    monkeypatch_free.mkdir()
+    assert cli._registered_name_for(monkeypatch_free) == "NotRegistered-4bit"
+
+
+# --------------------------------------------------------------------------
+# Idle eviction: mlx_lm.server has no unload path, so the supervisor must own it
+# --------------------------------------------------------------------------
+
+
+class TestIdleEviction:
+    """`mlx_lm.server` loads at startup and holds weights until killed.
+
+    There is no unload endpoint — the only routes are POST completions plus
+    `GET /health` and `GET /v1/models` — so an idle timer has to live outside it.
+    """
+
+    def test_stays_up_while_a_request_is_in_flight(self):
+        """A long completion must never be killed mid-stream."""
+        from mlxshard.supervisor import Idle
+
+        idle = Idle(seconds=0.01)
+        idle.begin()
+        time.sleep(0.05)
+        assert idle.should_evict() is False
+        idle.end()
+        time.sleep(0.05)
+        assert idle.should_evict() is True
+
+    def test_evicts_only_after_the_full_idle_period(self):
+        from mlxshard.supervisor import Idle
+
+        idle = Idle(seconds=60)
+        assert idle.should_evict() is False
+        assert idle.should_evict(now=idle.last_activity + 59) is False
+        assert idle.should_evict(now=idle.last_activity + 61) is True
+
+    def test_activity_resets_the_timer(self):
+        from mlxshard.supervisor import Idle
+
+        idle = Idle(seconds=60)
+        start = idle.last_activity
+        idle.touch()
+        assert idle.last_activity >= start
+        assert idle.should_evict(now=idle.last_activity + 59) is False
+
+    def test_a_second_request_during_a_long_one_does_not_claim_idle(self):
+        """Counting in-flight work, not boolean flag, is what makes nesting safe."""
+        from mlxshard.supervisor import Idle
+
+        idle = Idle(seconds=0.01)
+        idle.begin()
+        idle.begin()
+        idle.end()
+        time.sleep(0.05)
+        assert idle.should_evict() is False, "one request still running"
+        idle.end()
+        time.sleep(0.05)
+        assert idle.should_evict() is True
+
+
+def test_supervised_argv_only_moves_the_port():
+    """Every serving decision must stay in pair.rank0_command.
+
+    The supervisor re-points the server at a private port; if it also rewrote KV
+    bits or prefill steps, the two would drift and `mlx doctor` would report one
+    thing while the model ran with another.
+    """
+    from mlxshard import pair
+    from mlxshard.config import API_PORT, Cluster, model_dir
+    from mlxshard.supervisor import _supervised_argv
+
+    path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+    original = pair.rank0_command(Cluster(), path)
+    moved = _supervised_argv(Cluster(), path, 9999)
+
+    assert moved != original
+    other = [(k, v) for k, v in zip(original, moved) if k != v]
+    assert other == [(str(API_PORT), "9999")], other
+
+
+# --------------------------------------------------------------------------
+# `mlx ps` status ladder: tri-state wedged must outrank the rank count
+# --------------------------------------------------------------------------
+
+
+class TestPsStatus:
+    """The ladder is pure, but its ordering encodes a real failure.
+
+    `is_wedged` returns True (weights held, will not generate), None (a
+    request is in flight, so silence is expected) or False (nobody asked).
+    Reporting "2 ranks up" over None would call a busy cluster healthy;
+    reporting a fault over a busy one would have you restart a working server.
+    """
+
+    def test_an_in_flight_request_reads_as_busy_not_as_a_fault(self):
+        pytest.importorskip("mlxshard.cli")
+        from mlxshard import cli
+
+        assert cli._ps_status(True, True, None) == "busy (a request is in flight)"
+
+    def test_a_wedged_server_says_how_to_restart_it(self):
+        pytest.importorskip("mlxshard.cli")
+        from mlxshard import cli
+
+        assert "restart with: mlxshard serve" in cli._ps_status(True, True, True)
+
+    def test_both_ranks_up_when_nothing_was_checked(self):
+        pytest.importorskip("mlxshard.cli")
+        from mlxshard import cli
+
+        assert cli._ps_status(True, True, False) == "2 ranks up"
+
+    def test_one_rank_and_rank_one_only_are_distinguished(self):
+        pytest.importorskip("mlxshard.cli")
+        from mlxshard import cli
+
+        assert cli._ps_status(True, False, False) == "1 Mac up"
+        assert cli._ps_status(False, True, False) == "rank 1 only"
+
+
+# --------------------------------------------------------------------------
+# Naming the resident model from the server's own /v1/models
+# --------------------------------------------------------------------------
+
+
+class TestServedModelName:
+    """The server lists the resolved --model path, not the registered alias.
+
+    Three models are symlinks into an external store, so the path it reports is
+    the symlink's target. Matching that back through the registry is what made
+    `mlx ps` show a real name and size instead of `mlx-community--Foo-4bit` at 0 B.
+    """
+
+    @staticmethod
+    def _reply(monkeypatch, payload):
+        """Stub urlopen so the test never touches a live server."""
+        import io
+        import json as _json
+
+        from mlxshard import cli
+
+        body = _json.dumps(payload).encode()
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(cli.urllib.request, "urlopen",
+                            lambda *a, **k: _Resp(body))
+
+    def test_a_path_style_id_is_mapped_back_through_the_registry(self, monkeypatch):
+        from mlxshard import cli
+
+        self._reply(monkeypatch, {"data": [{"id": "/models/external/Foo-4bit"}]})
+        monkeypatch.setattr(cli, "_registered_name_for",
+                            lambda path: f"registered:{path.name}")
+        assert cli._served_model_name() == "registered:Foo-4bit"
+
+    def test_a_home_relative_id_is_also_a_path(self, monkeypatch):
+        """`~` never appears in a real model id, but the server may emit one."""
+        from mlxshard import cli
+
+        self._reply(monkeypatch, {"data": [{"id": "~/models/Foo-4bit"}]})
+        monkeypatch.setattr(cli, "_registered_name_for",
+                            lambda path: f"registered:{path.name}")
+        assert cli._served_model_name() == "registered:Foo-4bit"
+
+    def test_a_plain_id_is_returned_as_is(self, monkeypatch):
+        """Non-path ids are already names; the registry lookup must not run."""
+        from mlxshard import cli
+
+        self._reply(monkeypatch, {"data": [{"id": "default_model"}]})
+
+        def boom(path):
+            raise AssertionError("a plain id must not be resolved as a path")
+
+        monkeypatch.setattr(cli, "_registered_name_for", boom)
+        assert cli._served_model_name() == "default_model"
+
+    def test_an_unreachable_server_says_unknown_rather_than_raising(self, monkeypatch):
+        """`mlx ps` must still print when the pair is down."""
+        import urllib.error
+
+        from mlxshard import cli
+
+        def refuse(*a, **k):
+            raise urllib.error.URLError("connection refused")
+
+        monkeypatch.setattr(cli.urllib.request, "urlopen", refuse)
+        assert cli._served_model_name() == "unknown"
+
+    def test_an_empty_list_says_unknown(self, monkeypatch):
+        from mlxshard import cli
+
+        self._reply(monkeypatch, {"data": []})
+        assert cli._served_model_name() == "unknown"
+
+
+class TestOneConfigReader:
+    """`model_type` was parsed in four places with slightly different fallbacks.
+
+    Each copy did `config.get("model_type") or config.get("text_config", {}).get(...)`,
+    so a config nesting the type under `text_config` only (every multimodal
+    wrapper: Qwen3.5, Gemma-4, Inkling) was handled four different ways. One
+    reader keeps them in step, and is the place the mlx-lm remap belongs.
+    """
+
+    def test_reads_the_top_level_type(self, tmp_path):
+        from mlxshard.config import model_type_of
+
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+        assert model_type_of(str(tmp_path)) == "qwen3"
+
+    def test_falls_back_to_text_config(self, tmp_path):
+        """A multimodal wrapper nests the language model's type one level down."""
+        from mlxshard.config import model_type_of
+
+        (tmp_path / "config.json").write_text(json.dumps({
+            "model_type": "inkling2_loop",
+            "text_config": {"model_type": "inkling2_loop_text"},
+        }))
+        assert model_type_of(str(tmp_path)) == "inkling2_loop"
+
+    def test_reads_text_config_when_there_is_no_top_level_type(self, tmp_path):
+        from mlxshard.config import model_type_of
+
+        (tmp_path / "config.json").write_text(json.dumps({
+            "text_config": {"model_type": "qwen3_5_moe_text"},
+        }))
+        assert model_type_of(str(tmp_path)) == "qwen3_5_moe_text"
+
+    def test_an_unreadable_config_yields_empty_not_an_exception(self, tmp_path):
+        from mlxshard.config import model_type_of
+
+        assert model_type_of(str(tmp_path)) == ""
+        (tmp_path / "config.json").write_text("{not json")
+        assert model_type_of(str(tmp_path)) == ""
+
+    def test_a_config_with_no_type_yields_empty(self, tmp_path):
+        from mlxshard.config import model_type_of
+
+        (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 8}))
+        assert model_type_of(str(tmp_path)) == ""
+
+    def test_the_module_resolves_through_the_mlx_lm_remap(self):
+        """mlx-lm serves `mistral` through models/llama. Resolving the module by
+        the raw type reports "no module for 'mistral'" and refuses a model that
+        loads fine — measured on Mistral-7B-v0.3-OBLITERATED."""
+        from mlxshard.config import capabilities
+
+        facts = capabilities("mistral")
+        assert facts.get("found") is True, "mistral must resolve to a module"
+        assert facts.get("shard_owner", "").endswith(".llama"), facts
+
+    def test_an_unknown_architecture_is_reported_not_found(self):
+        """The serving interpreter is the only source of facts now.
+
+        The in-process module resolver was deleted with this change: it only
+        worked when the CLI happened to run on an MLX interpreter, which a
+        `uv tool` install never does, and keeping it alongside the subprocess
+        probe was two detection paths that could disagree.
+        """
+        from mlxshard.config import capabilities
+
+        facts = capabilities("not_a_real_architecture")
+        assert facts.get("found") is False
+        assert facts.get("module") == "not_a_real_architecture"
+
+    def test_every_caller_agrees_on_a_nested_config(self, tmp_path):
+        """The four old copies must now give one answer, not four."""
+        import json as _json
+
+        from mlxshard import models, pair
+        from mlxshard.config import model_type_of
+
+        (tmp_path / "config.json").write_text(_json.dumps({
+            "text_config": {"model_type": "qwen3_5"},
+        }))
+        seen = model_type_of(str(tmp_path))
+        assert seen == "qwen3_5"
+        # and the two capability probes agree that this is a real architecture
+        ok, _ = models.supports_sharding(str(tmp_path))
+        assert ok is True
+        assert pair.supports_pipelining(str(tmp_path)) is True
+
+
+class TestOmpAdvertisesTheServableWindow:
+    """omp must be told what the machine can serve, not what the model trained on.
+
+    Measured: this Mac reports 17.76 GiB of Metal working set. A 7.49 GiB model
+    leaves ~9 GiB for KV, which at 41 KiB/token is ~48k tokens. The config
+    advertises 262,144 because that is the *training* window. Advertising the
+    trained figure makes omp plan 200k-token turns the server cannot hold — the
+    same overclaim that made `mlx ps` report 1,048,576 for a 32k packed server.
+    """
+
+    def _entry(self, tmp_path, **cfg):
+        import json
+
+        from mlxshard.registry import ModelEntry
+
+        (tmp_path / "config.json").write_text(json.dumps(cfg))
+        return ModelEntry(name=tmp_path.name, path=str(tmp_path))
+
+    def test_a_window_larger_than_the_machine_supports_is_capped(self, tmp_path, monkeypatch):
+        from mlxshard import omp, pair
+
+        monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
+        entry = self._entry(tmp_path, model_type="qwen3",
+                            max_position_embeddings=262144)
+        # 7.49 GiB of weights on disk, so the KV budget is real but small.
+        monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.49 * 2**30))
+        advertised = omp.omp_context_window(entry)
+        assert advertised < 262144
+        assert advertised >= 32768, "must not be so timid as to be useless"
+
+    def test_a_window_the_machine_can_hold_is_not_inflated(self, tmp_path, monkeypatch):
+        """Qwen3-14B advertises 40,960 and this Mac can serve all of it."""
+        from mlxshard import omp, pair
+
+        monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
+        monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.74 * 2**30))
+        entry = self._entry(tmp_path, model_type="qwen3",
+                            max_position_embeddings=40960)
+        assert omp.omp_context_window(entry) == 40960
+
+    def test_an_unknown_window_falls_back_to_a_conservative_default(self, tmp_path, monkeypatch):
+        from mlxshard import omp, pair
+
+        monkeypatch.setattr(pair, "local_working_set", lambda: 0)
+        monkeypatch.setattr(pair, "weights_bytes", lambda p: 0)
+        entry = self._entry(tmp_path, model_type="qwen3")
+        assert omp.omp_context_window(entry) == 32768
+
+    def test_an_entry_with_a_custom_path_uses_that_path(self, tmp_path):
+        """`mlx pull --name` and hand-placed models record `entry.path`, which
+        need not be the registry-derived directory. Reading the config from the
+        wrong place silently reports the default window."""
+        import json
+
+        from mlxshard import omp
+        from mlxshard.registry import ModelEntry
+
+        (tmp_path / "config.json").write_text(json.dumps({
+            "model_type": "qwen3", "max_position_embeddings": 40960}))
+        entry = ModelEntry(name="not-the-dir-name", path=str(tmp_path))
+        # weights_bytes is called with the entry's path, so it must see real data
+        assert omp.omp_context_window(entry) == 40960
+
+    def test_ps_and_omp_report_the_same_window(self, tmp_path, monkeypatch):
+        """`mlx ps` showed 262144 while omp was told 48000 — two answers to one
+        question. Both must come from the servable figure."""
+        import json
+
+        from mlxshard import cli, omp, pair
+        from mlxshard.registry import ModelEntry
+
+        monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
+        monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.49 * 2**30))
+        (tmp_path / "config.json").write_text(json.dumps({
+            "model_type": "qwen3", "max_position_embeddings": 262144}))
+        entry = ModelEntry(name="m", path=str(tmp_path))
+        assert cli.servable_context(entry) == omp.omp_context_window(entry)
+        assert cli.servable_context(entry) < 262144
+
+    def test_ps_uses_the_servable_window_for_the_running_model(self, monkeypatch, capsys):
+        """The displayed figure must match what omp was told, not the config."""
+        from mlxshard import cli, pair
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="Qwen3-4B-OBL-262k",
+                           path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k")
+        monkeypatch.setattr(pair, "status", lambda *a, **k: (True, False))
+        monkeypatch.setattr(cli, "_served_model_name", lambda: entry.name)
+        monkeypatch.setattr(cli, "load_registry", lambda: {entry.name: entry})
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
+
+        class Args:
+            check = False
+
+        cli.cmd_ps(Args())
+        assert "48000" in capsys.readouterr().out
+
+    def test_show_reports_the_servable_window_too(self, monkeypatch, capsys):
+        """`show` is where a user checks a model's limits before using it."""
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="m", path="/tmp/m")
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
+        monkeypatch.setattr(cli, "context_window", lambda t: 262144)
+
+        cli.cmd_show("m")
+        out = capsys.readouterr().out
+        assert "48000" in out and "262144" not in out

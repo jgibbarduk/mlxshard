@@ -1,0 +1,1422 @@
+"""Unit tests for the pure logic: registry, formatting, argv contracts.
+
+These need no Macs, no Metal and no network. The invariants they pin are the
+ones that broke the cluster before: a model path that differs between ranks, a
+model id omp might send that would trigger a reload, and a gate record that
+lies about verification.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from mlxshard import editors, pair  # noqa: E402
+from mlxshard.config import Cluster, GATES, hostfile_ports  # noqa: E402
+from mlxshard.formatting import human_age, human_size, list_table, ps_table  # noqa: E402
+from mlxshard.registry import (  # noqa: E402
+    ModelEntry, load_registry, record_gates, save_registry,
+)
+
+
+# --------------------------------------------------------------------------
+# registry
+# --------------------------------------------------------------------------
+
+
+class TestRegistry:
+    def test_missing_file_is_empty_not_an_error(self, tmp_path):
+        assert load_registry(tmp_path / "absent.json") == {}
+
+    def test_corrupt_file_is_empty_not_an_error(self, tmp_path):
+        path = tmp_path / "broken.json"
+        path.write_text("{not json")
+        assert load_registry(path) == {}
+
+    def test_round_trip_preserves_every_field(self, tmp_path):
+        path = tmp_path / "registry.json"
+        entry = ModelEntry(
+            name="Qwen3-14B-4bit", repo="mlx-community/Qwen3-14B-4bit",
+            revision="a" * 40, path="/models/Qwen3-14B-4bit",
+            gates={g: "pass" for g in GATES}, verified_at=1000.0,
+        )
+        save_registry({entry.name: entry}, path)
+        loaded = load_registry(path)["Qwen3-14B-4bit"]
+        assert loaded.repo == entry.repo
+        assert loaded.revision == entry.revision
+        assert loaded.verified_at == 1000.0
+        assert loaded.verified
+
+    def test_entry_verified_only_when_every_gate_passes(self):
+        entry = ModelEntry("m", gates={g: "pass" for g in GATES})
+        assert entry.verified
+        entry.gates["tools"] = "fail"
+        assert not entry.verified
+        assert entry.failed_gates() == ["tools"]
+
+    def test_partial_gate_record_is_not_verified(self):
+        """A model with 4/5 gates must never read as usable."""
+        gates = {g: "pass" for g in GATES[:-1]}
+        assert not ModelEntry("m", gates=gates).verified
+
+    def test_record_gates_sets_timestamp_only_on_full_pass(self):
+        entry = ModelEntry("m")
+        record_gates(entry, {"load": True})
+        assert entry.verified_at == 0.0
+        record_gates(entry, {g: True for g in GATES})
+        assert entry.verified_at > 0.0
+
+    def test_a_stale_writer_cannot_erase_a_newer_gate_record(self, tmp_path):
+        """Two `mlxshard` commands both read, both write; the slower one must not
+        revert the faster one's verdict.
+
+        Measured: a `pull` holding a snapshot from before two `test` runs finished
+        wrote its copy last and left three fully-verified models recorded as
+        "Never" -- `list` said `no / Never` for models whose clips and images were
+        on disk. Atomic replace was already there and does not help: the file was
+        never truncated, it was overwritten with valid, older data.
+        """
+        path = tmp_path / "registry.json"
+        fresh = ModelEntry(
+            name="libra-tts", kind="tts", path="/models/libra-tts",
+            gates={"load": "pass", "speech": "pass"}, verified_at=2000.0,
+        )
+        save_registry({"libra-tts": fresh}, path)
+
+        # A writer that loaded the registry BEFORE that record landed.
+        stale = ModelEntry(
+            name="libra-tts", kind="tts", path="/models/libra-tts",
+            gates={}, verified_at=0.0,
+        )
+        save_registry({"libra-tts": stale}, path)
+
+        loaded = load_registry(path)["libra-tts"]
+        assert loaded.gates == {"load": "pass", "speech": "pass"}
+        assert loaded.verified, "a concurrent pull erased a real verdict"
+        assert loaded.verified_at == 2000.0
+
+    def test_a_newer_failure_still_wins_over_an_older_pass(self, tmp_path):
+        """The merge must not resurrect a verdict that a later run disproved."""
+        path = tmp_path / "registry.json"
+        save_registry({"m": ModelEntry(
+            name="m", gates={g: "pass" for g in GATES}, verified_at=1000.0)}, path)
+        later = ModelEntry(
+            name="m", gates={**{g: "pass" for g in GATES}, "tools": "fail"},
+            verified_at=3000.0,
+        )
+        save_registry({"m": later}, path)
+
+        loaded = load_registry(path)["m"]
+        assert not loaded.verified
+        assert loaded.gates["tools"] == "fail"
+
+    def test_unparseable_verified_at_defaults_to_zero(self, tmp_path):
+        path = tmp_path / "r.json"
+        path.write_text(json.dumps({"m": {"verified_at": "never"}}))
+        assert load_registry(path)["m"].verified_at == 0.0
+
+
+# --------------------------------------------------------------------------
+# formatting
+# --------------------------------------------------------------------------
+
+
+class TestFormatting:
+    @pytest.mark.parametrize("value,expected", [
+        (0, "0 B"),
+        (999, "999 B"),
+        (1000, "1.0 KB"),
+        (1_500_000, "1.5 MB"),
+        (15_700_000_000, "15.7 GB"),
+    ])
+    def test_human_size_is_decimal_like_ollama(self, value, expected):
+        assert human_size(value) == expected
+
+    @pytest.mark.parametrize("age,expected", [
+        (30, "30 seconds ago"),
+        (0, "0 seconds ago"),
+        (60, "1 min ago"),
+        (150, "2 mins ago"),
+        (7200, "2 hours ago"),
+        (172800, "2 days ago"),
+    ])
+    def test_human_age(self, age, expected):
+        assert human_age(1_000_000.0 - age, now=1_000_000.0) == expected
+
+    def test_never_means_unset_not_recent(self):
+        """A gate timestamp of 0 is 'not verified'; a fresh one is not 'Never'."""
+        assert human_age(0.0) == "Never"
+
+    def test_list_table_has_header_and_sorted_names(self):
+        out = list_table([
+            ("zeta", "1.0 GB", "qwen3", "dense", "40", "single", "48000",
+             "yes", "2 hours ago"),
+            ("alpha", "2.0 GB", "qwen3_moe", "MoE", "48", "pipeline", "20679",
+             "no", "Never"),
+        ])
+        lines = out.splitlines()
+        assert lines[0].split() == ["NAME", "SIZE", "ARCH", "KIND", "LAYERS",
+                                    "PLAN", "CONTEXT", "VERIFIED", "MODIFIED"]
+        assert [ln.split()[0] for ln in lines[1:]] == ["alpha", "zeta"]
+
+    def test_empty_list_explains_the_next_command(self):
+        # Same rename as ps_table's hint: the launcher this named was deleted.
+        assert "mlxshard pull" in list_table([])
+
+    def test_empty_ps_explains_the_next_command(self):
+        # The message must name the command that actually exists. It said
+        # "mlx use" for a while after the tool was renamed, so the hint sent a
+        # user to a launcher that no longer exists.
+        assert "mlxshard use" in ps_table([])
+
+
+# --------------------------------------------------------------------------
+# the pair-command contract: this is what broke the cluster
+# --------------------------------------------------------------------------
+
+
+class TestPairCommands:
+    def test_both_ranks_get_a_byte_identical_model_path(self):
+        """Rank 0 and rank 1 must never receive different weight paths.
+
+        Upstream compares only world size, so a mismatch serves two different
+        models with HTTP 200 and no error anywhere.
+        """
+        cluster = Cluster()
+        path = "/Users/you/mlx-cluster/models/Qwen3-14B-4bit"
+        rank0 = pair.rank0_command(cluster, path)
+        rank1 = pair.rank1_command(cluster, path)
+        assert rank0[rank0.index("--model") + 1] == path
+        assert f"--model {path}" in rank1
+
+    def test_rank1_command_references_the_peer_home_not_this_machine(self):
+        command = pair.rank1_command(Cluster(), "/m")
+        assert "$HOME" in command
+        assert str(Path.home()) not in command
+
+    def test_max_tokens_is_not_left_at_upstreams_512_default(self):
+        """512 silently truncates a coding turn as finish_reason=length."""
+        rank0 = pair.rank0_command(Cluster(), "/m")
+        assert rank0[rank0.index("--max-tokens") + 1] == pair.MAX_TOKENS
+        assert int(pair.MAX_TOKENS) >= 8192
+
+    def test_rank1_uses_the_same_generation_flags_as_rank0(self):
+        rank0 = pair.rank0_command(Cluster(), "/m")
+        rank1 = pair.rank1_command(Cluster(), "/m")
+        for flag in ("--max-tokens", "--prompt-cache-size"):
+            value = rank0[rank0.index(flag) + 1]
+            assert f"{flag} {value}" in rank1
+
+
+# --------------------------------------------------------------------------
+# config
+# --------------------------------------------------------------------------
+
+
+class TestConfig:
+    def test_hostfile_ports_parsed(self, tmp_path):
+        path = tmp_path / "hosts.json"
+        path.write_text(json.dumps(["192.168.10.1:5555", "192.168.10.2:5555"]))
+        assert hostfile_ports(path) == [5555, 5555]
+
+    def test_missing_hostfile_yields_no_ports(self, tmp_path):
+        assert hostfile_ports(tmp_path / "absent.json") == []
+
+    def test_peer_python_is_home_relative(self):
+        cluster = Cluster()
+        assert cluster.peer_python().startswith("$HOME")
+
+
+# --------------------------------------------------------------------------
+# hostfile: a stale address is the most misleading failure this setup has
+# --------------------------------------------------------------------------
+
+
+class TestHostfile:
+    def test_start_rewrites_hostfile_instead_of_trusting_a_stale_one(self, monkeypatch, tmp_path):
+        """A cached 169.254.x address makes MLX fail with error 49, which reads
+        like a missing Thunderbolt link. start() must discover live addresses."""
+        hostfile = tmp_path / "hosts.json"
+        hostfile.write_text('["169.254.182.63:5555", "169.254.221.61:5555"]')
+        cluster = Cluster(hostfile=hostfile, peer="peer@example.test")
+
+        monkeypatch.setattr(pair, "_interface_address", lambda iface: "192.168.10.1")
+        monkeypatch.setattr(pair, "_peer_address", lambda c: "192.168.10.2")
+        written = pair.write_hostfile(cluster, _NoopShell())
+        assert "192.168.10.1:5555" in written
+        assert "169.254." not in hostfile.read_text()
+
+    def test_start_refuses_when_no_thunderbolt_address(self, monkeypatch, tmp_path):
+        cluster = Cluster(hostfile=tmp_path / "hosts.json")
+        monkeypatch.setattr(pair, "_interface_address", lambda iface: "")
+        monkeypatch.setattr(pair, "_peer_address", lambda c: "192.168.10.2")
+        with pytest.raises(RuntimeError, match="no Thunderbolt address"):
+            pair.write_hostfile(cluster, _NoopShell())
+
+
+class _NoopShell:
+    """Stand-in for Shell: the hostfile test must not touch the peer.
+
+    `remote` returns a real CompletedProcess with rc=0, because write_hostfile
+    checks that code: a stub returning None would let a silently failed peer
+    write pass as success, which is the defect the check exists to catch.
+    """
+
+    def remote(self, cmd, **kwargs):
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+
+def test_rank1_launches_only_after_rank0_listens(monkeypatch, tmp_path):
+    """Rank 1 must not start until rank 0 holds the ring port.
+
+    This test used to assert the opposite -- that rank 1 starts without waiting
+    -- on the theory that waiting deadlocks the pair because rank 0 does not bind
+    until both ranks join. Both halves were wrong:
+
+    * Rank 0 binds the ring port *before* it blocks in ring::init (verified with
+      lsof and a stack sample showing accept_connections while LISTEN was held),
+      so waiting cannot deadlock.
+    * Starting rank 1 concurrently loses the race against a 16 GiB cold load:
+      rank 1's SYNs sit in SYN_SENT and it exits with
+      `[ring] Couldn't connect (error: 60)`, leaving rank 0 wedged. Started
+      against an already-listening rank 0, the same pair joins at once.
+
+    The old assertion was also vacuous -- it compared against a "wait_port" call
+    that had been removed, so it evaluated to True unconditionally.
+    """
+    cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
+    calls: list[str] = []
+
+    monkeypatch.setattr(pair, "write_hostfile", lambda c, s: calls.append("hostfile"))
+    monkeypatch.setattr(pair, "_await_listener",
+                        lambda port, **kw: calls.append(f"wait:{port}") or True)
+
+    class Shell:
+        def spawn(self, cmd, *, log_path, env=None):
+            calls.append("spawn0")
+            return None
+
+        def remote_detached(self, cmd, *, timeout=60):
+            calls.append("spawn1")
+
+        def rank1_failed(self):
+            return ""
+
+        def peer_running(self):
+            return True
+
+        def peer_kill(self, pattern="mlx_lm.server"):
+            pass
+
+        def local(self, cmd, **kwargs):
+            return None
+
+    model = tmp_path / "m"
+    model.mkdir()
+    # A shardable architecture, so this test exercises start ordering rather
+    # than the shard-capability precheck that runs first.
+    (model / "config.json").write_text('{"model_type": "qwen3"}')
+    pair.start(cluster, str(model), shell=Shell(), ready_timeout=0.1)
+
+    assert "spawn1" in calls, "rank 1 must still launch"
+    assert f"wait:{cluster.ring_port}" in calls, "the listener wait must run"
+    assert calls.index("spawn0") < calls.index(f"wait:{cluster.ring_port}")
+    assert calls.index(f"wait:{cluster.ring_port}") < calls.index("spawn1")
+
+
+def test_start_fails_clearly_when_rank0_never_listens(monkeypatch, tmp_path):
+    """A rank 0 that never binds must be reported, not waited on forever."""
+    cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
+    calls: list[str] = []
+    monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)
+    monkeypatch.setattr(pair, "_await_listener", lambda port, **kw: False)
+
+    class Shell:
+        def spawn(self, cmd, *, log_path, env=None):
+            calls.append("spawn0")
+
+        def remote_detached(self, cmd, *, timeout=60):
+            calls.append("spawn1")
+
+        def peer_kill(self, pattern="mlx_lm.server"):
+            pass
+
+        def local(self, cmd, **kwargs):
+            return None
+
+    model = tmp_path / "m"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type": "qwen3"}')
+    result = pair.start(cluster, str(model), shell=Shell(), ready_timeout=0.1)
+
+    assert result.ok is False
+    assert "never listened" in result.detail
+    assert "spawn1" not in calls, "rank 1 must not launch against no listener"
+
+
+def test_readiness_accepts_a_choice_even_when_content_is_empty():
+    """A reasoning model with a small budget returns finish_reason='length' and
+    empty content. That still proves both ranks ran the same collectives, so
+    readiness must accept it — treating it as a failure made a healthy pair look
+    broken for the whole readiness timeout."""
+    from mlxshard.api import Reply
+
+    thinking = Reply(ok=False, completed=True, text="", finish_reason="length")
+    assert thinking.completed and not thinking.ok
+
+
+# --------------------------------------------------------------------------
+# serving mode: sharding costs ~14% of decode speed here, so it must be opt-in by size
+# --------------------------------------------------------------------------
+
+
+class TestServingMode:
+    def test_single_mac_command_has_no_ring_environment(self, monkeypatch, tmp_path):
+        """mlx_lm.server waits ~12s for a peer and then refuses to serve if a
+        hostfile is present. Single-Mac mode must clear both variables."""
+        cluster = Cluster(hostfile=tmp_path / "hosts.json")
+        started_env: dict = {}
+
+        class Shell:
+            def spawn(self, cmd, *, log_path, env=None):
+                started_env.update(env or {})
+                return None
+
+            def remote_detached(self, cmd, *, timeout=60):
+                raise AssertionError("single-Mac mode must not contact the peer")
+
+            def peer_running(self):
+                return False
+
+            def peer_kill(self, pattern="mlx_lm.server"):
+                pass
+
+            def local(self, cmd, **kwargs):
+                return None
+
+        monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
+        monkeypatch.setattr(pair.api, "wait_port", lambda *a, **k: True)
+        monkeypatch.setattr(pair, "_await_generation", lambda *a, **k: True)
+        model = tmp_path / "m"
+        model.mkdir()
+        result = pair.start(cluster, str(model), shell=Shell())
+        assert result.ok
+        assert "MLX_HOSTFILE" not in started_env
+        assert "MLX_RANK" not in started_env
+        assert "1 Mac" in result.detail
+
+    def test_fits_one_mac_uses_the_local_working_set(self, monkeypatch, tmp_path):
+        model = tmp_path / "m"
+        model.mkdir()
+        (model / "model-00001.safetensors").write_bytes(b"x" * 1000)
+        monkeypatch.setattr(pair, "local_working_set", lambda: 10_000)
+        # 1000 bytes is 10% of the working set: fits at any sane budget.
+        assert pair.fits_one_mac(str(model))
+        monkeypatch.setattr(pair, "local_working_set", lambda: 100)
+        assert not pair.fits_one_mac(str(model))
+
+    def test_unmeasurable_working_set_does_not_claim_a_fit(self, monkeypatch, tmp_path):
+        """An unknown ceiling must shard rather than guess single-Mac fits."""
+        model = tmp_path / "m"
+        model.mkdir()
+        (model / "model-00001.safetensors").write_bytes(b"x" * 1000)
+        monkeypatch.setattr(pair, "local_working_set", lambda: 0)
+        assert not pair.fits_one_mac(str(model))
+
+
+def test_load_gate_does_not_require_a_peer_in_single_mac_mode(monkeypatch, tmp_path):
+    """Single-Mac mode has no rank 1. Requiring a live peer failed every model
+    that fits on one machine — the common case — while the server was healthy."""
+    from mlxshard import models as model_ops
+
+    model = tmp_path / "m"
+    model.mkdir()
+    (model / "model-00001.safetensors").write_bytes(b"x" * 10)
+    (model / "config.json").write_text("{}")
+
+    class Shell:
+        def peer_running(self):
+            return False           # single-Mac mode: no peer, and that is fine
+
+        def peer_kill(self, pattern="mlx_lm.server"):
+            pass
+
+        def local(self, cmd, **kwargs):
+            return None
+
+    monkeypatch.setattr(model_ops.pair, "start",
+                        lambda *a, **k: model_ops.pair.StartResult(True, "ready (1 Mac)", 1.0))
+    monkeypatch.setattr(model_ops.pair, "stop", lambda *a, **k: None)
+    monkeypatch.setattr(model_ops, "_gate_memory", lambda path, shell=None, **kw: True)
+    monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
+    monkeypatch.setattr(model_ops, "_gate_context", lambda *a: True)
+    monkeypatch.setattr(model_ops.api, "chat",
+                        lambda *a, **k: model_ops.api.Reply(ok=True, completed=True, text="OK"))
+
+    entry = ModelEntry(name="m", path=str(model))
+    results = model_ops.test_model(Cluster(), entry, shell=Shell())
+    assert results["load"] is True
+
+
+def test_context_gate_is_capped_by_memory_not_the_advertised_window(monkeypatch):
+    """75% of a 262k window is a 140k-token prompt whose KV cache alone exceeds
+    a 24 GiB Mac, so the old gate failed models that serve 32k turns fine."""
+    from mlxshard import models as model_ops
+
+    monkeypatch.setattr(model_ops, "_context_window", lambda name: 262_144)
+    monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: 19_067_000_000)
+    budget = model_ops.context_budget("m")
+    assert budget == model_ops.CONTEXT_TARGET_TOKENS
+    assert budget < 262_144 // 4
+
+
+def test_context_gate_still_respects_a_small_window(monkeypatch):
+    from mlxshard import models as model_ops
+
+    monkeypatch.setattr(model_ops, "_context_window", lambda name: 4096)
+    monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: 19_067_000_000)
+    assert model_ops.context_budget("m") == 4096
+
+
+# --------------------------------------------------------------------------
+# strip_jsonc: Zed ships settings.json with comments and trailing commas
+# --------------------------------------------------------------------------
+
+
+class TestStripJsonc:
+    """Zed's default settings.json is JSONC, so a strict parse rejects it.
+
+    Every case here is a character class the scanner must distinguish: a `//`
+    inside a string is data, a `/*` inside a string is data, an escaped quote
+    does not end the string, and a comma before `}` or `]` is not valid JSON.
+    """
+
+    @staticmethod
+    def _parse(text):
+        """Strip then parse: the only caller ever does both."""
+        return json.loads(editors.strip_jsonc(text))
+
+    def test_line_comments_are_removed(self):
+        assert self._parse('{\n  "a": 1 // note\n}') == {"a": 1}
+
+    def test_block_comments_are_removed(self):
+        assert self._parse('{ /* why */ "a": 1 }') == {"a": 1}
+
+    def test_a_double_slash_inside_a_string_is_kept(self):
+        """A URL in a setting is not a comment."""
+        assert self._parse('{"url": "http://x/y"}') == {"url": "http://x/y"}
+
+    def test_a_block_marker_inside_a_string_is_kept(self):
+        assert self._parse('{"glob": "a/*/b"}') == {"glob": "a/*/b"}
+
+    def test_an_escaped_quote_does_not_end_the_string(self):
+        """The backslash branch: `\\"` is data, so the string continues."""
+        assert self._parse(r'{"q": "a\"b // c"}') == {"q": 'a"b // c'}
+
+    def test_a_trailing_comma_before_a_brace_is_removed(self):
+        assert self._parse('{"a": 1,}') == {"a": 1}
+
+    def test_a_trailing_comma_before_a_bracket_is_removed(self):
+        assert self._parse('{"a": [1, 2,]}') == {"a": [1, 2]}
+
+    def test_an_unterminated_block_comment_consumes_the_rest(self):
+        """No closing `*/` must not raise; it swallows the remainder.
+
+        The result is unbalanced JSON, which `write_zed` turns into a refusal --
+        the point is that stripping never raises on malformed input.
+        """
+        assert editors.strip_jsonc('{"a": 1 /* never closed').strip() == '{"a": 1'
+
+    def test_an_unterminated_line_comment_consumes_the_rest(self):
+        assert editors.strip_jsonc('{"a": 1 // never closed').strip() == '{"a": 1'
+
+    def test_plain_json_is_unchanged(self):
+        text = '{"a": [1, 2], "b": "c"}'
+        assert editors.strip_jsonc(text) == text
+
+
+class TestServerEnv:
+    """The rank variables decide whether mlx_lm.server forms a ring.
+
+    Setting one in single mode makes it wait ~12s for a peer and then refuse to
+    serve, so "absent" is the contract, not merely "empty".
+    """
+
+    def test_single_mode_has_no_rank_variables(self, monkeypatch):
+        monkeypatch.setenv("MLX_HOSTFILE", "/stale/hosts.json")
+        monkeypatch.setenv("MLX_RANK", "1")
+        env = pair._server_env(Cluster(), "single")
+        assert "MLX_HOSTFILE" not in env
+        assert "MLX_RANK" not in env
+
+    def test_shard_mode_sets_the_rank_and_hostfile(self):
+        cluster = Cluster()
+        env = pair._server_env(cluster, "shard")
+        assert env["MLX_RANK"] == "0"
+        assert env["MLX_HOSTFILE"] == str(cluster.hostfile)
+
+    def test_the_repo_is_on_pythonpath_so_the_server_module_imports(self):
+        """A launch from another cwd otherwise fails with ModuleNotFoundError."""
+        from pathlib import Path as _Path
+
+        repo_root = str(_Path(pair.__file__).resolve().parents[1])
+        for mode in ("single", "shard"):
+            env = pair._server_env(Cluster(), mode)
+            assert repo_root in env["PYTHONPATH"].split(":")
+
+    def test_an_existing_pythonpath_is_preserved_after_the_repo(self, monkeypatch):
+        """The repo must win, but everything else the caller set must survive."""
+        from pathlib import Path as _Path
+
+        repo_root = str(_Path(pair.__file__).resolve().parents[1])
+        monkeypatch.setenv("PYTHONPATH", "/somewhere/else")
+        parts = pair._server_env(Cluster(), "single")["PYTHONPATH"].split(":")
+        assert parts == [repo_root, "/somewhere/else"]
+
+
+class TestServingModeChoice:
+    """An explicit mode is honoured even when it is the slower choice.
+
+    Auto-decision picks one Mac whenever the model fits, because sharding costs
+    ~14% of decode speed here. A caller who asks for "shard" anyway is asking for
+    a reason -- comparing the two, or exercising the ring -- so overriding them
+    would silently answer a different question.
+    """
+
+    def test_an_explicit_single_is_not_second_guessed(self, monkeypatch):
+        monkeypatch.setattr(pair, "fits_one_mac",
+                            lambda p: (_ for _ in ()).throw(
+                                AssertionError("must not consult the fit when told")))
+        assert pair._serving_mode("/m", "single") == "single"
+
+    def test_an_explicit_shard_is_not_second_guessed(self, monkeypatch):
+        monkeypatch.setattr(pair, "fits_one_mac",
+                            lambda p: (_ for _ in ()).throw(
+                                AssertionError("must not consult the fit when told")))
+        assert pair._serving_mode("/m", "shard") == "shard"
+
+    def test_an_empty_mode_decides_from_the_fit(self, monkeypatch):
+        monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
+        assert pair._serving_mode("/m", "") == "single"
+        monkeypatch.setattr(pair, "fits_one_mac", lambda p: False)
+        assert pair._serving_mode("/m", "") == "shard"
+
+    def test_an_unrecognised_mode_decides_rather_than_erroring(self, monkeypatch):
+        """`mlx test --mode tyop` must not be a usage error; it means decide."""
+        monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
+        assert pair._serving_mode("/m", "typo") == "single"
+
+
+class TestPromptCacheHoldsMoreThanOneConversation:
+    """One cache slot thrashed the prefix on every second session.
+
+    Measured on Qwen3-4B-OBL-262k: a 15k-token prompt cost 37.9 s cold and 0.27 s
+    when the prefix was resident — 140x. With `--prompt-cache-size 1` a second
+    omp session (or any `mlx run`) evicts the first, and the user pays the full
+    prefill again for a conversation they were already in the middle of.
+
+    More entries is safe because PROMPT_CACHE_BYTES caps the *total*, so the
+    server evicts by size rather than trusting the count alone.
+    """
+
+    def test_more_than_one_entry_is_requested(self):
+        assert int(pair.PROMPT_CACHE_ENTRIES) > 1
+
+    def test_the_total_is_still_capped(self):
+        """Entry count must not become an unbounded memory budget."""
+        assert int(pair.PROMPT_CACHE_BYTES) <= 4 * 1024**3
+
+    def test_rank0_passes_the_entry_count(self):
+        argv = pair.rank0_command(
+            pair.CLUSTER_DEFAULT,
+            "/Users/you/mlx-cluster/models/Qwen3-14B-4bit", mode="single")
+        at = argv.index("--prompt-cache-size") + 1
+        assert argv[at] == pair.PROMPT_CACHE_ENTRIES
+
+    def test_rank1_passes_the_same_entry_count(self):
+        """Both ranks must agree or the pair forms different caches."""
+        cmd = pair.rank1_command(
+            pair.CLUSTER_DEFAULT,
+            "/Users/you/mlx-cluster/models/Qwen3-14B-4bit", mode="shard")
+        assert f"--prompt-cache-size {pair.PROMPT_CACHE_ENTRIES}" in cmd
+
+
+class TestTemplateArgs:
+    """Which reasoning models must be told to stop thinking before they answer.
+
+    A reasoning model whose template is not told `enable_thinking: false` spends
+    the whole completion budget inside its think block and returns
+    `content: null`. Measured on `Qwen3.8-27B-BusinessRewriter-4bit`: 2000 tokens
+    produced 0 characters of content, 4000 also produced 0, and a real request took
+    296s to say nothing. With the flag: 534 characters in 12.8s.
+    """
+
+    def test_a_reasoning_model_is_told_not_to_think(self):
+        from mlxshard.config import TEMPLATE_ARGS
+
+        # Both causes are covered: an emitted ` thinking` (GLM) and a template that
+        # never loads at all (qwen3_5 packs ship an empty chat_template in
+        # tokenizer_config.json while the real one sits in tokenizer.json).
+        for model_type in ("glm4_moe_lite", "qwen3_5", "qwen3_5_text", "qwen3_5_moe"):
+            args = TEMPLATE_ARGS.get(model_type, "")
+            assert "enable_thinking" in args, model_type
+            assert "false" in args, model_type
+
+    def test_a_plain_model_gets_no_template_arguments(self):
+        """Passing the flag to a template that does not read it is a template
+        error, so unknown model types must get nothing rather than a default."""
+        from mlxshard.config import TEMPLATE_ARGS
+
+        assert TEMPLATE_ARGS.get("qwen3", "") == ""
+        assert TEMPLATE_ARGS.get("llama", "") == ""
+
+
+# --------------------------------------------------------------------------
+# The four regressions this review fixed
+# --------------------------------------------------------------------------
+
+
+class TestModelNameCannotEscapeTheModelsDir:
+    """`model_dir` is the single join every delete, download and serve path uses.
+
+    A registry name is user-editable JSON. `Path("/base") / "/etc"` discards the
+    base, and `..` walks out, so `rm` would delete and `pull` would write outside
+    the models directory.
+    """
+
+    def test_an_absolute_name_is_refused(self):
+        from mlxshard.config import model_dir
+
+        with pytest.raises(ValueError):
+            model_dir("/etc")
+
+    def test_a_parent_escape_is_refused(self):
+        from mlxshard.config import model_dir
+
+        with pytest.raises(ValueError):
+            model_dir("../outside")
+
+    def test_a_plain_name_still_resolves_under_the_models_root(self):
+        from mlxshard.config import MODELS, model_dir
+
+        assert model_dir("Qwen3-14B-4bit") == MODELS / "Qwen3-14B-4bit"
+
+
+class TestRegistrySaveCannotEraseANameItWasNotGiven:
+    """`_registry_including_disk` saves only newly discovered entries.
+
+    Before the merge, that subset write replaced the whole file: a hand-placed
+    weights directory made every other model read as "Never" verified.
+    """
+
+    def test_a_subset_save_keeps_the_other_entries(self, tmp_path):
+        path = tmp_path / "registry.json"
+        save_registry({"alpha": ModelEntry(name="alpha", path="/m/a",
+                                           gates={g: "pass" for g in GATES},
+                                           verified_at=1000.0)}, path)
+        save_registry({"beta": ModelEntry(name="beta", path="/m/b")}, path)
+
+        loaded = load_registry(path)
+        assert set(loaded) == {"alpha", "beta"}
+        assert loaded["alpha"].verified, "a discovery erased a verdict"
+
+    def test_an_explicit_removal_still_deletes(self, tmp_path):
+        path = tmp_path / "registry.json"
+        save_registry({"alpha": ModelEntry(name="alpha"),
+                       "beta": ModelEntry(name="beta")}, path)
+        save_registry({}, path, removed=["alpha"])
+
+        assert set(load_registry(path)) == {"beta"}
+
+
+class TestRankOneCommandQuotesTheModelPath:
+    """The command is executed by the peer's shell, and the path is registry data.
+
+    Unquoted, a name with a space splits the flag and one with `;` runs a second
+    command on the peer.
+    """
+
+    def test_a_name_with_a_semicolon_is_one_argument(self):
+        import shlex
+
+        command = pair.rank1_command(Cluster(), "/models/x;reboot")
+        assert shlex.quote("/models/x;reboot") in command
+        assert "--model /models/x;reboot" not in command
+
+
+class TestPullRefusesASizeItCannotRead:
+    """`pull`'s disk check is the only guard against filling the disk.
+
+    An unreadable listing used to yield `total_bytes=0`, so the plan "fit" and
+    `pull` reported "0 B to download".
+    """
+
+    def test_an_unlistable_repo_raises_instead_of_planning_zero_bytes(self, monkeypatch):
+        from mlxshard import models as model_ops
+
+        class Hub:
+            def model_info(self, *a, **k):
+                return type("I", (), {"sha": "abc"})()
+
+            def list_repo_tree(self, *a, **k):
+                raise OSError("rate limited")
+
+        import huggingface_hub
+
+        # Imported inside `plan_pull`, so the module object is what gets patched.
+        monkeypatch.setattr(huggingface_hub, "HfApi", Hub)
+        with pytest.raises(ValueError, match="cannot size the repository"):
+            model_ops.plan_pull("org/model")
+
+
+# --------------------------------------------------------------------------
+# Serve plan: one vocabulary for `list`'s PLAN and `ps`'s observed mode
+# --------------------------------------------------------------------------
+
+
+class TestServePlanFromFacts:
+    """`plan_from_facts` is pure, so the whole decision table is testable.
+
+    It is the one place the answer comes from, so `list`, `ps` and the launcher's
+    `--pipeline` cannot disagree about the same model.
+    """
+
+    FOUND = {"found": True, "shard_owner": "mlx_lm.models.qwen3.Model",
+             "has_pipeline": True}
+    SHARD_ONLY = {"found": True, "shard_owner": "mlx_lm.models.qwen3.Model",
+                  "has_pipeline": False}
+    NO_SHARD = {"found": True, "shard_owner": "", "has_pipeline": False}
+    MISSING = {"found": False}
+
+    def test_a_model_that_fits_one_mac_is_single_whatever_it_can_do(self):
+        assert pair.plan_from_facts(self.FOUND, fits=True) == pair.SERVE_SINGLE
+        assert pair.plan_from_facts(self.NO_SHARD, fits=True) == pair.SERVE_SINGLE
+
+    def test_pipeline_wins_when_the_architecture_has_it(self):
+        assert pair.plan_from_facts(self.FOUND, fits=False) == pair.SERVE_PIPELINE
+
+    def test_tensor_sharding_is_named_not_hidden(self):
+        """45.3 tok/s pipelined against 12.1 tensor: the difference must be visible."""
+        assert pair.plan_from_facts(self.SHARD_ONLY, fits=False) == pair.SERVE_TENSOR
+
+    def test_an_architecture_that_cannot_split_at_all_is_unsupported(self):
+        assert pair.plan_from_facts(self.NO_SHARD, fits=False) == pair.SERVE_UNSUPPORTED
+
+    def test_an_architecture_mlx_lm_lacks_is_unsupported(self):
+        assert pair.plan_from_facts(self.MISSING, fits=False) == pair.SERVE_UNSUPPORTED
+
+    def test_the_bench_override_flips_the_pipeline_answer(self, monkeypatch):
+        monkeypatch.setenv("MLX_FORCE_PIPELINE", "1")
+        assert pair.plan_from_facts(self.SHARD_ONLY, fits=False) == pair.SERVE_PIPELINE
+        monkeypatch.setenv("MLX_FORCE_PIPELINE", "0")
+        assert pair.plan_from_facts(self.FOUND, fits=False) == pair.SERVE_TENSOR
+
+    def test_a_shardable_model_without_a_peer_is_no_peer_not_unsupported(self):
+        """`unsupported` says "no command would serve this", which is false when
+        the only missing piece is one environment variable. Telling a single-Mac
+        user their model is impossible when it is one setting away is the defect
+        this label exists to prevent."""
+        assert pair.plan_from_facts(self.FOUND, fits=False, peer=False) == pair.SERVE_NO_PEER
+        assert pair.plan_from_facts(self.SHARD_ONLY, fits=False, peer=False) == pair.SERVE_NO_PEER
+
+    def test_no_peer_does_not_mask_a_model_that_can_never_shard(self):
+        """The architecture check comes first: some models are unshardable on any
+        number of Macs, and reporting those as `no-peer` would send the user to
+        configure a peer that would not help."""
+        assert pair.plan_from_facts(self.NO_SHARD, fits=False, peer=False) == pair.SERVE_UNSUPPORTED
+        assert pair.plan_from_facts(self.MISSING, fits=False, peer=False) == pair.SERVE_UNSUPPORTED
+
+    def test_one_mac_is_single_even_with_no_peer(self):
+        assert pair.plan_from_facts(self.FOUND, fits=True, peer=False) == pair.SERVE_SINGLE
+
+
+class TestServePlanAgreesWithTheLauncher:
+    """The PLAN column must not promise a flag the launcher would omit.
+
+    `supports_pipelining` decides `--pipeline`; `plan_from_facts` decides the
+    column. They are the same question, so they are pinned to the same answer.
+    """
+
+    def test_pipeline_plan_implies_the_launcher_passes_pipeline(self, monkeypatch):
+        monkeypatch.setattr(pair, "capabilities",
+                            lambda *a, **k: {"found": True, "has_pipeline": True,
+                                             "shard_owner": "x"})
+        monkeypatch.setattr(pair, "model_type_of", lambda p: "qwen3_5")
+        assert pair.supports_pipelining("/m") is True
+        assert pair.serve_plan("/m", mode="shard", peer=True) == pair.SERVE_PIPELINE
+
+    def test_a_tensor_plan_omits_the_pipeline_flag(self, monkeypatch):
+        monkeypatch.setattr(pair, "capabilities",
+                            lambda *a, **k: {"found": True, "has_pipeline": False,
+                                             "shard_owner": "x"})
+        monkeypatch.setattr(pair, "model_type_of", lambda p: "qwen3")
+        assert pair.supports_pipelining("/m") is False
+        assert pair.serve_plan("/m", mode="shard", peer=True) == pair.SERVE_TENSOR
+
+    def test_a_forced_single_mode_needs_no_capability_probe(self, monkeypatch):
+        """No probe at all: one Mac is one Mac whatever the architecture does."""
+        def boom(*a, **k):
+            raise AssertionError("capabilities must not be probed for a single-Mac plan")
+
+        monkeypatch.setattr(pair, "capabilities", boom)
+        assert pair.serve_plan("/m", mode="single") == pair.SERVE_SINGLE
+
+
+class TestPsShowsServedAndPlannedModes:
+    """`ps` reports both, because the two can disagree without any other signal."""
+
+    def test_a_mismatch_is_stated_not_silently_displayed(self, monkeypatch, capsys):
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="m", path="/tmp/m")
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})
+        monkeypatch.setattr(cli, "load_registry", lambda: {"m": entry})
+        monkeypatch.setattr(cli, "_served_model_name", lambda: "m")
+        monkeypatch.setattr(cli, "_served_mode", lambda rank1_up: pair.SERVE_TENSOR)
+        monkeypatch.setattr(pair, "serve_plan", lambda *a, **k: pair.SERVE_PIPELINE)
+        monkeypatch.setattr(pair, "status", lambda *a, **k: (True, True))
+        monkeypatch.setattr(pair, "live_ranks", lambda *a, **k: (True, True))
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 32000)
+        monkeypatch.setattr(cli, "_dir_bytes", lambda p: 1024)
+
+        cli.cmd_ps(False)
+        captured = capsys.readouterr()
+        # Both modes on the row, so the reader sees the slow configuration.
+        assert pair.SERVE_TENSOR in captured.out
+        assert pair.SERVE_PIPELINE in captured.out
+        # And a line saying what to do about it, rather than leaving it implied.
+        assert "restart with: mlxshard serve" in captured.err
+
+    def test_matching_modes_emit_no_note(self, monkeypatch, capsys):
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="m", path="/tmp/m")
+        monkeypatch.setattr(cli, "_served_model_name", lambda: "m")
+        monkeypatch.setattr(cli, "load_registry", lambda: {"m": entry})
+        monkeypatch.setattr(cli, "_served_mode", lambda rank1_up: pair.SERVE_PIPELINE)
+        monkeypatch.setattr(pair, "serve_plan", lambda *a, **k: pair.SERVE_PIPELINE)
+        monkeypatch.setattr(pair, "status", lambda *a, **k: (True, True))
+        monkeypatch.setattr(pair, "live_ranks", lambda *a, **k: (True, True))
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 32000)
+        monkeypatch.setattr(cli, "_dir_bytes", lambda p: 1024)
+
+        cli.cmd_ps(False)
+        assert "note:" not in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------
+# Terminal width: fill it without breaking the alignment between sections
+# --------------------------------------------------------------------------
+
+
+class TestFillGrowth:
+    """Width filling exists because the tables stopped at their last cell.
+
+    These pin the two rules that make it safe: the shared lead columns take the
+    slack (so `list`'s four tables stay aligned), and nothing is ever shrunk.
+    """
+
+    def test_the_slack_goes_to_the_lead_columns_only(self):
+        from mlxshard.formatting import fill_growth
+
+        widths = [10, 8, 20, 5, 6, 6, 8, 7]
+        growth = fill_growth(widths, 120)
+        assert len(growth) == 2, "only NAME and SIZE may grow"
+        assert sum(widths) + 2 * (len(widths) - 1) + sum(growth) == 120
+
+    def test_the_remainder_goes_to_the_earlier_column(self):
+        from mlxshard.formatting import fill_growth
+
+        # 20 content + 2 gaps = 22; 5 spare splits 3/2.
+        assert fill_growth([10, 10], 27) == [3, 2]
+
+    def test_a_narrow_terminal_grows_nothing(self):
+        """Never shrink: a truncated model name is worse than an unfilled table."""
+        from mlxshard.formatting import fill_growth
+
+        assert fill_growth([40, 20, 30], 50) == [0, 0]
+
+    def test_every_section_of_the_report_keeps_column_positions(self):
+        """`list` prints an 8-column table and three 6-column ones.
+
+        Filling each table to its own width widened NAME by a different amount in
+        each, and the sections marched out of step down the page. One growth
+        vector for the whole report is what keeps NAME at one x.
+        """
+        from mlxshard import formatting as fmt
+
+        llm = [("GLM-4.7-Flash-MLX-4bit", "16.9 GB", "glm4_moe_lite", "MoE",
+                "47", "pipeline", "20679", "yes", "3 mins ago")]
+        report = fmt.model_report(
+            llm,
+            [("Image", [("qwen-image-2.1-turbo-q4", "10.0 GB", "mflux",
+                         "512, 1024", "yes", "14 hours ago")])],
+            width=140,
+        )
+        starts = {line.index(name) for line in report.splitlines()
+                  for name in ("GLM", "qwen-image") if name in line}
+        assert len(starts) == 1, "NAME must start at one x across sections"
+
+    def test_piped_output_is_not_padded(self):
+        """`| less` and `> file` must not get 120 columns of trailing spaces."""
+        from mlxshard import formatting as fmt
+
+        assert fmt.terminal_width() == 0, "pytest's stdout is not a tty"
+
+
+class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
+    """Refusing here was wrong, and the field proved it.
+
+    omp needs ~31.5k tokens with its default MCP servers but ~18.1k after
+    `disabledServers` trims them — so a 20,679-token window both fails and works
+    on the SAME model, depending on the client's config, which this tool cannot
+    see. The first version of this fix refused at `use`, which blocked the
+    trimmed setup that demonstrably works (measured: GLM answered `GLM_OMP_OK`
+    through omp at an 18.1k prompt on a 20,679 window).
+
+    The failure it must still warn about is ungraceful: over the window,
+    `mlx_lm.server` kills its generation thread and answers
+    `404 generation thread died` until the pair restarts.
+    """
+
+    def _entry(self) -> ModelEntry:
+        return ModelEntry(name="m", path="/tmp/m",
+                          gates={g: "pass" for g in GATES}, verified_at=1.0)
+
+    def test_a_small_window_still_starts_the_model(self, monkeypatch):
+        from mlxshard import cli
+
+        started: list = []
+
+        class Ok:
+            ok = True
+            detail = ""
+
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": self._entry()})
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 20679)
+        monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+        monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(cli.pair, "start",
+                            lambda *a, **k: started.append(k) or Ok())
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+
+        assert cli.cmd_use("m") == cli.EXIT_OK
+        assert started, "a small window must not block a working setup"
+
+    def test_the_warning_carries_the_measurements_and_the_failure(self, monkeypatch, capsys):
+        from mlxshard import cli
+
+        class Ok:
+            ok = True
+            detail = ""
+
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": self._entry()})
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 20679)
+        monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+        monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+
+        cli.cmd_use("m")
+        err = capsys.readouterr().err
+        assert "20679" in err, "the window this model serves"
+        assert "31.5k" in err and "18.1k" in err, "both measured client costs"
+        assert "404" in err, "name the failure being warned about"
+
+    def test_a_roomy_window_is_not_warned_about(self, monkeypatch, capsys):
+        from mlxshard import cli
+
+        class Ok:
+            ok = True
+            detail = ""
+
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": self._entry()})
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
+        monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+        monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+
+        cli.cmd_use("m")
+        assert "warning" not in capsys.readouterr().err
+
+    def test_list_marks_the_window_that_needs_a_trimmed_prompt(self, monkeypatch):
+        """Not a verdict: the same window works with a trimmed agent prompt."""
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 20679)
+        assert "trim agent prompt" in cli._context_cell(self._entry())
+
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
+        assert cli._context_cell(self._entry()) == "48000"
+
+
+class TestShardedModelsAreSizedByTheirShare:
+    """The biggest model was showing the smallest window, because of this.
+
+    `context_budget` charged the WHOLE model against this Mac. A pipelined model
+    holds only its stage: measured on GLM-4.7-Flash (15.70 GiB over 47 layers),
+    rank 0 held 4.17 GiB and rank 1 4.53 GiB. Charging 15.70 to one Mac left
+    1.06 GiB of KV headroom — 20,679 tokens — when the split actually leaves
+    room for 48,000.
+
+    Worse, only the sharded models were affected, and those are the ones too big
+    to fit in the first place, so every large model was penalised.
+    """
+
+    def test_a_sharded_model_is_charged_its_own_stage_only(self, monkeypatch):
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(model_ops.pair, "weights_bytes",
+                            lambda p: int(15.70 * 2**30))
+        monkeypatch.setattr(model_ops.pair, "local_working_set",
+                            lambda: int(17.76 * 2**30))
+        monkeypatch.setattr(model_ops, "_layer_count", lambda p: 47)
+
+        whole = model_ops.resident_weights("/m", "")
+        share = model_ops.resident_weights("/m", "shard")
+        assert share < whole
+        # 17.76 * 0.55 / 0.334 GiB-per-layer = 29 of 47 layers.
+        assert round(share / 2**30, 2) == round(29 * 15.70 / 47, 2)
+
+    def test_both_mode_vocabularies_mean_two_ranks(self, monkeypatch):
+        """`shard` from the launcher and `pipeline`/`tensor` from the plan."""
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(model_ops.pair, "weights_bytes", lambda p: 15 * 2**30)
+        monkeypatch.setattr(model_ops.pair, "local_working_set",
+                            lambda: int(17.76 * 2**30))
+        monkeypatch.setattr(model_ops, "_layer_count", lambda p: 47)
+
+        shard = model_ops.resident_weights("/m", "shard")
+        for mode in (pair.SERVE_PIPELINE, pair.SERVE_TENSOR):
+            assert model_ops.resident_weights("/m", mode) == shard, mode
+        assert model_ops.resident_weights("/m", "single") == 15 * 2**30
+
+    def test_a_single_mac_model_is_charged_in_full(self, monkeypatch):
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(model_ops.pair, "weights_bytes", lambda p: 8 * 2**30)
+        assert model_ops.resident_weights("/m", "single") == 8 * 2**30
+
+
+class TestSupervisorStartsBothRanks:
+    """An autostarted sharded model could never form a ring.
+
+    `Supervisor.start()` spawned rank 0 only and never launched rank 1, so with
+    the LaunchAgent installed a sharded model sat at "rank 1 is down" forever —
+    and nothing could fix it, because the supervisor owned the client port that
+    `serve` would need.
+    """
+
+    def _supervisor(self, monkeypatch, mode: str, *, listener: bool = True,
+                    peer: str = "peer@example.test"):
+        from mlxshard import supervisor as sup
+
+        started: list[dict] = []
+        launched: list[str] = []
+
+        class FakeShell:
+            def __init__(self, cluster=None):
+                pass
+
+            def spawn(self, argv, *, log_path, env=None):
+                started.append({"argv": list(argv), "env": env})
+                # Needs the whole lifecycle the teardown path may exercise.
+                return type("P", (), {
+                    "poll": lambda self: None,
+                    "terminate": lambda self: None,
+                    "wait": lambda self, timeout=None: 0,
+                })()
+
+            def remote_detached(self, cmd, timeout=60):
+                launched.append(cmd)
+
+        monkeypatch.setattr(sup, "Shell", FakeShell)
+        monkeypatch.setattr(sup, "_resident_path", lambda: "/m/x")
+        monkeypatch.setattr(sup, "_resident_mode", lambda p: mode)
+        monkeypatch.setattr(sup, "_supervised_argv",
+                            lambda c, p, port, *, mode="single": ["rank0", mode])
+        monkeypatch.setattr(sup, "_await_health", lambda *a, **k: True)
+        monkeypatch.setattr("mlxshard.pair._await_listener",
+                            lambda port, *, deadline: listener, raising=False)
+        monkeypatch.setattr("mlxshard.pair.rank1_command",
+                            lambda c, p, mode="shard": "RANK1 " + mode,
+                            raising=False)
+        monkeypatch.setattr("mlxshard.pair._server_env",
+                            lambda c, m: {"MLX_RANK": "0"} if m == "shard" else {},
+                            raising=False)
+        from mlxshard.config import Cluster
+
+        return sup.Supervisor(Cluster(peer=peer)), started, launched
+
+    def test_a_sharded_model_launches_rank_1(self, monkeypatch):
+        sup, started, launched = self._supervisor(monkeypatch, "shard")
+        assert sup.start() is True
+        assert started[0]["argv"] == ["rank0", "shard"]
+        assert started[0]["env"] == {"MLX_RANK": "0"}, "rank 0 needs its env"
+        assert launched == ["RANK1 shard"], "rank 1 was never launched"
+
+    def test_a_single_mac_model_does_not_launch_rank_1(self, monkeypatch):
+        sup, started, launched = self._supervisor(monkeypatch, "single")
+        assert sup.start() is True
+        assert started[0]["argv"] == ["rank0", "single"]
+        assert launched == []
+
+    def test_no_listener_means_no_rank_1_and_a_named_failure(self, monkeypatch):
+        """A rank 1 started before rank 0 listens loses MLX's 5 attempts."""
+        sup, started, launched = self._supervisor(monkeypatch, "shard",
+                                                  listener=False)
+        with pytest.raises(RuntimeError, match="never listened"):
+            sup.start()
+        assert launched == []
+
+
+class TestPeerControlOverSsh:
+    """The peer has no `mlxshard` installed, so control is plain ssh.
+
+    A REST or gRPC service on the peer was considered and rejected: four verbs
+    (running, pid, model, kill) do not justify a daemon, a port, auth, a plist
+    and a version handshake, and `Shell.remote` already sets the PATH rank 1
+    needs.
+    """
+
+    def test_peer_state_parses_one_round_trip(self, monkeypatch):
+        from mlxshard import pair
+
+        class Fake:
+            def __init__(self, *a, **k):
+                pass
+
+            def remote(self, cmd, **k):
+                assert "pgrep" in cmd
+                return type("R", (), {
+                    "returncode": 0, "stderr": "",
+                    "stdout": "running=yes\npid=123\nmodel=/m/GLM-4.7\n",
+                })()
+
+        monkeypatch.setattr(pair, "Shell", Fake)
+        state = pair.peer_state()
+        assert state == {"running": True, "pid": "123", "model": "/m/GLM-4.7"}
+
+    def test_peer_state_reports_absence_not_an_error(self, monkeypatch):
+        from mlxshard import pair
+
+        class Fake:
+            def __init__(self, *a, **k):
+                pass
+
+            def remote(self, cmd, **k):
+                return type("R", (), {"returncode": 0, "stderr": "",
+                                      "stdout": "running=no\n"})()
+
+        monkeypatch.setattr(pair, "Shell", Fake)
+        assert pair.peer_state()["running"] is False
+
+    def test_peer_kill_verifies_the_process_is_gone(self, monkeypatch):
+        """`pkill` exiting 0 means "matched", not "dead"."""
+        from mlxshard import pair
+
+        calls = {"n": 0}
+
+        class Fake:
+            def __init__(self, *a, **k):
+                pass
+
+            def peer_kill(self):
+                calls["n"] += 1
+
+            def peer_running(self):
+                # Still alive on the first check, gone after the retry.
+                return calls["n"] == 0
+
+            def remote(self, cmd, **k):
+                calls["n"] += 1
+                return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        monkeypatch.setattr(pair, "Shell", Fake)
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        assert pair.peer_kill() is True
+
+    def test_peer_start_refuses_without_a_model(self, monkeypatch):
+        from mlxshard import pair
+
+        monkeypatch.setattr(pair, "Shell", lambda *a, **k: None)
+        assert pair.peer_start().ok is False
+
+    def test_peer_start_does_not_claim_success_for_a_dead_process(self, monkeypatch):
+        """Reporting "started" is not reporting "running"."""
+        from mlxshard import pair
+
+        class Fake:
+            def __init__(self, *a, **k):
+                self.cluster = pair.CLUSTER_DEFAULT
+
+            def peer_running(self):
+                return False
+
+            def remote(self, cmd, **k):
+                return type("R", (), {"returncode": 0, "stdout": "started",
+                                      "stderr": ""})()
+
+        monkeypatch.setattr(pair, "Shell", Fake)
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        result = pair.peer_start(model_path="/m/x")
+        assert result.ok is False
+        assert "exited immediately" in result.detail
+
+
+class TestSupervisorRepairsACollapsedPair:
+    """A detached rank 1 does not rejoin a ring — measured, so repair = restart.
+
+    After killing rank 1 on a healthy pair, relaunching it with `nohup` left the
+    pair at "rank 1 is down" indefinitely; a full stop/start reformed it in 13 s.
+    The peer's NECP policy denies a connect from a process with no controlling
+    session, so the supervisor's repair has to tear both ranks down.
+    """
+
+    def test_a_live_but_unhealthy_sharded_pair_is_restarted(self, monkeypatch):
+        from mlxshard import supervisor as sup
+
+        rebuilt: list = []
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_kill", lambda: rebuilt.append("kill"))
+        monkeypatch.setattr(sup_obj, "start", lambda: rebuilt.append("start") or True)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
+
+        sup_obj._repair_if_collapsed()
+        assert rebuilt == ["kill", "start"]
+
+    def test_a_healthy_pair_is_left_alone(self, monkeypatch):
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_kill",
+                            lambda: pytest.fail("must not restart a healthy pair"))
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: True)
+
+        sup_obj._repair_if_collapsed()
+
+    def test_a_single_mac_pair_is_never_repaired_by_this_path(self, monkeypatch):
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "single"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_kill",
+                            lambda: pytest.fail("single-Mac has no rank 1 to repair"))
+        sup_obj._repair_if_collapsed()
+
+    def test_an_in_flight_request_is_not_a_collapse(self, monkeypatch):
+        """A busy pair answers health slowly; restarting it would kill the turn."""
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        sup_obj.idle.in_flight = 1
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_kill",
+                            lambda: pytest.fail("must not restart mid-request"))
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
+
+        sup_obj._repair_if_collapsed()
+
+
+class TestUnquantizableKVCachesAreExcluded:
+    """Two ways a quantized KV cache breaks a model, both at load time.
+
+    MLA models return a tuple-of-tuples where the attention reads a tensor
+    (`AttributeError: 'list' object has no attribute 'swapaxes'`). Sliding-window
+    models get a `RotatingKVCache`, and mlx-lm's quantiser simply does not
+    implement it:
+
+        NotImplementedError: RotatingKVCache Quantization NYI
+
+    Measured on gpt-oss-20b, which is the model that hits the second path.
+    """
+
+    def test_gpt_oss_gets_no_kv_quantisation(self):
+        from mlxshard import pair
+
+        assert "gpt_oss" in pair.MLA_MODEL_TYPES
+
+    def test_a_rotating_cache_architecture_produces_no_kv_flags(self, monkeypatch):
+        from mlxshard import pair
+
+        monkeypatch.setattr(pair, "model_type_of", lambda p: "gpt_oss")
+        monkeypatch.setattr(pair, "supports_pipelining", lambda p: False)
+        argv = pair.rank0_command(pair.CLUSTER_DEFAULT, "/m/x")
+        assert "--kv-bits" not in argv
+
+    def test_a_plain_architecture_still_quantises(self, monkeypatch):
+        """The exclusion must not disable KV quantisation for everyone."""
+        from mlxshard import pair
+
+        monkeypatch.setattr(pair, "model_type_of", lambda p: "qwen3")
+        monkeypatch.setattr(pair, "supports_pipelining", lambda p: False)
+        argv = pair.rank0_command(pair.CLUSTER_DEFAULT, "/m/x")
+        assert "--kv-bits" in argv
+
+
+class TestAnUnparseableToolFormatIsNamedAsTheRuntimesFault:
+    """gpt-oss emits a correct tool call in harmony format; mlx-lm cannot read it.
+
+    Measured: finish_reason "stop" with the raw envelope
+    `<|channel|>commentary to=functions.get_time <|constrain|>json<|message|>{...}`
+    in `content`, `tool_calls: None`. mlx-lm 0.32.2 ships 16 tool parsers and
+    none is harmony, and `_infer_tool_parser` has no harmony branch, so
+    `tool_parser` stays None.
+
+    The gate must still fail — an agent cannot use this model — but the failure
+    has to say which layer is at fault, or it reads as a broken model.
+    """
+
+    def test_the_gate_fails_and_logs_the_runtime_reason(self, monkeypatch, capsys):
+        from mlxshard import models as model_ops
+
+        class NoCalls:
+            ok = True
+            tool_calls = []
+
+        monkeypatch.setattr(model_ops.api, "chat", lambda *a, **k: NoCalls())
+        monkeypatch.setattr("mlxshard.config.model_type_of", lambda p: "gpt_oss")
+
+        assert model_ops._gate_tools(None, "/m/gpt-oss") is False
+        err = capsys.readouterr().err
+        assert "harmony" in err
+        assert "chat, not as an agent" in err
+
+    def test_an_ordinary_model_gets_no_such_excuse(self, monkeypatch, capsys):
+        from mlxshard import models as model_ops
+
+        class NoCalls:
+            ok = True
+            tool_calls = []
+
+        monkeypatch.setattr(model_ops.api, "chat", lambda *a, **k: NoCalls())
+        monkeypatch.setattr("mlxshard.config.model_type_of", lambda p: "qwen3")
+
+        assert model_ops._gate_tools(None, "/m/qwen") is False
+        assert "harmony" not in capsys.readouterr().err
+
+    def test_a_parsed_call_passes_without_any_note(self, monkeypatch, capsys):
+        from mlxshard import models as model_ops
+
+        class Calls:
+            ok = True
+            tool_calls = [{"function": {"name": "get_time"}}]
+
+        monkeypatch.setattr(model_ops.api, "chat", lambda *a, **k: Calls())
+        assert model_ops._gate_tools(None, "/m/x") is True

@@ -1,0 +1,138 @@
+[project]
+name = "mlxshard"
+version = "0.1.0"
+description = "Run one MLX model on this Mac, or pipeline-sharded across two, and point coding agents at it"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "James Gibbard" }]
+keywords = ["mlx", "apple-silicon", "llm", "sharding", "pipeline-parallel", "inference"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/jgibbarduk/mlxshard"
+Repository = "https://github.com/jgibbarduk/mlxshard"
+Issues = "https://github.com/jgibbarduk/mlxshard/issues"
+
+# The tool itself is nearly dependency-free by design: every third-party import in
+# the package is function-local, so `mlxshard --help`, `list`, `ps`, `stop` and
+# `doctor` run on a bare interpreter. huggingface_hub is needed only by the pull
+# paths, and is pinned exactly because `uv tool install` does NOT read uv.lock --
+# it re-resolves from these lower bounds on install day.
+dependencies = [
+    "huggingface-hub==2.5.0",
+    # Typed command surface: subcommands are declared from function signatures.
+    # Replaces ~90 lines of add_parser/add_argument boilerplate in cli.py.
+    "cyclopts==5.5.3",
+]
+
+[project.scripts]
+mlxshard = "mlxshard.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+# The one-shot media runtimes. Deliberately NOT in `dependencies`: they install
+# MLX and model code the CLI itself never imports, and the tool env must stay
+# small and interpreter-agnostic (`uv tool install` re-resolves from these
+# bounds on install day, since it ignores uv.lock).
+#
+# These belong in the SERVING venv (`~/mlxshard/.venv`), which is what
+# `pair.VENV_PY` points at and what the media children run under:
+#
+#   uv pip install --python ~/mlxshard/.venv/bin/python #       -e ".[speech,video]"
+#
+# libra-tts is not on PyPI: it installs from the git archive.
+# `mlx>=0.29` matches the 0.32.5 the serving venv already has, so it does not
+# move the LLM stack.
+speech = [
+    "libra-tts[ja] @ https://github.com/ekambrar100/Libra-TTS/archive/refs/heads/main.zip",
+    "soundfile>=0.12",
+]
+# LTX-2.5 video. The 4-bit pack ships WITHOUT its Gemma-4 text encoder (a
+# separate 6.7 GB repo), and the runtime silently falls back to Gemma 3 if it is
+# absent -- which loads and then reads prompts wrongly. `video.py` therefore
+# raises with the exact download commands rather than producing a plausible bad
+# clip.
+# LTX-2.5 video: `dgrauet/ltx-2-mlx` (MIT). Neither `ltx-2-mlx` nor its
+# workspace members `ltx-core-mlx`/`ltx-pipelines-mlx` are on PyPI -- they are
+# git-only, and installing one member by name fails. Install the repo.
+#
+# The 4-bit pack (Mrbizarro/ltx-2.5-mlx-q4, 19.3 GB) ALSO needs its own Gemma-4
+# text encoder (Mrbizarro/gemma4-12b-ltx25-q4, 6.7 GB). LTX-2.5 with the Gemma 3
+# encoder that LTX-2.3 used "loads but reads prompts wrongly" per the pack's
+# card, so `video.py` refuses rather than rendering a plausible bad clip.
+video = [
+    "ltx-2-mlx @ git+https://github.com/dgrauet/ltx-2-mlx",
+]
+media = [
+    "libra-tts[ja] @ https://github.com/ekambrar100/Libra-TTS/archive/refs/heads/main.zip",
+    "soundfile>=0.12",
+    "ltx-2-mlx @ git+https://github.com/dgrauet/ltx-2-mlx",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# Source lives in src/mlxshard/ (uv's own recommended layout), so the defaults apply.
+module-name = "mlxshard"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]
+# The suite imports the package from src/ via tests/conftest.py, so no install is
+# needed to run tests -- `uv run pytest` works from a clean checkout.
+addopts = "-ra"
+
+[tool.uv]
+# MLX is deliberately NOT a dependency. The tool launches servers from a separate
+# interpreter (resolved at runtime: MLX_PYTHON -> config -> ~/mlx-shard/.../venv312)
+# because Apple's mlx-lm must not be installed into the tool's isolated env.
+# Installing it here would drag ~550 MB of Metal kernels into the tool env and
+# pin the tool to macOS arm64.
+
+[tool.ruff]
+# Matches the source, not the installed wheel: this repo is py311+ but the
+# serving venv is 3.12 (mlx ships cp310/311/312 only, and numpy 2.5.5 needs
+# >=3.12), so UP rules may offer syntax that is safe here.
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+# E/F/W = pycodestyle + pyflakes, UP = pyupgrade, B = bugbear.
+# B and F are the rules that earn their keep: F821 found a live NameError in
+# models.py (a `Path` used before it was imported, swallowed by a bare
+# `except Exception`, so pull planning silently ignored the shard index).
+select = ["E", "F", "W", "UP", "B"]
+ignore = [
+    "E501",  # line too long -- long explanatory comments are this repo's style
+    "E402",  # module import not at top -- deliberate: lazy imports keep the tool
+             # env free of mflux/mlx (see config.capabilities and image._CHILD)
+    "E731",  # lambda assignment -- used for small local adapters in tests
+    "F841",  # unused local -- mostly test scaffolding; not worth churn
+    "B905",  # zip without strict= -- py3.10+ only, and these are equal-length by
+             # construction; revisiting it is noise
+]
+
+[tool.ruff.lint.per-file-ignores]
+# `tests/smoke/*` and `scripts/*` are standalone executables, not package
+# modules: they legitimately do sys.path setup before imports.
+"tests/smoke/**" = ["E402"]
+"scripts/**" = ["E402"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"

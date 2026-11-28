@@ -1,0 +1,133 @@
+# Rare setup: Thunderbolt/ssh bring-up and the packed LookAtMyQuant runtime.
+#
+# Separate from Taskfile.yml because these are once-per-machine, not
+# once-per-session — and `task --list` should show the everyday commands first.
+# Invoke as `task setup:link:setup`, `task setup:packed:setup`, etc.
+version: '3'
+
+vars:
+  # The second Mac, as an ssh target. Override with `MLX_PEER=you@10.0.0.2`.
+  PEER: '{{.MLX_PEER | default ""}}'
+  RING_PORT: '5555'
+
+  # LookAtMyQuant packed runtime: its own interpreter, because these
+  # checkpoints cannot shard and need Python 3.15.
+  INKLING: 'Inkling-2-Mini-LMq-12.8GB'
+  LAMQ_VENV: '{{.ROOT_DIR}}/.venv-lamq'
+  LAMQ_PY_VERSION: '3.15'
+  LAMQ_LOCK: '{{.ROOT_DIR}}/lamq-requirements.lock'
+  LAMQ_REPO: 'git+https://github.com/ShinMegamiBoson/lookatmyquant.git'
+  INKLING_REPO: 'shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB'
+  INKLING_DRAFTER: 'shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-drafter'
+
+tasks:
+  default:
+    desc: List setup tasks
+    cmds:
+      - task --list-all
+
+  # ─── Thunderbolt link ────────────────────────────────────────────────────────
+
+  link:check:
+    desc: Verify the Thunderbolt cable, link speed and both link-local IPs
+    silent: true
+    cmds:
+      - |
+        echo '== Thunderbolt'
+        system_profiler SPThunderboltDataType 2>/dev/null | grep -E 'Device Name|Speed' | head -6
+        echo '== this Mac (en4)'
+        ifconfig en4 | grep 'inet ' || echo '  no link-local address'
+        echo '== peer (en4)'
+        ssh -o BatchMode=yes -o ConnectTimeout=8 {{.PEER}} 'ifconfig en4 | grep "inet "' 2>/dev/null || echo '  unreachable'
+
+  link:rdma:
+    desc: Show why JACCL/RDMA is or is not available (needs Thunderbolt 5 on BOTH)
+    silent: true
+    cmds:
+      - |
+        echo '== this Mac (M4 Pro, Thunderbolt 5)'
+        rdma_ctl status
+        ibv_devinfo 2>/dev/null | grep -E 'hca_id|state:' | paste - - | head
+        echo '== peer (base M4, Thunderbolt 4)'
+        ssh -o BatchMode=yes {{.PEER}} 'rdma_ctl status; ibv_devices' 2>/dev/null
+        echo
+        echo 'JACCL needs PORT_ACTIVE rdma_en* on BOTH ends (Apple TN3205: Thunderbolt 5).'
+        echo 'A Thunderbolt 4 Mac exports no RDMA devices, so only ring/TCP is possible.'
+
+  link:setup:
+    desc: Accept the peer's host key and prove ssh works
+    cmds:
+      - ssh-keyscan -T 5 {{.PEER}} >> ~/.ssh/known_hosts 2>/dev/null || true
+      - ssh -o BatchMode=yes -o ConnectTimeout=8 {{.PEER}} 'hostname; sysctl -n hw.model'
+
+  link:tb:
+    desc: Bring the Thunderbolt bridge up once
+    cmds:
+      - scripts/tb-up.sh --once
+
+  link:tb-watch:
+    desc: Keep the Thunderbolt bridge up (watches for re-plug)
+    cmds:
+      - scripts/tb-up.sh
+
+  link:ssh:
+    desc: Open a shell on the peer
+    cmds:
+      - ssh -o BatchMode=yes {{.PEER}}
+
+  # ─── Packed LookAtMyQuant runtime ────────────────────────────────────────────
+
+  packed:setup:
+    desc: 'Create the in-repo lamq venv (Python {{.LAMQ_PY_VERSION}}, uv, pinned)'
+    cmds:
+      - |
+        set -eu
+        if [ -x {{.LAMQ_VENV}}/bin/lamq ] && [ -f {{.LAMQ_LOCK}} ]; then
+          if {{.LAMQ_VENV}}/bin/lamq --help >/dev/null 2>&1; then
+            echo "runtime: already installed at {{.LAMQ_VENV}}"
+            exit 0
+          fi
+        fi
+        echo "runtime: creating {{.LAMQ_VENV}} with Python {{.LAMQ_PY_VERSION}}"
+        uv venv --python {{.LAMQ_PY_VERSION}} --allow-existing {{.LAMQ_VENV}}
+        if [ -f {{.LAMQ_LOCK}} ]; then
+          echo "runtime: installing pinned set from {{.LAMQ_LOCK}}"
+          uv pip install --python {{.LAMQ_VENV}}/bin/python -r {{.LAMQ_LOCK}}
+        else
+          echo "runtime: no lock yet — resolving and writing one"
+          uv pip install --python {{.LAMQ_VENV}}/bin/python \
+            '{{.LAMQ_REPO}}'
+          task setup:packed:lock
+        fi
+        {{.LAMQ_VENV}}/bin/lamq --help >/dev/null
+        echo "runtime: installed at {{.LAMQ_VENV}}"
+
+  packed:lock:
+    desc: Re-resolve the lamq environment and write lamq-requirements.lock
+    cmds:
+      - |
+        set -eu
+        uv pip freeze --python {{.LAMQ_VENV}}/bin/python \
+          | grep -v '^lookatmyquant @' \
+          | grep -v '^-e ' \
+          > {{.LAMQ_LOCK}}
+        echo "lock: $(wc -l < {{.LAMQ_LOCK}}) pins in {{.LAMQ_LOCK}}"
+
+  packed:versions:
+    desc: What the lamq environment actually has installed
+    silent: true
+    cmds:
+      - |
+        echo "python: $({{.LAMQ_VENV}}/bin/python --version 2>&1)"
+        {{.LAMQ_VENV}}/bin/python -m pip list --format=freeze 2>/dev/null \
+          | grep -iE '^(mlx|numpy|huggingface|tokenizers|safetensors|transformers|lookatmyquant)' \
+          | sed 's/^/  /' || true
+
+  packed:text-encoder-info:
+    desc: Inspect a packed checkpoint's format and dimensions without loading weights
+    silent: true
+    cmds:
+      - |
+        m='{{.MODEL | default .INKLING}}'
+        case "$m" in /*|~*) ;; *) m="$HOME/mlx-cluster/models/$m" ;; esac
+        {{.LAMQ_VENV}}/bin/lamq info "$m"

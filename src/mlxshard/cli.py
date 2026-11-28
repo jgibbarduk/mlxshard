@@ -1,0 +1,1306 @@
+"""`mlx` — the command surface.
+
+Mirrors ollama's basic usage (`pull`, `list`, `rm`, `run`, `ps`, `show`,
+`serve`, `stop`) and adds the two things this cluster needs that ollama does
+not: `test`, which proves a model works across both machines, and `use`, which
+makes a proven model the one omp talks to.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+import shutil
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Annotated, Literal
+
+from cyclopts import App, Parameter
+
+from . import api, kinds, media, models as models_ops, pair
+from .config import (
+    SERVER_PATTERN,
+    AGENT_PROMPT_FLOOR_TOKENS, CLUSTER_DEFAULT, DEFAULT_MODEL_ID, PROVIDER,
+    entry_path, model_dir,
+)
+from .exits import FAIL as EXIT_FAIL, OK as EXIT_OK, USAGE as EXIT_USAGE
+from .formatting import (
+    column_widths, fill_growth, filled, human_age, human_duration, human_size,
+    kind_label, model_report, ps_table, terminal_width,
+)
+from .omp import omp_context_window, write_omp_entry
+from .registry import (
+    ModelEntry, context_window, load_registry, record_gates, save_registry,
+    with_disk,
+)
+from .shell import Shell, log
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def cmd_pull(repo: str, name: str = "") -> int:
+    """Download an MLX model here, and to the peer when one is configured."""
+    from . import models as model_ops
+
+    try:
+        plan = model_ops.plan_pull(repo, name=name or "")
+    except Exception as exc:  # noqa: BLE001 - any Hub failure is a user-facing error
+        log(f"cannot resolve {repo}: {exc}")
+        return EXIT_FAIL
+
+    kind = _repo_kind(plan.repo, plan.revision, plan.files)
+
+    print(f"{plan.name}  {human_size(plan.total_bytes)} to download")
+    if not plan.fits:
+        print(
+            f"refusing: {human_size(plan.total_bytes)} needed, "
+            f"{human_size(plan.free_bytes)} free (keep {human_size(model_ops.DISK_HEADROOM_BYTES)} spare)"
+        )
+        return EXIT_FAIL
+
+    log("downloading to this machine")
+    try:
+        revision = model_ops.download(plan)
+        # Offline, from the local tree: proves the bytes the pull just claimed to
+        # fetch are all present, before the registry records a revision that
+        # implies they are. `verify_complete` existed for this and had no caller.
+        model_ops.verify_complete(plan.name, revision, repo=plan.repo,
+                                  local_dir=model_dir(plan.name))
+    except Exception as exc:  # noqa: BLE001
+        log(f"download failed: {exc}")
+        return EXIT_FAIL
+
+    if kind in ("packed", "drafter", "image", "tts", "video"):
+        # None of these can run on the peer. A packed checkpoint has no shard()
+        # and its runtime is installed here only; a drafter is a 179 MB
+        # accelerator for this Mac; and the three one-shot runtimes (mflux, Libra,
+        # LTX) are single-machine by construction — an image pack has no
+        # `mx.distributed` anywhere, and the peer would hold 9-19 GB it can never
+        # load. Downloading there would waste disk and imply a fallback that does
+        # not exist.
+        log(f"skipping peer: {kind} models run on this Mac only")
+    elif not CLUSTER_DEFAULT.peer_configured:
+        # One Mac is a complete install. Nothing about `pull` needs a second
+        # machine, so a model that fits here must not fail its download because
+        # a peer the user never configured is absent.
+        log("skipping peer: no peer configured (set MLX_PEER to mirror weights)")
+    else:
+        log("downloading to peer")
+        if not _pull_peer(plan):
+            log("peer download failed; the model cannot be sharded until both machines have it")
+            return EXIT_FAIL
+
+    if kind == "drafter":
+        # A drafter is not servable: registering it would offer `use` a model that
+        # cannot start. It is discovered from its manifest by the runtime instead.
+        print(f"pulled {plan.name} ({revision[:12]})")
+        print(f"drafter for: mlxshard use <model>  (looks for {plan.name})")
+        return EXIT_OK
+
+    models = load_registry()
+    entry = models.get(plan.name) or ModelEntry(name=plan.name)
+    entry.repo = plan.repo
+    entry.revision = revision
+    entry.path = str(model_dir(plan.name))
+    if kind in ("llm", "image", "tts", "video"):
+        # `_repo_kind` answers "" for plain mlx-lm weights, and packed/drafter are
+        # not served by `use`. Anything left is one of the four kinds.
+        entry.kind = kind if kind else "llm"
+    models[plan.name] = entry
+    save_registry(models)
+    print(f"pulled {plan.name} ({revision[:12]})")
+    print(f"next: mlxshard test {plan.name}")
+    if kind == "video":
+        from . import video
+
+        # The runtime picks Gemma 4 only from files inside the model dir, and a
+        # pack without them is routed to a branch mlx-lm cannot load. Checked
+        # rather than assumed: a pack that bundles its encoder needs no advice.
+        if not video.resolve_gemma(str(model_dir(plan.name))):
+            print(f"warning: {video.COMPANION_HINT}")
+    return EXIT_OK
+
+
+def _repo_kind(repo: str, revision: str, files=()) -> str:
+    """What a Hub repo holds: "packed", "drafter", "image", "tts", "video", or "".
+
+    Read from the repo's own files rather than inferred from its name: the packed
+    and drafter formats declare themselves in `manifest.json`, an mflux pack in
+    `model_index.json` + three component directories, a voice pack in
+    `codec.safetensors` + `frontend/`, a video pack in `split_model.json`. A name
+    is a convention a publisher is free to ignore, and the first two kinds already
+    had to stop trusting it.
+
+    `files` is the pull plan's tree listing, so the three cheap answers cost no
+    network at all — only the packed/drafter discrimination needs a file body,
+    because both formats declare themselves in the same manifest.
+    """
+    from . import image, tts, video
+
+    if image.is_image_files(files):
+        return "image"
+    if video.is_video_files(files):
+        return "video"
+
+    import json
+
+    from huggingface_hub import hf_hub_download
+
+    try:
+        manifest = json.loads(Path(hf_hub_download(
+            repo, "manifest.json", revision=revision or None)).read_text())
+    except Exception:  # noqa: BLE001 - no manifest is the common case
+        manifest = None
+    if isinstance(manifest, dict):
+        fmt = str(manifest.get("format") or "")
+        if fmt.startswith("inkling2-dspark"):
+            return "drafter"
+        if fmt.startswith("inkling2-packed"):
+            return "packed"
+
+    try:
+        config = json.loads(Path(hf_hub_download(
+            repo, "config.json", revision=revision or None)).read_text())
+    except Exception:  # noqa: BLE001
+        config = None
+    if tts.is_tts_files(files, config):
+        return "tts"
+    return ""
+
+
+def _pull_peer(plan) -> bool:
+    """Download the same repo to the peer's identical path.
+
+    The peer is a separate machine that may not have this package installed, so
+    the download is expressed as an inline program rather than `-m mlxshard`.
+    It uses the same allowlist as the local pull, keeping one definition of what
+    a model needs.
+
+    The program arrives on stdin (`python -`), never as an argument: it embeds a
+    repo id and a path taken straight from `registry.json`, and any quoting that
+    survives `json.dumps` is still unquoted once the peer's shell expands the
+    command. A repo id containing `$(...)` would otherwise run on the peer. Stdin
+    has no shell for it to be interpreted by, which is the same seam `image.py`
+    and `tts.py` already use for their child programs.
+    """
+    from .config import MLX_ALLOW_PATTERNS
+
+    patterns = ", ".join(repr(pat) for pat in MLX_ALLOW_PATTERNS)
+    program = (
+        "from huggingface_hub import snapshot_download\n"
+        f"snapshot_download({plan.repo!r}, revision={plan.revision or None!r},\n"
+        f"                local_dir={str(model_dir(plan.name))!r},\n"
+        f"                allow_patterns=[{patterns}])\n"
+    )
+    res = Shell().remote(
+        f"{CLUSTER_DEFAULT.peer_python()} -", timeout=7200, stdin=program,
+    )
+    if res.returncode != 0:
+        log(f"peer pull failed: {(res.stderr or res.stdout or '').strip()[-300:]}")
+    return res.returncode == 0
+
+
+def cmd_list() -> int:
+    """Every known model: architecture, dense or MoE, size, whether proven, and plan.
+
+    The architecture columns are here because dense vs MoE decides what sharding
+    costs -- a 30B-A3B MoE activates ~3B parameters per token, so it keeps only
+    ~0.70-0.79x of its decode when split, while a dense model is at parity.
+
+    PLAN is what `use` would do here: one Mac, pipeline, tensor sharding, or
+    unsupported. It comes from `pair.serve_plan`, the same function the launcher
+    and `ps` use, so the table cannot promise a configuration the server would
+    not pick. One bulk capability probe and one working-set probe serve the whole
+    table; classifying per model would fork ~1.2 s per row.
+
+    Non-LLM models get their own table instead of a row of dashes in this one:
+    ARCH, LAYERS and PLAN answer "how will this shard?", which a diffusion
+    checkpoint, a voice pack and a video pack never do. The kinds are printed in
+    `KINDS` order, and a kind with no models prints nothing at all.
+    """
+    models = with_disk()
+    sizes = {name: _dir_bytes(model_dir(name)) for name in models}
+    llms = {name: m for name, m in models.items()
+            if kinds.normalize(m.kind) == kinds.DEFAULT_KIND}
+    facts = {name: models_ops.model_facts(model_dir(name)) for name in llms}
+    plans = pair.serve_plans(llms)
+    rows = [
+        (
+            m.name,
+            human_size(sizes.get(m.name, 0)),
+            (facts[m.name].arch if facts[m.name] else "?"),
+            (facts[m.name].kind if facts[m.name] else "unknown"),
+            (str(facts[m.name].layers) if facts[m.name] and facts[m.name].layers else "-"),
+            plans.get(m.name, "?"),
+            _context_cell(m, plans.get(m.name, "")),
+            "yes" if m.verified else "no",
+            human_age(m.verified_at) if m.verified else "Never",
+        )
+        for m in llms.values()
+    ]
+    grouped = kinds.table_rows(models, sizes)
+    print(model_report(
+        rows,
+        [(kind_label(kind), grouped[kind]) for kind in kinds.KINDS if grouped.get(kind)],
+        width=terminal_width(),
+    ))
+    return EXIT_OK
+
+
+def _context_cell(entry: ModelEntry, mode: str = "") -> str:
+    """The servable window, marked when it needs a trimmed agent prompt.
+
+    A bare number answers "how much context?" but not "will my agent fit?". The
+    suffix answers the second without claiming a verdict: at ~18.1k an agent with
+    its MCP servers trimmed fits a 20,679 window, and at ~31.5k it does not, so
+    the honest label is about the client's configuration rather than the model.
+    """
+    window = servable_context(entry, mode=mode) or 0
+    if not window:
+        return "-"
+    if window < AGENT_PROMPT_FLOOR_TOKENS:
+        return f"{window} (trim agent prompt)"
+    return str(window)
+
+
+def cmd_discover(sort: str = "downloads", limit: int = 40,
+                 since: str | None = None, style: str = "table") -> int:
+    """Models on the Hub this pair could serve now, refreshed every run.
+
+    READ-ONLY by construction: it never writes the registry, so a candidate is a
+    suggestion rather than a claim about what works. `pull` plus `test` is still
+    what makes a model servable, and `discover` only says which ones are worth
+    that cost.
+
+    The Hub is queried on each invocation. A cached catalog would answer "what
+    existed last time", which is the opposite of the question.
+    """
+    from . import discover
+
+    try:
+        rows = discover.fetch_catalog(sort=sort, limit=limit, since=since)
+    except Exception as exc:  # noqa: BLE001 - a Hub failure is a user-facing error
+        log(f"cannot read the HuggingFace catalog: {type(exc).__name__}: {exc}")
+        return EXIT_FAIL
+    print(discover.render(rows, style=style))
+    return EXIT_OK
+
+
+def cmd_history(db: str = "", model: str | None = None, limit: int = 40) -> int:
+    """Benchmark history: per-model single-vs-shard ratios, newest run wins."""
+    from . import bench_history
+    from .config import BENCH_HISTORY
+
+    path = Path(db) if db else BENCH_HISTORY
+    rows = bench_history.summary(path, model=model)
+    if not rows:
+        rows = bench_history.query(path, model=model, limit=limit)
+        if not rows:
+            print(f"no measurements in {path} — run: task bench:matrix")
+            return EXIT_OK
+        print(filled(
+            ("MODEL", "MODE", "CTX", "PREFILL", "DECODE", "WHEN"),
+            [(r["model"], r["mode"], str(r["ctx"]),
+              f"{r['prefill_s']:.2f}s" if r["prefill_s"] else "-",
+              f"{r['decode_tps']:.1f}" if r["decode_tps"] else "-",
+              time.strftime("%Y-%m-%d %H:%M", time.localtime(r["measured_at"])))
+             for r in rows]))
+        return EXIT_OK
+
+    print(filled(
+        ("MODEL", "KIND", "DECODE single", "DECODE shard", "ratio", "PREFILL ratio"),
+        [(r["model"], r["kind"],
+          f"{r['single_decode']:.1f}" if r["single_decode"] else "-",
+          f"{r['shard_decode']:.1f}" if r["shard_decode"] else "-",
+          f"{r['decode_ratio']:.2f}x" if r["decode_ratio"] else "-",
+          f"{r['prefill_ratio']:.2f}x" if r["prefill_ratio"] else "-")
+         for r in rows]))
+    print("\nratio > 1 favours sharding. MoE models keep ~0.7-0.8x decode.")
+    return EXIT_OK
+
+
+def _served_mode(rank1_up: bool) -> str:
+    """How the running server was actually started, from its own argv.
+
+    Observed, never inferred from configuration: the whole point of the column is
+    to catch a server that is NOT in the mode the plan expects (an explicit
+    `--mode single` on a model that shards, or an old process predating a change).
+
+    `MLX_RANK`/`MLX_HOSTFILE` would name the mode unambiguously but are
+    environment, and macOS `ps` does not show another process's environment. The
+    argv does carry the markers that matter: `--pipeline` is passed only in
+    sharded mode and only for an architecture that implements it, so its presence
+    is proof of pipeline. Without it, a live rank 1 distinguishes tensor sharding
+    from single-Mac.
+
+    `rank1_up` is passed in rather than probed again: `cmd_ps` already asked, and
+    a second ssh to the same peer is a whole extra round trip (30 s if it is
+    asleep) for an answer we hold.
+    """
+    argv = _server_argv()
+    if not argv:
+        return ""
+    if "--pipeline" in argv:
+        return pair.SERVE_PIPELINE
+    return pair.SERVE_TENSOR if rank1_up else pair.SERVE_SINGLE
+
+
+def cmd_ps(check: bool = False) -> int:
+    """What is actually running right now."""
+    shell = Shell()
+    rank0_up, rank1_up = pair.status(CLUSTER_DEFAULT, shell)
+    # `rank0_up` is HTTP health, and a sharded pair reports 503 while rank 1 is
+    # absent -- MLX answers health from rank 0 but cannot serve alone. So a live
+    # rank 0 with a dead rank 1 used to print "no model running", which reads as
+    # "you never started one" when the truth is "it half-collapsed". A live
+    # process is the thing to report, not the health endpoint's opinion.
+    alive = pair.live_ranks(CLUSTER_DEFAULT, shell)
+    if not rank0_up and not rank1_up and not any(alive):
+        print(ps_table([]))
+        return EXIT_OK
+    if not rank0_up and any(alive):
+        degraded = [(
+            _served_model_name() or "(unknown)",
+            "-", "-", "-", "-",
+            "rank 0 alive but not serving (health 503)"
+            + ("" if alive[1] else "; rank 1 is down"),
+        )]
+        print(ps_table(degraded, growth=_ps_growth(degraded)))
+        return EXIT_OK
+    name = _served_model_name()
+    wedged = pair.is_wedged(CLUSTER_DEFAULT) if (rank0_up and check) else False
+    entry = load_registry().get(name)
+    served_mode = _served_mode(rank1_up)
+    context = (servable_context(entry, mode=served_mode or "shard")
+               if entry else (context_window(name) or "-"))
+    served = served_mode
+    expected = pair.serve_plan(entry_path(entry)) if entry else ""
+    ps_rows = [
+        (name, human_size(_dir_bytes(model_dir(name))), str(context),
+         served or "-", expected or "-",
+         _ps_status(rank0_up, rank1_up, wedged))
+    ]
+    print(ps_table(ps_rows, growth=_ps_growth(ps_rows)))
+    _note_plan_mismatch(served, expected)
+    return EXIT_OK
+
+
+def _ps_growth(rows: list[tuple[str, ...]]) -> list[int] | None:
+    """Growth vector that spreads `ps` across the terminal, or None when piped."""
+    width = terminal_width()
+    if not width or not rows:
+        return None
+    header = ("NAME", "SIZE", "CONTEXT", "SERVING", "PLAN", "STATUS")
+    return fill_growth(column_widths([header, *rows]), width)
+
+
+def _note_plan_mismatch(served: str, expected: str) -> None:
+    """Say so when the running server is not in the mode the plan expects.
+
+    A silent mismatch is the failure this column exists for: `use` picks a mode,
+    and an older process (or an explicit `--mode`) can be serving something else
+    while every other indicator reads healthy. Pipeline-versus-tensor on the same
+    model is 45.3 against 12.1 tok/s, so it is worth one line of output.
+    """
+    if not served or not expected or served == expected:
+        return
+    log(f"note: serving {served} but planning {expected} for this model "
+        f"— restart with: mlxshard serve")
+
+
+def _ps_status(rank0_up: bool, rank1_up: bool, wedged: bool | None) -> str:
+    """One line describing cluster state, most specific condition first.
+
+    `wedged` is tri-state: True means the server holds weights but will not
+    generate, None means a request is in flight (so silence is expected), and
+    False means nobody asked. An in-flight request must win over the rank
+    count, otherwise a working busy cluster reads as a fault.
+    """
+    if wedged:
+        return "not generating - restart with: mlxshard serve"
+    if wedged is None:
+        return "busy (a request is in flight)"
+    if rank0_up and rank1_up:
+        return "2 ranks up"
+    if rank0_up:
+        return "1 Mac up"
+    return "rank 1 only"
+
+
+def _served_model_name() -> str:
+    """The model the server says it is holding, from its own /v1/models.
+
+    The server appends the resolved `--model` path to that list, so this names
+    what is actually resident rather than guessing from the registry. That path is
+    the symlink's *target*, so `mlx-community--GLM-4.7-Flash-4bit` was displayed for
+    a model registered as `GLM-4.7-Flash-4bit` — and with size 0, because the alias
+    matches no registry entry. The path is mapped back through the registry.
+    """
+    try:
+        with urllib.request.urlopen(
+            f"{CLUSTER_DEFAULT.api_base}/v1/models", timeout=5
+        ) as response:
+            payload = json.loads(response.read())
+    except (urllib.error.URLError, OSError, ValueError):
+        return "unknown"
+    entries = payload.get("data") or []
+    for entry in entries:
+        model_id = str(entry.get("id") or "")
+        if model_id.startswith(("/", "~")):
+            return _registered_name_for(Path(model_id))
+    return str(entries[0].get("id") or "unknown") if entries else "unknown"
+
+
+def _registered_name_for(served_path: Path) -> str:
+    """Registered model name whose weights are at `served_path`."""
+    try:
+        resolved = served_path.resolve()
+    except OSError:
+        resolved = served_path
+    for name in load_registry():
+        try:
+            if model_dir(name).resolve() == resolved:
+                return name
+        except OSError:
+            continue
+    return served_path.name
+
+
+def servable_context(entry: ModelEntry, *, mode: str = "") -> int:
+    """The prompt window this machine can actually serve for `entry`.
+
+    One answer, shared with omp: `mlxshard ps` previously printed the config's
+    trained window (262,144) while `mlxshard use` told omp the servable one (48,000),
+    so the two commands disagreed about the same running model.
+
+    `mode` is where the window is measured: a sharded model holds only its share
+    of the weights on this Mac, so its KV headroom is much larger than the
+    whole-model figure. Passing the plan's mode is what stops `list` from
+    claiming the biggest model has the smallest window.
+    """
+    return omp_context_window(entry, mode=mode)
+
+
+def cmd_show(name: str) -> int:
+    """Everything known about one model."""
+    # Disk-aware: `list` shows hand-placed weights, so
+    # a NAME command that cannot find them disagrees with it.
+    models = with_disk()
+    entry = models.get(name)
+    if entry is None:
+        log(f"no such model: {name}")
+        return EXIT_FAIL
+    print(f"name      {entry.name}")
+    print(f"kind      {entry.kind}")
+    print(f"runtime   {kinds.runtime_for(entry.kind)}")
+    print(f"repo      {entry.repo or '-'}")
+    print(f"revision  {entry.revision[:12] or '-'}")
+    print(f"path      {entry.path or model_dir(entry.name)}")
+    print(f"size      {human_size(_dir_bytes(model_dir(entry.name)))}")
+    if kinds.normalize(entry.kind) == kinds.DEFAULT_KIND:
+        # A one-shot runtime has no served window: asking for one reads a
+        # transformer config as if it were a language model's and reports a
+        # number no server ever enforces.
+        print(f"context   {servable_context(entry) or '-'}")
+    else:
+        print(f"runs      {kinds.run_hint(entry.kind)}")
+    print(f"verified  {'yes, ' + human_age(entry.verified_at) if entry.verified else 'no'}")
+    for gate in kinds.gates_for(entry.kind):
+        print(f"  {gate:<9} {entry.gates.get(gate, 'not run')}")
+    return EXIT_OK
+
+
+def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
+    """Prove a model works on both machines. This is what unlocks `use`."""
+    # Disk-aware: `list` shows hand-placed weights, so
+    # a NAME command that cannot find them disagrees with it.
+    models = with_disk()
+    entry = models.get(name)
+    if entry is None:
+        log(f"no such model: {name} — run: mlxshard pull <hf-repo>")
+        return EXIT_FAIL
+
+    if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND and mode:
+        log(f"{entry.kind} models run on one Mac; --mode does not apply")
+        return EXIT_USAGE
+
+    if mode:
+        log(f"forcing {'sharded' if mode == 'shard' else 'single-Mac'} mode")
+    results = models_ops.test_model(CLUSTER_DEFAULT, entry, mode=mode)
+    if mode == "shard" and not all(results.values()):
+        # A forced shard run is a probe, not the serving configuration. Recording
+        # its failure would erase a genuine single-Mac pass -- which is exactly
+        # what happened once: an unshardable arch failed `load` here and the
+        # model dropped out of `use` even though it serves fine on one Mac.
+        print(f"  shard probe failed: {results}")
+        log("not recorded; the model's serving gates are unchanged. "
+            "Use `mlxshard test <name>` for the configuration you actually serve.")
+        return EXIT_FAIL
+    models[name] = record_gates(entry, results)
+    save_registry(models)
+
+    for gate in kinds.gates_for(entry.kind):
+        state = results.get(gate)
+        label = "pass" if state else ("fail" if state is False else "not run")
+        print(f"  {gate:<9} {label}")
+
+    if models[name].verified:
+        print(f"{name} verified — run: mlxshard use {name}")
+        return EXIT_OK
+    log(f"{name} failed: {', '.join(models[name].failed_gates())}")
+    return EXIT_FAIL
+
+
+def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
+    """Make a verified model the resident one, and point omp at it.
+
+    A non-LLM model is *not* a server: mflux, Libra and LTX are one-shot
+    subprocess runtimes with no rank 1 and no HTTP surface. So the branch stops
+    whatever LLM is running — measured: a 5.52 GiB image peak plus a resident 12+
+    GiB LLM does not fit 24 GB, even though each fits alone — records the kind's
+    default, and prints the command that actually runs it. Falling through to
+    `pair.start` would launch `mlx_lm.server` over a diffusion checkpoint.
+    """
+    # Disk-aware: `list` shows hand-placed weights, so
+    # a NAME command that cannot find them disagrees with it.
+    models = with_disk()
+    entry = models.get(name)
+    if entry is None:
+        log(f"no such model: {name}")
+        return EXIT_FAIL
+    if not entry.verified:
+        log(f"{name} is not verified (failed: {', '.join(entry.failed_gates())})")
+        log(f"run: mlxshard test {name}")
+        return EXIT_FAIL
+
+    if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND:
+        return _use_one_shot(entry)
+
+    # Warn when the window is under what this agent needs, rather than refusing.
+    # Measured on this machine: omp's first request is ~31.5k tokens with its
+    # default MCP servers, ~18.1k with MCP trimmed to four, and 138 with
+    # `--no-tools`. So the window requirement is a function of the CLIENT's
+    # config, which this command cannot see and must not try to infer — GLM at
+    # 20,679 both fails (31.5k prompt) and works (18.1k prompt) depending on it.
+    #
+    # Refusing was wrong for exactly that reason: it blocked a working setup. The
+    # consequence of being over the window is severe enough to warn about, though:
+    # mlx_lm.server kills its generation thread on an over-window prompt and then
+    # answers 404 "generation thread died" until the pair restarts.
+    servable = servable_context(entry) or 0
+    if servable and servable < AGENT_PROMPT_FLOOR_TOKENS:
+        log(f"warning: {name} serves a {servable}-token window. omp needs "
+            f"~31.5k by default and ~18.1k with its MCP servers trimmed; over the "
+            f"window the server dies and answers 404 until restarted.")
+        log("  trim first: put the unused servers in mcp.json's disabledServers")
+        log("  or run with fewer tools: omp -p --no-tools --tools bash,read,write,edit,glob,grep")
+
+    path = _weights_path(entry)
+    _report_and_clear_leaks()
+    if pair.supervisor_running():
+        # The supervisor already owns the client port and loads the model on
+        # demand from the recorded default. Starting rank 0 here binds the same
+        # port and dies with "Address already in use", which reads as a 420 s
+        # "pair did not generate". Hand the choice to the supervisor instead.
+        if not write_omp_entry(entry):
+            log("omp config could not be updated")
+            return EXIT_FAIL
+        return _hand_to_supervisor(entry)
+    started = pair.start(CLUSTER_DEFAULT, path, mode=mode,
+                         context_tokens=context)
+    if not started.ok:
+        log(f"could not start: {started.detail}")
+        return EXIT_FAIL
+
+    # Recorded so the supervisor's idle eviction restarts THIS model. Without it
+    # the restart picked the alphabetically first verified registry entry, which
+    # after `use Qwen3...` was a different model entirely.
+    if not kinds.set_default(entry.kind, entry.name):
+        log("serving, but the default could not be recorded next to the registry")
+    if not write_omp_entry(entry):
+        log("pair is running but omp config could not be updated")
+        return EXIT_FAIL
+    print(f"serving {name} — omp provider '{PROVIDER}' now points at it")
+    return EXIT_OK
+
+
+def _use_one_shot(entry: ModelEntry) -> int:
+    """Select a verified non-LLM model: stop the LLM, record it, say what to run.
+
+    The LLM is stopped rather than left resident because the two do not co-fit on
+    a 24 GB Mac. It is recorded in `defaults.json` rather than in omp's provider
+    block because omp cannot use a one-shot runtime — pointing it at one would
+    advertise a server that will never answer.
+
+    "Is anything running" is `pair.live_ranks`, not `api.healthy`: a sharded pair
+    answers 503 while its peer is down, and /v1/health answers 404 on a server
+    that is up but not ready. Both read as "nothing running" to a health probe
+    while 12 GiB of weights sits in Metal.
+    """
+    shell = Shell()
+    if any(pair.live_ranks(CLUSTER_DEFAULT, shell=shell)):
+        log(f"stopping the resident LLM: {entry.kind} generation does not co-fit with it")
+        pair.stop(shell)
+    if not kinds.set_default(entry.kind, entry.name):
+        log(f"could not record {entry.kind} default next to the registry")
+        return EXIT_FAIL
+    print(f"{entry.name} is the default {entry.kind} model")
+    print(f"run: {kinds.run_hint(entry.kind)}")
+    return EXIT_OK
+
+
+def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int:
+    """Start the pair on whatever `use` last verified, without rewriting omp."""
+    # Disk-aware: `list` shows hand-placed weights, so
+    # a NAME command that cannot find them disagrees with it.
+    models = with_disk()
+    entry = models.get(name) if name else next(
+        (m for m in models.values()
+         if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND), None
+    )
+    if entry is None:
+        log("no verified model — run: mlxshard pull <repo> && mlxshard test <name>")
+        return EXIT_FAIL
+    if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND:
+        log(f"{entry.name} is a {entry.kind} model: {kinds.run_hint(entry.kind)}")
+        return EXIT_FAIL
+    path = _weights_path(entry)
+    _report_and_clear_leaks()
+    if pair.supervisor_running():
+        # Same port conflict as `use`: one owner for the client port.
+        return _hand_to_supervisor(entry)
+    started = pair.start(CLUSTER_DEFAULT, path, mode=mode,
+                         context_tokens=context)
+    if not started.ok:
+        log(started.detail)
+        return EXIT_FAIL
+    print(f"serving {entry.name} on http://127.0.0.1:{CLUSTER_DEFAULT.api_port}/v1")
+    return EXIT_OK
+
+
+def _hand_to_supervisor(entry: ModelEntry) -> int:
+    """Make `entry` the model the supervisor loads, without starting a second rank 0.
+
+    The supervisor binds the client port for its whole life and starts the real
+    server on the private port from the recorded default. A direct `pair.start`
+    here would bind the client port too and fail with "Address already in use",
+    which surfaced as a 420 s "pair did not generate" rather than as a port
+    conflict. Killing the child it holds makes the next request reload; recording
+    the default makes that reload this model.
+    """
+    pair.stop()
+    if not kinds.set_default(entry.kind, entry.name):
+        log("could not record the default next to the registry")
+        return EXIT_FAIL
+    print(f"{entry.name} is the default — the supervisor loads it on the next request")
+    return EXIT_OK
+
+
+def _weights_path(entry: ModelEntry) -> str:
+    """Where an entry's weights actually live.
+
+    `entry.path` is set when a model was pulled into an external store; models
+    that were symlinked in never had it recorded, so fall back to the model
+    directory the registry derives from the name. One rule for this lives in
+    `config.entry_path`, shared with the gates, `omp` and the supervisor.
+    """
+    from .config import entry_path
+
+    return entry_path(entry)
+
+
+def cmd_stop() -> int:
+    """Stop both ranks, including any that outlived an earlier command."""
+    leaked = pair.kill_leaks(CLUSTER_DEFAULT, shell=Shell())
+    pair.stop(Shell())
+    if leaked:
+        print(f"stopped (cleared {len(leaked)} leaked server process(es) first)")
+    else:
+        print("stopped")
+    return EXIT_OK
+
+
+def _server_argv() -> list[str]:
+    """argv of the running model server, or [] when none is up."""
+    import subprocess
+
+    pids = subprocess.run(["pgrep", "-f", SERVER_PATTERN],
+                          capture_output=True, text=True, check=False).stdout.split()
+    if not pids:
+        return []
+    out = subprocess.run(["ps", "-o", "args=", "-p", pids[0]],
+                         capture_output=True, text=True, check=False).stdout
+    return out.split()
+
+
+def pgrep_count(pattern: str) -> int:
+    """How many processes match a pattern. 0 when pgrep finds none."""
+    import subprocess
+
+    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True,
+                         check=False).stdout
+    return len([line for line in out.splitlines() if line.strip()])
+
+
+def cmd_autostart(action: str = "status", idle: int = 300) -> int:
+    """Install, remove or report the boot-time supervisor."""
+    from . import launchd
+
+    repo = Path(__file__).resolve().parents[1]
+    if action == "install":
+        plist = launchd.install(repo, CLUSTER_DEFAULT.venv_py, idle)
+        print(f"installed {plist}")
+        print(f"supervisor starts at login, unloads the model after {idle}s idle")
+        return EXIT_OK
+    if action == "remove":
+        launchd.uninstall()
+        print("autostart removed")
+        return EXIT_OK
+
+    loaded, state = launchd.status()
+    print(f"autostart: {'loaded' if loaded else 'not loaded'} ({state})")
+    return EXIT_OK if loaded else EXIT_FAIL
+
+
+def cmd_editors(action: str = "status") -> int:
+    """Point installed editors at the running model."""
+    from . import editors
+
+    if action == "zed":
+        if not editors.ZED_SETTINGS.exists():
+            log(f"{editors.ZED_SETTINGS} not found — is Zed installed?")
+            return EXIT_FAIL
+        if not editors.write_zed():
+            log("could not parse Zed's settings.json (comments are not JSON)")
+            return EXIT_FAIL
+        print(f"Zed: provider 'mlx' added, model id {DEFAULT_MODEL_ID!r}")
+        return EXIT_OK
+    print(f"Zed settings: {editors.ZED_SETTINGS}")
+    return EXIT_OK
+
+
+def cmd_doctor() -> int:
+    """Report leaked servers, swap pressure and port state."""
+    problems = (
+        _check_leaks()
+        + _check_swap()
+        + _check_autostart()
+        + _report_serving_flags()
+        + _check_duplicate_servers()
+        + _report_ring_port()
+    )
+    return EXIT_OK if problems == 0 else EXIT_FAIL
+
+
+def _check_leaks() -> int:
+    """Leaked servers hold the port a fresh start needs."""
+    leaks = pair.find_leaks(CLUSTER_DEFAULT, shell=Shell())
+    if not leaks:
+        print("servers: none leaked")
+        return 0
+    for leak in leaks:
+        age = f" up {human_duration(leak.age)}" if leak.age else ""
+        who = f"pid {leak.pid} " if leak.pid else ""
+        print(f"leak: {who}on {leak.where}{age} — {leak.detail}")
+    print("  fix: mlxshard stop")
+    return len(leaks)
+
+
+def _check_swap() -> int:
+    """Swap pressure predicts an OOM during prefill, not a sizing mistake."""
+    pressure = pair.swap_used_fraction()
+    if pressure >= pair.SWAP_DANGER:
+        print(f"memory: {pressure:.0%} of swap allocated — a load may OOM at "
+              f"prefill for reasons unrelated to model size")
+        return 1
+    print(f"memory: swap {pressure:.0%} allocated")
+    return 0
+
+
+def _check_autostart() -> int:
+    """Without the LaunchAgent the model is gone after a reboot."""
+    from . import launchd
+
+    loaded, state = launchd.status()
+    if loaded:
+        print(f"autostart: loaded ({state})")
+        return 0
+    print(f"autostart: not loaded ({state}) — the model will not be up after "
+          f"a reboot or crash; fix: mlxshard autostart install")
+    return 1
+
+
+def _report_serving_flags() -> int:
+    """Print the tuning flags the running server was started with.
+
+    Informational only: these are what the process chose, not a fault.
+    """
+    argv = _server_argv()
+    if not argv:
+        return 0
+
+    def flag(name: str) -> str:
+        if name in argv:
+            at = argv.index(name) + 1
+            if at < len(argv):
+                return argv[at]
+        return "-"
+
+    def as_int(name: str) -> int:
+        """`flag` yields "-" when absent, which `int()` rejects."""
+        try:
+            return int(flag(name))
+        except ValueError:
+            return 0
+
+    cache_gib = as_int("--prompt-cache-bytes") / 2**30
+    if "--drafter" in argv or "lamq" in " ".join(argv[:2]) or "runtime_mlx" in argv:
+        # The packed runtime has no KV-quantisation or prefill-step flags; report
+        # the knobs it does have so `doctor` is not blank for a packed model.
+        print(f"serving: packed runtime, context {flag('--context')} tokens, "
+              f"max tokens {flag('--max-tokens')}, "
+              f"drafter {flag('--drafter')}")
+        return 0
+    print(f"serving: KV {flag('--kv-bits')}-bit, "
+          f"prefill {flag('--prefill-step-size')} tokens/step, "
+          f"cache cap {cache_gib:.0f} GiB")
+    return 0
+
+
+def _check_duplicate_servers() -> int:
+    """Extra servers hold memory and answer on stale code."""
+    serving = pgrep_count(SERVER_PATTERN)
+    if serving <= 1:
+        return 0
+    print(f"servers: {serving} model servers running — a single-Mac setup "
+          f"expects one; extras hold memory and answer on stale code")
+    print("  fix: mlxshard stop")
+    return 1
+
+
+def _report_ring_port() -> int:
+    """A held ring port is expected in cluster mode, so report, don't fail."""
+    port = CLUSTER_DEFAULT.ring_port
+    if pair._port_free(port):
+        print(f"ring port {port}: free")
+    else:
+        holders = pair._port_holder(port)
+        print(f"ring port {port}: held by {holders or 'unknown'}")
+    return 0
+
+
+def _report_and_clear_leaks() -> None:
+    """Clear leaked servers before a start, which would otherwise fail on the port."""
+    leaks = pair.kill_leaks(CLUSTER_DEFAULT, shell=Shell())
+    if leaks:
+        log(f"cleared {len(leaks)} leaked server process(es) before starting")
+
+
+def cmd_run(prompt: str, max_tokens: int = 1024) -> int:
+    """One-shot completion, like `ollama run` but without the REPL."""
+    reply = api.chat(
+        CLUSTER_DEFAULT,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=max_tokens,
+        timeout=900.0,
+    )
+    if not reply.ok:
+        log(reply.error)
+        return EXIT_FAIL
+    print(reply.text)
+    return EXIT_OK
+
+
+def cmd_rm(name: str) -> int:
+    """Delete a model here, and on the peer when one is configured.
+
+    Refuses while it is running. Weights may be a real directory or a symlink
+    into another tool's store. `shutil.rmtree` raises on a symlink, which the old
+    code swallowed as FileNotFoundError -- so `mlx rm` reported success while
+    freeing nothing. Both layouts are handled explicitly and a failure is
+    reported rather than hidden.
+    """
+    models = load_registry()
+    entry = models.get(name)
+    if entry is None:
+        log(f"no such model: {name}")
+        return EXIT_FAIL
+
+    shell = Shell()
+    if shell.peer_running() or api.healthy(CLUSTER_DEFAULT):
+        log(f"{name} may be running; stopping both ranks first")
+        pair.stop(shell)
+
+    target = model_dir(entry.name)
+    # Resolve the drafter first: it is found through the model's manifest, which
+    # this function is about to delete.
+    from . import packed
+
+    drafter = packed.drafter_for(target)
+    freed = 0
+    try:
+        if target.is_symlink():
+            real = target.resolve()
+            # Dereference: the user asked for the bytes to go, and a dangling
+            # symlink left behind would still show in `list`.
+            freed = _dir_bytes(real)
+            shutil.rmtree(real)
+            target.unlink()
+            print(f"deleted symlinked weights at {real} ({human_size(freed)})")
+        elif target.exists():
+            freed = _dir_bytes(target)
+            shutil.rmtree(target)
+        else:
+            log(f"{target} does not exist; removing the registry entry only")
+    except OSError as exc:
+        log(f"could not delete {target}: {exc}")
+        return EXIT_FAIL
+
+    peer = shell.remote(f"rm -rf {shlex.quote(str(target))}", timeout=120)
+    peer_absent = not CLUSTER_DEFAULT.peer_configured
+    if peer.returncode != 0 and not peer_absent:
+        # Reported, not swallowed. This used to be fire-and-forget, so a peer
+        # that was asleep or out of reach left its copy in place while `rm`
+        # printed "deleted" -- and `sync status` then said nothing was missing,
+        # because the peer's copy has no counterpart here to compare against.
+        log(f"deleted here, but the peer still has its copy: "
+            f"{(peer.stderr or peer.stdout or '').strip()[-200:] or f'exit {peer.returncode}'}")
+
+    # A packed checkpoint's drafter lives beside it and is useless without it.
+    # `rmtree` on the model alone would leave 179 MB that `list` never shows.
+    if drafter and Path(drafter).is_dir():
+        try:
+            freed += _dir_bytes(Path(drafter))
+            shutil.rmtree(drafter)
+            print(f"deleted its drafter at {drafter}")
+        except OSError as exc:
+            log(f"could not delete the drafter at {drafter}: {exc}")
+
+    models.pop(name, None)
+    save_registry(models, removed=[name])
+    # Record the intent, so `sync prune` can finish on a peer that was unreachable
+    # just now. Without it the peer's copy is indistinguishable from one pulled
+    # there directly, and nothing may delete that. Nothing to record when no peer
+    # exists: a tombstone for a machine that will never be configured is noise.
+    if peer.returncode != 0 and not peer_absent:
+        from . import sync
+
+        sync.record_removed(entry.name)
+    print(f"deleted '{entry.name}'" + (f" ({human_size(freed)} here)" if freed else ""))
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+def _dir_bytes(path: Path) -> int:
+    """Total size of a model directory, following a symlinked model dir.
+
+    Models may be symlinks into an external store, so the directory itself can
+    be a link: resolve it before walking, or every size reads 0 B.
+    """
+    try:
+        root = path.resolve() if path.is_symlink() else path
+        return sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
+    except OSError:
+        return 0
+
+
+app = App(
+    name="mlxshard",
+    help="Run one MLX model on this Mac, or pipeline-sharded across two.",
+    # `return_value` keeps main() a plain function returning an int, which is what
+    # [project.scripts] and the existing tests expect. The default would sys.exit.
+    result_action="return_value",
+)
+
+# `mlxshard --install-completion`, generated from the same typed signatures that
+# declare the commands. argparse had no equivalent. There is no
+# `--show-completion`: cyclopts 5.5.3 registers only the install side.
+app.register_install_completion_command()
+
+
+@app.command(name="pull")
+def _pull(repo: str, name: str = "") -> int:
+    """Download an MLX model from Hugging Face, to the peer too when one is set."""
+    return cmd_pull(repo, name=name)
+
+
+@app.command(name="list", alias="ls")
+def _list() -> int:
+    """Models known to the cluster, with architecture and proof state."""
+    return cmd_list()
+
+
+@app.command(name="ps")
+def _ps(check: bool = False) -> int:
+    """What is running now.
+
+    Parameters
+    ----------
+    check
+        Also confirm the server can generate. Slow, and a request already in
+        flight makes it look like a failure, so it is opt-in.
+    """
+    return cmd_ps(check=check)
+
+
+@app.command(name="show")
+def _show(name: str) -> int:
+    """Details and gate results for one model."""
+    return cmd_show(name)
+
+
+@app.command(name="test")
+def _test(name: str, mode: Literal["single", "shard"] | None = None,
+          context: int | None = None) -> int:
+    """Verify a model before use: gates run on whichever machines will serve it.
+
+    Parameters
+    ----------
+    mode
+        Force a serving mode instead of deciding by context length.
+    context
+        Expected prompt tokens; sharding is chosen above MLX_MODE_MIN_CONTEXT.
+    """
+    return cmd_test(name, mode=mode or "", context=context)
+
+
+@app.command(name="use")
+def _use(name: str, mode: Literal["single", "shard"] | None = None,
+         context: int | None = None) -> int:
+    """Serve a verified model and point omp at it.
+
+    Parameters
+    ----------
+    mode
+        Force a serving mode instead of deciding by context length.
+    context
+        Expected prompt tokens; sharding is chosen above MLX_MODE_MIN_CONTEXT.
+    """
+    return cmd_use(name, mode=mode or "", context=context)
+
+
+@app.command(name="discover")
+def _discover(sort: Literal["downloads", "recent"] = "downloads",
+              limit: int = 40, since: str | None = None,
+              json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+    """MLX models on the Hub this pair could serve, refreshed every run.
+
+    Parameters
+    ----------
+    sort
+        downloads ranks by popularity; recent lists what changed most recently.
+    limit
+        How many Hub entries to examine.
+    since
+        YYYY-MM-DD; drop repos last modified earlier.
+    json_output
+        Emit the raw rows instead of a table.
+    """
+    return cmd_discover(sort=sort, limit=limit, since=since,
+                        style="json" if json_output else "table")
+
+
+@app.command(name="history")
+def _history(db: str = "", model: str | None = None, limit: int = 40) -> int:
+    """Benchmark history and single-vs-shard mode ratios."""
+    return cmd_history(db=db, model=model, limit=limit)
+
+
+@app.command(name="serve")
+def _serve(name: str = "", mode: Literal["single", "shard"] | None = None,
+           context: int | None = None) -> int:
+    """Start the pair without touching omp."""
+    return cmd_serve(name, mode=mode or "", context=context)
+
+
+@app.command(name="stop")
+def _stop() -> int:
+    """Stop both ranks and clear leaked servers."""
+    return cmd_stop()
+
+
+@app.command(name="autostart")
+def _autostart(action: Literal["install", "remove", "status"] = "status",
+               idle: int = 300) -> int:
+    """Start the supervisor at login, unload the model when idle.
+
+    Parameters
+    ----------
+    idle
+        Seconds without a request before unloading.
+    """
+    return cmd_autostart(action=action, idle=idle)
+
+
+@app.command(name="editors")
+def _editors(action: Literal["status", "zed"] = "status") -> int:
+    """Point installed editors at the running model."""
+    return cmd_editors(action=action)
+
+
+@app.command(name="doctor")
+def _doctor() -> int:
+    """Report leaked servers, swap pressure, port state and autostart."""
+    return cmd_doctor()
+
+
+@app.command(name="run")
+def _run(prompt: str, max_tokens: int = 1024) -> int:
+    """One prompt against the running model."""
+    return cmd_run(prompt, max_tokens=max_tokens)
+
+
+@app.command(name="image")
+def _image(prompt: str, output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
+           size: str = "", seed: int = -1, steps: int = 0,
+           model: str = "",
+           json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+    """Generate one image with mflux and print where it went.
+
+    Parameters
+    ----------
+    prompt
+        What to draw.
+    output
+        Destination PNG. Default: ~/Pictures/mlxshard/<slug>-<seed>.png
+    size
+        WxH. Default 1024x1024; 512x512 is ~4x faster.
+    seed
+        -1 picks one and puts it in the filename, so a result is reproducible.
+    steps
+        Denoising steps. Default 8, which is what the Turbo weights are distilled for.
+    model
+        Registered image model. Default: the one `use` selected.
+    json_output
+        Emit the child's payload instead of one line.
+    """
+    return media.image(prompt, out=output, size=size, seed=seed, steps=steps,
+                     model=model, json_output=json_output)
+
+
+@app.command(name="say", alias="speak")
+def _say(text: str, output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
+         voice: str = "", seed: int = 0, model: str = "",
+         json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+    """Read one text aloud with Libra-TTS and write a 24 kHz WAV.
+
+    Parameters
+    ----------
+    text
+        What to read.
+    output
+        Destination WAV. Default: ~/Music/mlxshard/<slug>.wav
+    voice
+        nina (default), sofia, aliya, maya, omar, jon, bob or sam.
+    seed
+        Same text and seed produce the same audio.
+    model
+        Registered speech model. Default: the one `use` selected.
+    json_output
+        Emit the child's payload instead of one line.
+    """
+    return media.say(text, out=output, voice=voice, seed=seed, model=model,
+                   json_output=json_output)
+
+
+@app.command(name="video")
+def _video(prompt: str, output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
+           size: str = "", frames: int = 0, seed: int = -1, model: str = "",
+           json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+    """Render one LTX-2.5 clip with sound, and print where it went.
+
+    Parameters
+    ----------
+    prompt
+        What to render.
+    output
+        Destination mp4. Default: ~/Movies/mlxshard/<slug>-<seed>.mp4
+    size
+        WxH. Default 768x448 (480p), which is what fits a 24 GB Mac.
+    frames
+        0 lets the pack's DurationHead choose the length from the prompt.
+    seed
+        -1 picks one and puts it in the filename, so a result is reproducible.
+    model
+        Registered video model. Default: the one `use` selected.
+    json_output
+        Emit the child's payload instead of one line.
+    """
+    return media.video(prompt, out=output, size=size, frames=frames, seed=seed,
+                     model=model, json_output=json_output)
+
+
+@app.command(name="rm")
+def _rm(name: str) -> int:
+    """Delete a model, and the peer's copy when one is configured. Refuses while it is running."""
+    return cmd_rm(name)
+
+
+@app.command(name="sync")
+def _sync(action: Literal["status", "pull", "mirror", "prune", "audit"] = "status",
+          models: list[str] | None = None, dry_run: bool = False) -> int:
+    """Copy this Mac's models to the peer, or report what the peer lacks.
+
+    Parameters
+    ----------
+    action
+        status reports; pull re-downloads on the peer; mirror rsyncs the bytes.
+    models
+        Names to act on. Default is every model the peer is missing.
+    dry_run
+        Show what mirror would transfer without transferring.
+    """
+    from .sync import cmd_sync
+
+    return cmd_sync(action=action, models=models or (), dry_run=dry_run)
+
+
+@app.command(name="supervisor")
+def _supervisor(idle: float = 300.0) -> int:
+    """Serve and unload the model after `idle` seconds unused.
+
+    Started by launchd as `python -m mlxshard.supervisor`; exposed here so the
+    flag has one definition rather than a second argparse parser.
+
+    Parameters
+    ----------
+    idle
+        Seconds without a request before unloading. 0 never unloads.
+    """
+    from .supervisor import run
+
+    return run(idle=idle)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point. Returns an exit code; never raises for user error.
+
+    No `KeyboardInterrupt` handler: cyclopts' `suppress_keyboard_interrupt`
+    defaults to True and turns SIGINT into `sys.exit(130)` itself, so a local
+    `except KeyboardInterrupt` here was unreachable and never set the code it
+    claimed to.
+    """
+    try:
+        result = app(argv if argv is not None else sys.argv[1:])
+        # result_action="return_value" yields the command's int; --help short-
+        # circuits before any command runs and leaves it None.
+        return EXIT_OK if result is None else int(result)
+    except SystemExit as exc:  # usage/parse errors, and SIGINT's 130
+        return EXIT_OK if exc.code is None else int(exc.code)
+    except Exception as exc:  # noqa: BLE001 - a CLI must not traceback at users
+        log(f"{type(exc).__name__}: {exc}")
+        return EXIT_FAIL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

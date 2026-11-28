@@ -1,0 +1,319 @@
+# Quantization: make an oversized model fit, without leaving MLX.
+#
+# Why this file exists
+# --------------------
+# The audit of the 15 most-downloaded MLX text models found the pattern that
+# actually blocks this pair: a model too big for one Mac (17.76 GiB working set)
+# whose architecture is `shard-only`. Sharding it across the two Macs costs 3.5x
+# on decode (measured), so the model is unusable — not because the cluster lacks
+# memory, but because the quantization is too large.
+#
+# `qwen3_5_moe` is that trap (Ornith-35B, KAT-Coder). `qwen3_5` pipelines. So
+# re-quantizing a `qwen3_5` model down into the 18-35 GiB band is the way to use
+# the second Mac at all.
+#
+# Unsloth is NOT used here: it quantizes to GGUF, which `mlx_lm.server` cannot
+# load (different runtime). mlx-lm ships the equivalents — affine/mxfp4/nvfp4
+# modes, mixed-precision predicates, and AWQ/DWQ for accuracy recovery.
+#
+# Two paths
+# ---------
+#   quant:prebuilt   the repo already ships an MLX tier; download it. Recreating
+#                    a 15 GB 4-bit tier by quantizing from 52 GB of bf16 wastes
+#                    an hour and 52 GB of transfer for an identical result.
+#   quant:convert    no MLX tier exists; convert + quantize from the source.
+#   quant:dwq        refine an existing quantized model (accuracy recovery).
+#
+# Every task prints what it will do first, because these are long, disk-hungry
+# operations and the wrong --hf-path wastes 52 GB.
+version: '3'
+
+tasks:
+  default:
+    desc: Explain the three quantization paths
+    silent: true
+    cmds:
+      - |
+        echo 'Quantization paths:'
+        echo '  task quant:inventory -- REPO         what tiers a repo already ships'
+        echo '  task quant:prebuilt  -- REPO [TIER]  download an existing MLX tier'
+        echo '  task quant:convert   -- REPO [NAME]  convert + quantize from source'
+        echo '  task quant:dwq       -- NAME DATA    refine a quantized model'
+        echo
+        echo 'Defaults for the current target are in Taskfile.yml vars:'
+        echo '  QUANT_REPO={{.QUANT_REPO}}'
+        echo '  QUANT_TIER={{.QUANT_TIER}}  QUANT_NAME={{.QUANT_NAME}}'
+
+  # ─── Inventory ───────────────────────────────────────────────────────────────
+
+  inventory:
+    desc: 'What quant tiers does a repo ship? task quant:inventory -- org/repo'
+    silent: true
+    cmds:
+      - |
+        set -eu
+        repo='{{.CLI_ARGS}}'
+        repo=${repo:-{{.QUANT_REPO}}}
+        echo "== $repo"
+        # A RELEASE_MANIFEST is authoritative when present.
+        if curl -sf -m 20 "https://huggingface.co/$repo/raw/main/RELEASE_MANIFEST.json" -o /tmp/qm.json 2>/dev/null; then
+          echo '  (from RELEASE_MANIFEST.json)'
+          jq -r '.artifacts | to_entries[] | "  \(.key): \(.value.size_gb) GB, \(.value.file_count) files"' /tmp/qm.json
+        else
+          echo '  (no manifest — inspecting the file tree)'
+          curl -s -m 20 "https://huggingface.co/api/models/$repo" \
+            | jq -r '.siblings[].rfilename' \
+            | grep -oE '^[^/]+/' | sort -u | sed 's/^/  tier: /'
+        fi
+        echo
+        echo 'Root config.json (needed for a direct load):'
+        code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 "https://huggingface.co/$repo/raw/main/config.json")
+        echo "  HTTP $code"
+        if [ "$code" != 200 ]; then
+          echo '  -> no root config: this repo needs a tier subfolder, which'
+          echo '     `mlxshard pull` cannot handle yet. Use quant:prebuilt.'
+        fi
+
+  # ─── Path 1: download an existing MLX tier ───────────────────────────────────
+
+  prebuilt:
+    desc: 'Download an existing MLX tier: task quant:prebuilt -- org/repo [tier] [name]'
+    silent: true
+    cmds:
+      - |
+        set -eu
+        args='{{.CLI_ARGS}}'
+        # shellcheck disable=SC2086
+        set -- $args
+        repo=${1:-{{.QUANT_REPO}}}
+        tier=${2:-{{.QUANT_TIER}}}
+        name=${3:-{{.QUANT_NAME}}}
+        dest="{{.MODELS_DIR}}/$name"
+
+        if [ ! -d "$dest" ] || [ -z "$(ls -A "$dest" 2>/dev/null)" ]; then
+          echo "downloading $repo :: $tier/ -> $dest"
+          {{.PY}} - "$repo" "$tier" "$dest" <<'PY'
+        import sys
+        from huggingface_hub import snapshot_download
+        repo, tier, dest = sys.argv[1:4]
+        snapshot_download(repo, allow_patterns=[f"{tier}/*"], local_dir=dest)
+        # The tier is a subfolder; the loader expects the files at the root.
+        import pathlib, shutil
+        root = pathlib.Path(dest) / tier
+        for item in root.iterdir():
+            shutil.move(str(item), str(pathlib.Path(dest) / item.name))
+        root.rmdir()
+        print(f"  placed {len(list(pathlib.Path(dest).iterdir()))} files at {dest}")
+        PY
+        else
+          echo "already present: $dest"
+        fi
+
+        echo '== result'
+        du -sh "$dest" | sed 's/^/  /'
+        {{.PY}} -c "
+        import json,sys
+        c=json.load(open('$dest/config.json'))
+        print('  model_type:', c.get('model_type') or c.get('text_config',{}).get('model_type'))
+        q=c.get('quantization') or {}
+        print('  bits:', q.get('bits'), ' group:', q.get('group_size'))
+        "
+
+  # ─── Path 2: convert + quantize from source ──────────────────────────────────
+
+  convert:
+    desc: 'Convert + quantize: task quant:convert -- org/repo [name] [tier]'
+    # FIT MATH -- read this before changing group size.
+    #   fits_one_mac  = weights <= working_set * 0.75 = 13.32 GiB on this Mac
+    #   shard (2-way) = per-rank layers within working_set * 0.55 (~9.77 GiB)
+    # For Qwen3.8-27B (26.39B params, affine), bpw = bits + 32/group:
+    #   g64  + 4-bit = 4.50 bpw = 13.82 GiB -> MISSES single; shard-only
+    #   g128 + 4-bit = 4.25 bpw = 13.06 GiB -> PASSES with 0.26 GiB headroom
+    #   g64  + 6-bit = 6.50 bpw = 19.80 GiB -> fits neither
+    # So group size is not a quality knob here, it is the single/shard boundary.
+    silent: true
+    cmds:
+      - |
+        set -eu
+        args='{{.CLI_ARGS}}'
+        # shellcheck disable=SC2086
+        set -- $args
+        repo=${1:-{{.QUANT_REPO}}}
+        name=${2:-{{.QUANT_NAME}}}
+        tier=${3:-bf16}
+        dest="{{.MODELS_DIR}}/$name"
+        src="$HOME/mlx-cluster/sources/$name"
+        # A literal `$HOME` in one of these means go-task did not expand a var
+        # (it happens when a template sits inside single quotes) and 11 GB of
+        # weights lands in a directory named "$HOME" that git will happily take.
+        # Refuse before writing anything.
+        case "$dest$src" in
+          *'$HOME'*) echo "refusing: unexpanded \$HOME in a path: $dest / $src" >&2
+                     echo "  check the template quoting in Taskfile.quant.yml" >&2
+                     exit 2 ;;
+        esac
+
+        echo "convert $repo -> $dest"
+        echo "  bits={{.QUANT_BITS}} group={{.QUANT_GROUP}} mode={{.QUANT_MODE}}"
+
+        # PRE-FLIGHT, before a 52 GB download and an hour of Metal. Predict the
+        # size from the parameter count and the affine bit formula, and refuse
+        # a combination that provably cannot fit either one Mac or a 2-way
+        # split. Discovering that after the conversion is an expensive way to
+        # learn arithmetic.
+        BITS='{{.QUANT_BITS}}' GROUP='{{.QUANT_GROUP}}' MODE='{{.QUANT_MODE}}' \
+        {{.PY}} - <<'PY'
+        import json, os, pathlib, sys, urllib.request
+        sys.path.insert(0, os.environ.get("SRC_DIR", "src"))
+        from mlxshard import pair
+
+        bits, group = int(os.environ["BITS"]), int(os.environ["GROUP"])
+        mode = os.environ["MODE"]
+        # affine packs ints + float16 scale/bias per group; the other modes differ.
+        overhead = 32 / group if mode == "affine" else 8 / group
+        bpw = bits + overhead
+        path = pathlib.Path(os.environ["SRC"])
+        params = 0
+        try:
+            idx = json.loads((path / "model.safetensors.index.json").read_text())
+            params = int(idx["metadata"]["total_size"]) / 2 / 1e9   # bf16
+        except Exception:
+            print("  pre-flight: parameter count unavailable, skipping")
+            raise SystemExit(0)
+        gib = params * bpw / 8 * 1e9 / 2**30
+        r = pair.fit_report(str(path))
+        budget, shard = r["budget_gib"] or 13.32, (r["budget_gib"] or 13.32) / 0.75 * 0.55
+        # ADVISORY, not a gate. Measured against the real g128 build: this
+        # formula predicted 13.74 GiB where the converter produced 13.31 GiB,
+        # because `sanitize()` strips the vision tower and MTP head. It is a
+        # ~3% overestimate, so a refusal here would block a config that works.
+        # The post-run check reports the truth; this only warns early.
+        print(f"  predicted {gib:.2f} GiB at {bpw:.2f} bpw (typically ~3% high)")
+        if gib <= budget:
+            print(f"  pre-flight: should fit one Mac ({budget:.2f} GiB budget)")
+        elif gib / 2 <= shard:
+            print(f"  pre-flight: sharded only ({gib/2:.2f} GiB/rank vs {shard:.2f})")
+        else:
+            print(f"  pre-flight WARNING: {gib:.2f} GiB looks too large for one Mac "
+                  f"({budget:.2f}) and for a 2-way split ({shard:.2f}/rank).",
+                  file=sys.stderr)
+            print("  Continuing -- the estimate runs high. Try g128 or fewer bits"
+                  " if this does not fit.", file=sys.stderr)
+        PY
+
+        # mlx_lm.convert takes ONE directory with config.json at its root. A
+        # tiered repo keeps the source in `<tier>/`, so a bare repo id 404s on
+        # config.json and a download would land in the wrong shape. Download the
+        # tier, then flatten it: this is the step that cost an hour by hand.
+        # An explicit SOURCE overrides discovery: a 52 GB bf16 tier may already
+        # be cached on external storage, and re-downloading it to a default path
+        # is a 52 GB mistake this task made once.
+        if [ -n '{{.HF_PATH}}' ]; then
+          src={{.HF_PATH}}
+          echo "  source given: $src"
+        fi
+        if [ ! -f "$src/config.json" ]; then
+          echo "  fetching $repo :: $tier/ (full-precision source, large)"
+          mkdir -p "$src"
+          {{.PY}} - "$repo" "$tier" "$src" <<'PY'
+        import pathlib, shutil, sys
+        from huggingface_hub import snapshot_download
+        repo, tier, src = sys.argv[1:4]
+        snapshot_download(repo, allow_patterns=[f"{tier}/*"], local_dir=src)
+        inner = pathlib.Path(src) / tier
+        for item in inner.iterdir():
+            shutil.move(str(item), str(pathlib.Path(src) / item.name))
+        inner.rmdir()
+        print(f"  flattened {len(list(pathlib.Path(src).iterdir()))} files")
+        PY
+        else
+          echo "  source already at $src"
+        fi
+
+        flags="-q --q-bits {{.QUANT_BITS}} --q-group-size {{.QUANT_GROUP}} --q-mode {{.QUANT_MODE}}"
+        # FOOTGUN GUARD. mlx-lm does `quant_predicate = quant_predicate or
+        # getattr(model, 'quant_predicate')`, so a string recipe REPLACES the
+        # architecture's own predicate. On a MoE that silently demotes
+        # mlp.gate/shared_expert_gate from 8-bit to the low bits and destroys
+        # routing. Refuse rather than produce a quietly broken model.
+        if [ -n '{{.QUANT_PREDICATE}}' ]; then
+          mt=$(jq -r '.model_type // .text_config.model_type // ""' "$src/config.json")
+          if echo "$mt" | grep -qiE 'moe'; then
+            echo "refusing: --quant-predicate on a MoE model drops router protection" >&2
+            echo "  model_type=$mt. Pass no predicate and let the arch predicate run." >&2
+            exit 2
+          fi
+          flags="$flags --quant-predicate {{.QUANT_PREDICATE}}"
+        fi
+
+        # shellcheck disable=SC2086
+        {{.PY}} -m mlx_lm.convert --hf-path "$src" --mlx-path "$dest" $flags
+
+        echo
+        echo '== result'
+        du -sh "$dest" | sed 's/^/  /'
+        SRC='{{.ROOT_DIR}}/src' DEST="$dest" {{.PY}} - <<'PY'
+        import json, os, pathlib, sys
+        sys.path.insert(0, os.environ["SRC"])
+        from mlxshard import pair
+
+        d = pathlib.Path(os.environ["DEST"])
+        # Ask the library, never re-derive the budget: one constant, one place.
+        r = pair.fit_report(str(d))
+        q = json.loads((d / "config.json").read_text()).get("quantization") or {}
+        print(f"  weights  {r['weights_gib']:.2f} GiB")
+        print(f"  budget   {r['budget_gib']:.2f} GiB  (75% of the Metal working set)")
+        print(f"  quant    {q.get('bits')}-bit group {q.get('group_size')} "
+              f"{q.get('mode', 'affine')}")
+        if r["fits"]:
+            print(f"  FITS one Mac, {r['headroom_gib']:.2f} GiB headroom")
+        else:
+            print(f"  DOES NOT fit: {-r['headroom_gib']:.2f} GiB over -> sharded only")
+        PY
+        echo 'Next: mlxshard test '"$name"
+
+  # ─── Path 3: accuracy recovery on an existing quantized model ────────────────
+
+  dwq:
+    desc: 'DWQ accuracy recovery: task quant:dwq -- NAME [calibration-data]'
+    silent: true
+    cmds:
+      - |
+        set -eu
+        args='{{.CLI_ARGS}}'
+        # shellcheck disable=SC2086
+        set -- $args
+        name=${1:-{{.QUANT_NAME}}}
+        data=${2:-{{.DWQ_DATA}}}
+        src="{{.MODELS_DIR}}/$name"
+        out="{{.MODELS_DIR}}/$name-dwq"
+
+        if [ ! -d "$src" ]; then
+          echo "no such model: $src" >&2
+          exit 1
+        fi
+        if [ -z "$data" ]; then
+          echo 'DWQ needs calibration data: a directory of .jsonl files whose text' >&2
+          echo 'the model should reproduce well. Point at one with:' >&2
+          echo >&2
+          echo '  task quant:dwq -- NAME /path/to/calibration' >&2
+          echo >&2
+          echo 'Without it there is nothing to distil from, and the result is no' >&2
+          echo 'better than the input. `mlx_lm.lora` can build a small set from' >&2
+          echo 'your own transcripts.' >&2
+          exit 2
+        fi
+
+        echo "DWQ $src -> $out"
+        echo "  data=$data  bits={{.QUANT_BITS}} group={{.QUANT_GROUP}}"
+        {{.PY}} -m mlx_lm.quant.dwq \
+          --model "$src" \
+          --data-path "$data" \
+          --bits {{.QUANT_BITS}} \
+          --group-size {{.QUANT_GROUP}} \
+          --mlx-path "$out"
+
+        echo
+        echo '== result'
+        du -sh "$out" | sed 's/^/  /'
+        echo 'Next: mlxshard test '"$name"'-dwq'

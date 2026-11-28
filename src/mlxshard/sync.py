@@ -1,0 +1,409 @@
+"""Keeping the peer's model directory in step with this Mac's.
+
+`mlx pull` fetches to both machines, but nothing repaired a peer that missed a
+pull: a failed ssh mid-pull, a model downloaded by hand, or one symlinked into
+an external store and therefore invisible to the repo allowlist. The pair then
+refuses to shard a model the peer does not have, and no command fixed it.
+
+Two mechanisms, because neither covers everything:
+
+* **pull** re-fetches by repo id on the peer. Only works for entries whose repo
+  the registry recorded; a symlinked or hand-copied model has none.
+* **mirror** rsyncs the bytes over Thunderbolt. Covers every layout including
+  symlinks (dereferenced), at the cost of moving the weights.
+
+Direction is one-way, so deleting here does not delete there. `prune` closes that:
+`rm` records a tombstone, and `prune` deletes the peer's copies of exactly those
+names. It is deliberately not "everything the peer has that this Mac lacks" -- a
+peer directory may have been pulled there directly or copied by hand, and a
+one-way mirror must never be able to destroy the only copy of a model.
+
+Packed LookAtMyQuant checkpoints are never mirrored: they have no shard path, so
+a copy on the peer would be bytes that can never participate in a ring.
+"""
+
+from __future__ import annotations
+
+import shlex
+import sys
+
+from .config import CLUSTER_DEFAULT, model_dir
+from .registry import load_registry
+from .shell import Shell, log
+from .store import read_json, update_json
+
+#: Names that are not servable models and must never be synced.
+def _skippable(name: str) -> bool:
+    """Drafters and packed checkpoints: nothing the peer can join a ring with."""
+    from . import packed
+
+    return name.endswith("-drafter") or packed.is_packed(model_dir(name))
+
+
+def local_models() -> list[str]:
+    """Model directories this Mac has, minus what the peer could not use."""
+    from .registry import _is_drafter
+
+    root = model_dir("")
+    try:
+        entries = sorted(p.name for p in root.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    return [n for n in entries if not _skippable(n) and not _is_drafter(root / n)]
+
+
+def peer_models(shell: Shell) -> dict[str, int]:
+    """Model directory name -> bytes on the peer, or empty when unreachable.
+
+    Bytes, not just names: an rsync killed partway, or a pull that died, leaves a
+    directory that exists and is short. A name-only check called a 15 GiB
+    fragment of a 18 GiB model "present" and then reported nothing to sync.
+    """
+    res = shell.remote(
+        f'for d in {shlex.quote(str(model_dir("")))}/*/; do '
+        f'[ -d "$d" ] && printf "%s %s\\n" "$(basename "$d")" "$(du -sk "$d" | cut -f1)"; '
+        f'done 2>/dev/null',
+        timeout=120,
+    )
+    if res.returncode != 0:
+        return {}
+    found: dict[str, int] = {}
+    for line in (res.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            found[parts[0]] = int(parts[1]) * 1024
+    return found
+
+
+def local_bytes(name: str) -> int:
+    """On-disk bytes of one model here, following a symlinked model dir."""
+    root = model_dir(name)
+    try:
+        real = root.resolve() if root.is_symlink() else root
+    except OSError:
+        return 0
+    total = 0
+    try:
+        for f in real.rglob("*"):
+            if f.is_file():
+                total += f.stat().st_size
+    except OSError:
+        return 0
+    return total
+
+
+#: A peer copy this much smaller than the local one is incomplete, not merely
+#: different: filesystem block sizes differ between APFS volumes by a few KiB.
+INCOMPLETE_SLACK_BYTES = 64 * 1024 * 1024
+
+
+def missing_on_peer(shell: Shell) -> list[str]:
+    """Local models the peer lacks, or has only partially. Empty if unreachable."""
+    present = peer_models(shell)
+    if not present:
+        # An empty listing is indistinguishable from a broken link here, and
+        # syncing everything because ssh failed would move terabytes.
+        return []
+    short: list[str] = []
+    for name in local_models():
+        have = present.get(name)
+        if have is None:
+            short.append(name)
+            continue
+        want = local_bytes(name)
+        if want and have < want - INCOMPLETE_SLACK_BYTES:
+            log(f"{name}: peer copy is {have / 2**30:.1f} GiB of "
+                f"{want / 2**30:.1f} GiB — incomplete")
+            short.append(name)
+    return short
+
+
+def peer_free_bytes(shell: Shell) -> int:
+    """Free bytes on the peer's models volume, or 0 when unmeasurable."""
+    res = shell.remote(
+        f'df -k {shlex.quote(str(model_dir("")))} | tail -1 | awk \'{{print $4}}\'',
+        timeout=60,
+    )
+    try:
+        return int((res.stdout or "").strip()) * 1024
+    except ValueError:
+        return 0
+
+
+def pull_to_peer(names: list[str], shell: Shell) -> int:
+    """Re-download registered repos on the peer. Returns how many succeeded."""
+    models = load_registry()
+    done = 0
+    for name in names:
+        entry = models.get(name)
+        if entry is None or not entry.repo:
+            log(f"{name}: no repo id recorded, cannot pull — use sync:mirror")
+            continue
+        from .cli import _pull_peer  # the peer-side downloader, one definition
+        from .models import PullPlan
+
+        plan = PullPlan(
+            repo=entry.repo, name=entry.name, revision=entry.revision,
+            total_bytes=0, free_bytes=0,
+        )
+        log(f"{name}: pulling {entry.repo} on the peer")
+        if _pull_peer(plan):
+            done += 1
+        else:
+            log(f"{name}: peer pull failed — use sync:mirror")
+    return done
+
+
+def record_removed(name: str) -> None:
+    """Remember that this Mac deliberately deleted `name`.
+
+    Called by `rm` after the local delete succeeds. This is the only evidence that
+    a directory on the peer *should* go: without it, a peer directory this Mac does
+    not have is indistinguishable from one pulled there directly or copied by hand,
+    and deleting those would let a one-way mirror destroy the only copy.
+    """
+    from .config import REMOVED
+
+    def add(current):
+        names = {n for n in (current or []) if isinstance(n, str)}
+        names.add(name)
+        return sorted(names)
+
+    REMOVED.parent.mkdir(parents=True, exist_ok=True)
+    update_json(REMOVED, add, default=[])
+
+
+def removed_names() -> list[str]:
+    """Models this Mac has deleted and the peer may still hold."""
+    from .config import REMOVED
+
+    raw = read_json(REMOVED, [])
+    return [n for n in raw if isinstance(n, str)] if isinstance(raw, list) else []
+
+
+def forget_removed(name: str) -> None:
+    """Drop a tombstone once the peer no longer holds the model."""
+    from .config import REMOVED
+
+    def drop(current):
+        return [n for n in (current or []) if isinstance(n, str) and n != name]
+
+    REMOVED.parent.mkdir(parents=True, exist_ok=True)
+    update_json(REMOVED, drop, default=[])
+
+
+def pending_prunes(shell: Shell) -> list[str]:
+    """Tombstoned models the peer still has. Empty when the link is down.
+
+    An unreachable peer yields nothing on purpose: an empty listing cannot be told
+    apart from a failed ssh, and acting on that would report every tombstone as
+    already-cleaned or, worse, delete blindly.
+    """
+    present = peer_models(shell)
+    if not present:
+        return []
+    return [n for n in removed_names() if n in present]
+
+
+def prune_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
+    """Delete the peer's copies of models this Mac deliberately removed."""
+    from . import pair
+
+    if any(pair.live_ranks(CLUSTER_DEFAULT, shell=shell)):
+        log("refusing to prune while a model is serving: mlxshard stop")
+        return 0
+
+    done = 0
+    for name in names:
+        if dry_run:
+            log(f"{name}: would delete from peer")
+            done += 1
+            continue
+        res = shell.remote(f"rm -rf {shlex.quote(str(model_dir(name)))}", timeout=600)
+        if res.returncode != 0:
+            log(f"{name}: delete failed: {(res.stderr or '')[-200:]}")
+            continue
+        # Only forget the tombstone once the bytes are actually gone here.
+        if name not in peer_models(shell):
+            forget_removed(name)
+        log(f"{name}: deleted from peer")
+        done += 1
+    return done
+
+
+def mirror_to_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
+    """rsync model directories to the peer, dereferencing symlinks.
+
+    `--ignore-existing` rather than a checksum pass: weights are immutable once
+    published, so a file already there is the right bytes. That makes a repeat
+    run cheap — it only moves what is genuinely absent, which is also how a
+    half-finished mirror from an interrupted run gets completed.
+    """
+    from .models import DISK_HEADROOM_BYTES
+
+    free = peer_free_bytes(shell)
+    need = sum(local_bytes(n) for n in names)
+    if free and need + DISK_HEADROOM_BYTES > free:
+        log(f"refusing: {need / 2**30:.1f} GiB to send plus "
+            f"{DISK_HEADROOM_BYTES / 2**30:.0f} GiB headroom, peer has "
+            f"{free / 2**30:.1f} GiB free")
+        return 0
+
+    done = 0
+    for name in names:
+        source = model_dir(name)
+        target = f"{shell.cluster.peer}:{model_dir(name)}/"
+        argv = [
+            # No `--info=progress2`: it does not exist in openrsync, which is what
+            # `/usr/bin/rsync` is on macOS 15+, so `sync mirror` exited 1 before
+            # transferring anything on a stock Mac. Progress would be invisible
+            # here regardless — `shell.local` captures the child's output.
+            "rsync", "-aL", "--ignore-existing",
+            "-e", "ssh -o BatchMode=yes",
+        ]
+        if dry_run:
+            argv.append("--dry-run")
+        argv += [f"{source}/", target]
+        log(f"{name}: {'would mirror' if dry_run else 'mirroring'} "
+            f"{source.resolve()} -> peer")
+        res = shell.local(argv, timeout=7200)
+        if res.returncode != 0:
+            log(f"{name}: rsync failed: {(res.stderr or '')[-200:]}")
+            continue
+        done += 1
+    return done
+
+
+def audit(shell: Shell) -> list[tuple[str, int, str]]:
+    """Every mirrored model, with the gate evidence for it: (name, bytes, verdict).
+
+    `sync` compares presence, which answers "will the peer refuse to shard?" but
+    not "are these bytes worth their disk?". A mirrored model that was never gated
+    may not load, generate, hold context, or fit that machine's memory -- it is
+    storage paid for on faith.
+
+    The verdict is one of:
+      * `verified`     -- every gate this kind declares passes;
+      * `failed: a, b` -- gated, and these do not;
+      * `never gated`  -- no gate was ever recorded, so nothing is known.
+    """
+    from .kinds import gates_for
+
+    present = peer_models(shell)
+    registry = load_registry()
+    rows: list[tuple[str, int, str]] = []
+    for name in sorted(present):
+        entry = registry.get(name)
+        if entry is None:
+            # On the peer and unknown here: either pulled there directly or a
+            # registry entry lost. Say so rather than calling it unverified.
+            rows.append((name, present[name], "not in registry"))
+            continue
+        if entry.verified:
+            verdict = "verified"
+        elif not entry.gates:
+            verdict = "never gated"
+        else:
+            missing = [g for g in gates_for(entry.kind) if g not in entry.gates]
+            bad = [g for g in entry.failed_gates() if entry.gates.get(g)]
+            parts = []
+            if bad:
+                parts.append(f"failed: {', '.join(bad)}")
+            if missing:
+                parts.append(f"not run: {', '.join(missing)}")
+            verdict = "; ".join(parts) or "never gated"
+        rows.append((name, present[name], verdict))
+    return rows
+
+
+def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
+             dry_run: bool = False) -> int:
+    """Copy this Mac's models to the peer, or report what the peer lacks.
+
+    `pull` re-downloads on the peer from its repo id; `mirror` rsyncs the bytes.
+    `pull` needs a repo id, so a model with none falls back to mirroring.
+    """
+    shell = Shell(CLUSTER_DEFAULT)
+    if not CLUSTER_DEFAULT.peer_configured:
+        print("no peer configured — nothing to sync. Set MLX_PEER to a second "
+              "Mac's ssh target to mirror or prune weights there.")
+        return 0
+
+    present = peer_models(shell)
+    if not present:
+        log(f"peer {CLUSTER_DEFAULT.peer} unreachable — check ssh "
+            f"(ssh -o BatchMode=yes {CLUSTER_DEFAULT.peer} true)")
+        return 1
+
+    if action == "prune":
+        # Undoes a mirror for models deleted here. Tombstone-driven: only names
+        # `rm` recorded are candidates, so a directory the peer got some other way
+        # is never touched.
+        names = list(models) or pending_prunes(shell)
+        if not names:
+            print("peer has no copies left to prune")
+            return 0
+        for name in names:
+            print(f"  {name}: delete from peer")
+        ok = prune_peer(names, shell, dry_run=dry_run)
+        print(f"{'dry run' if dry_run else 'done'}: {ok}/{len(names)}")
+        return 0 if ok == len(names) else 1
+
+    if action == "audit":
+        # Before the `names` computation below: audit reports on what the PEER
+        # holds, whether or not this Mac has anything left to send it. Placed after
+        # that guard it would be unreachable whenever the peer was fully in sync.
+        rows = audit(shell)
+        if not rows:
+            print("peer holds no models")
+            return 0
+        from .formatting import filled, human_size
+
+        rows.sort(key=lambda r: -r[1])
+        print(filled(("MODEL", "SIZE", "EVIDENCE"),
+                     [(name, human_size(size), verdict)
+                      for name, size, verdict in rows]))
+        ungated = [r for r in rows if r[2] != "verified"]
+        if ungated:
+            wasted = sum(r[1] for r in ungated)
+            print(f"\n{len(ungated)} of {len(rows)} models have no passing gate — "
+                  f"{human_size(wasted)} with nothing proving it runs")
+        return 0
+
+    names = list(models) or missing_on_peer(shell)
+    if not names:
+        # Still worth saying when the peer holds something deleted here, because
+        # otherwise the only way to discover it is to read the peer's disk.
+        stale = pending_prunes(shell)
+        if stale:
+            print("peer already has every model this Mac can share")
+            print(f"but still holds {len(stale)} deleted here — "
+                  f"run: mlxshard sync --action prune")
+            return 0
+        print("peer already has every model this Mac can share")
+        return 0
+
+    if action == "status":
+        for name in names:
+            repo = (load_registry().get(name) or type("E", (), {"repo": ""})()).repo
+            how = f"pull {repo}" if repo else "mirror (no repo id)"
+            print(f"  {name}: {how}")
+        return 0
+
+    if action == "pull":
+        ok = pull_to_peer(names, shell)
+    else:
+        ok = mirror_to_peer(names, shell, dry_run=dry_run)
+    print(f"{'dry run' if dry_run else 'done'}: {ok}/{len(names)}")
+    return 0 if ok == len(names) else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for `python -m mlxshard.sync`; delegates to the shared App."""
+    from .cli import main as cli_main
+
+    return cli_main(["sync"] + list(sys.argv[1:] if argv is None else argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
