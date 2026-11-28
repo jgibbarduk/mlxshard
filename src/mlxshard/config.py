@@ -88,6 +88,14 @@ PEER = os.environ.get("MLX_PEER", "").strip()
 PEER_ROOT = os.environ.get("MLX_PEER_ROOT", "~/mlx-cluster")
 
 API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
+
+#: Address the server binds. Loopback by default: the API has no authentication
+#: (`auth: none` in omp's provider), so binding 0.0.0.0 publishes an unauthenticated
+#: endpoint to the whole LAN — every machine on it can spend this pair's GPU and
+#: read its models. Opening it is a deliberate act, not a side effect:
+#:   MLX_API_HOST=0.0.0.0 mlxshard use MODEL
+#: and then clients reach it at http://<this-mac-on-the-LAN>:8420/v1.
+API_HOST = os.environ.get("MLX_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
 RING_PORT = int(os.environ.get("MLX_RING_PORT", "5555"))
 
 #: The only model id `mlx_lm.server` maps to `--model`. Any other value is

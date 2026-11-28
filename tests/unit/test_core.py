@@ -1676,3 +1676,68 @@ class TestAShardedWindowCannotExceedWhatThePairProved:
 
         single = self._budget(monkeypatch, mode="single", weights_gib=7.74)
         assert single > model_ops.SHARD_PREFILL_CEILING or single == 48_000
+
+
+class TestDoctorDoesNotMistakeTheSshHolderForAServer:
+    """A healthy sharded pair was reported as a duplicate server.
+
+    `pgrep -f SERVER_PATTERN` matches the whole command line, and the ssh child
+    that holds rank 1 open carries the remote command it is running — so it
+    matches `mlx_lm.server` while being `ssh`. Every `doctor` on a working pair
+    then printed "2 model servers running — a single-Mac setup expects one" and
+    advised `mlxshard stop`, which would have taken the pair down.
+    """
+
+    def test_the_ssh_holder_is_not_counted(self, monkeypatch):
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli, "_server_pids", lambda: ["100", "200"])
+        pids = {"100": "/venv/bin/python -m mlx_lm.server --model m",
+                "200": "ssh -o BatchMode=yes peer@host export PATH=...; exec "
+                       "/venv/bin/python -m mlx_lm.server --model m"}
+        monkeypatch.setattr(cli, "_is_server_process",
+                            lambda pid: pids[pid].split()[0] != "ssh")
+
+        # One real server plus its ssh holder is a healthy pair, not a duplicate.
+        assert cli._check_duplicate_servers() == 0
+
+    def test_two_real_servers_still_report(self, monkeypatch, capsys):
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli, "_server_pids", lambda: ["100", "200"])
+        monkeypatch.setattr(cli, "_is_server_process", lambda pid: True)
+
+        assert cli._check_duplicate_servers() == 1
+        assert "2 model servers" in capsys.readouterr().out
+
+
+class TestExposingTheApiIsDeliberate:
+    """The API has no auth, so binding the LAN must be a choice, not a default."""
+
+    def test_the_default_is_loopback(self, monkeypatch):
+        import importlib
+
+        from mlxshard import config as cfg
+
+        monkeypatch.delenv("MLX_API_HOST", raising=False)
+        assert importlib.reload(cfg).API_HOST == "127.0.0.1"
+
+    def test_an_explicit_host_is_honoured(self, monkeypatch):
+        import importlib
+
+        from mlxshard import config as cfg
+
+        monkeypatch.setenv("MLX_API_HOST", "0.0.0.0")
+        assert importlib.reload(cfg).API_HOST == "0.0.0.0"
+        monkeypatch.delenv("MLX_API_HOST", raising=False)
+        importlib.reload(cfg)  # leave the module as the rest of the suite expects
+
+    def test_an_empty_value_falls_back_to_loopback(self, monkeypatch):
+        import importlib
+
+        from mlxshard import config as cfg
+
+        monkeypatch.setenv("MLX_API_HOST", "   ")
+        assert importlib.reload(cfg).API_HOST == "127.0.0.1"
+        monkeypatch.delenv("MLX_API_HOST", raising=False)
+        importlib.reload(cfg)

@@ -25,7 +25,8 @@ import os
 from pathlib import Path
 
 from .config import (
-    CLUSTER_DEFAULT, LAMQ_CONTEXT, LAMQ_PY, PACKED_FORMAT_PREFIX, Cluster,
+    API_HOST, CLUSTER_DEFAULT, LAMQ_CONTEXT, LAMQ_PY, PACKED_FORMAT_PREFIX,
+    Cluster,
 )
 
 #: Weights a packed checkpoint stores outside `.npz`.
@@ -77,7 +78,7 @@ def serve_argv(cluster: Cluster = CLUSTER_DEFAULT, model_path: str = "",
     """
     argv = [
         str(LAMQ_PY), "-m", "runtime_mlx", "serve", model_path,
-        "--host", "127.0.0.1",
+        "--host", API_HOST,
         "--port", str(port or cluster.api_port),
         "--context", str(LAMQ_CONTEXT),
         "--max-tokens", "8192",

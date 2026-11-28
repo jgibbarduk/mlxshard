@@ -34,6 +34,7 @@ from pathlib import Path
 
 from . import api
 from .config import (
+    API_HOST,
     LAMQ_PY,
     ModePolicy,
     Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
@@ -515,7 +516,7 @@ def rank0_command(cluster: Cluster, model_path: str, *, mode: str = "single") ->
     argv = [
         str(cluster.venv_py), "-m", "mlx_lm.server",
         "--model", model_path,
-        "--host", "127.0.0.1",
+        "--host", API_HOST,
         "--port", str(cluster.api_port),
         "--max-tokens", MAX_TOKENS,
         "--prompt-cache-size", PROMPT_CACHE_ENTRIES,

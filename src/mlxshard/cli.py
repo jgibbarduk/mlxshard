@@ -879,14 +879,50 @@ def _report_serving_flags() -> int:
 
 
 def _check_duplicate_servers() -> int:
-    """Extra servers hold memory and answer on stale code."""
-    serving = pgrep_count(SERVER_PATTERN)
-    if serving <= 1:
+    """Extra servers hold memory and answer on stale code.
+
+    Counts real server processes, not everything that mentions one. `pgrep -f
+    SERVER_PATTERN` matched the ssh child that holds rank 1 open, because its
+    command line contains the remote command it is running — so a healthy sharded
+    pair counted as two servers on this Mac and every `doctor` reported a
+    duplicate that did not exist. `mlxshard ps` never agreed with it, and the
+    printed fix (`mlxshard stop`) would have taken down a working pair.
+
+    A sharded pair legitimately runs one server HERE; rank 1 is the peer's.
+    """
+    serving = [pid for pid in _server_pids() if _is_server_process(pid)]
+    if len(serving) <= 1:
         return 0
-    print(f"servers: {serving} model servers running — a single-Mac setup "
+    print(f"servers: {len(serving)} model servers running — a single-Mac setup "
           f"expects one; extras hold memory and answer on stale code")
     print("  fix: mlxshard stop")
     return 1
+
+
+def _server_pids() -> list[str]:
+    """Pids whose command line matches SERVER_PATTERN, including the ssh holders."""
+    import subprocess
+
+    out = subprocess.run(["pgrep", "-f", SERVER_PATTERN],
+                         capture_output=True, text=True, check=False).stdout
+    return [line for line in out.splitlines() if line.strip()]
+
+
+def _is_server_process(pid: str) -> bool:
+    """Whether `pid` is the server itself rather than a shell carrying its name.
+
+    `pgrep -f` matches the whole command line, and the ssh child that holds rank 1
+    open carries the remote command it runs — so it matches `mlx_lm.server` while
+    being `ssh`. Its argv[0] is what tells them apart.
+    """
+    import subprocess
+
+    out = subprocess.run(["ps", "-o", "args=", "-p", pid],
+                         capture_output=True, text=True, check=False).stdout
+    argv = out.split()
+    if not argv:
+        return False
+    return not Path(argv[0]).name.startswith("ssh")
 
 
 def _report_ring_port() -> int:
