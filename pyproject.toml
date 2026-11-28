@@ -1,7 +1,7 @@
 [project]
 name = "mlxshard"
 version = "0.1.0"
-description = "Run one MLX model on this Mac, or pipeline-sharded across two, and point coding agents at it"
+description = "Run one MLX model on your Mac, or pipeline-sharded across two, and point coding agents at it"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

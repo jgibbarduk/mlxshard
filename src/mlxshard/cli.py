@@ -1021,7 +1021,7 @@ def _dir_bytes(path: Path) -> int:
 
 app = App(
     name="mlxshard",
-    help="Run one MLX model on this Mac, or pipeline-sharded across two.",
+    help="Run one MLX model on your Mac, or pipeline-sharded across two.",
     # `return_value` keeps main() a plain function returning an int, which is what
     # [project.scripts] and the existing tests expect. The default would sys.exit.
     result_action="return_value",

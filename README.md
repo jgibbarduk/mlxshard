@@ -1,31 +1,12 @@
-# mlxshard: one MLX model on this Mac, or across two
+# mlxshard: one MLX model on your Mac, or across two
 
-![Two Macs joined by a Thunderbolt link, one model held in memory](docs/assets/hero.jpg)
+![mlxshard: two Macs linked by a glowing cable under a slab of held model weights](docs/assets/hero.jpg)
 
 A local model server with a small command surface, for coding agents.
 
-```mermaid
-flowchart TB
-    subgraph workflow["getting a model running"]
-        direction LR
-        pull["mlxshard pull<br/>download weights"] --> test["mlxshard test<br/>five gates"] --> use["mlxshard use<br/>serve + point agent"]
-    end
-
-    subgraph here["this Mac"]
-        direction TB
-        sup["supervisor<br/>:8420"]
-        r0["mlx_lm.server<br/>rank 0 · :8421"]
-        sup -->|"start on first use"| r0
-    end
-
-    subgraph theirs["peer Mac, only when sharding"]
-        r1["mlx_lm.server<br/>rank 1"]
-    end
-
-    agent["coding agent"]
-    agent -->|HTTP| sup
-    r0 <-->|"Thunderbolt ring"| r1
-```
+![Topology: a coding agent talks HTTP to the supervisor on :8420, which starts
+mlx_lm.server rank 0 on :8421; rank 1 on a peer Mac joins over the Thunderbolt ring
+only when a model is too large for one Mac](docs/assets/topology.svg)
 
 The supervisor owns the port your agent talks to, starts the real server on
 first use, and unloads it after five idle minutes. Rank 1 exists only when a
