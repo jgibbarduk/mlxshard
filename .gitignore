@@ -80,3 +80,8 @@ docs/benchmarks/history.db
 # once. Nothing legitimate is ever named $HOME.
 $HOME/
 sources/
+
+# direnv: the peer's address is machine-local, not a project fact. Committing it
+# would pin one pair's link-local IP (and an IP that moves when the cable does)
+# into everyone else's checkout.
+.envrc

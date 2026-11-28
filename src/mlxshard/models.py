@@ -56,6 +56,26 @@ KV_BYTES_PER_TOKEN_4BIT = 30 * 1024
 #: asks for the last byte of headroom fails on a machine that is otherwise fine.
 ACTIVATION_RESERVE_BYTES = 1_073_741_824
 
+#: Largest prompt that prefilled 3 times out of 3 on this pair.
+#:
+#: The peer is the 16 GiB half (11.84 GiB of Metal working set against this Mac's
+#: 17.76) and holds most of the layers, so IT is the rank that runs out, and
+#: `context_budget`'s local headroom arithmetic cannot see that.
+#:
+#: Measured with append-mode logs so every crash left a traceback. Every failure is
+#: `[METAL] Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)` on
+#: rank 1, at `mx.eval` of the prompt cache:
+#:
+#:   25,031 OK   32,033 OK (3/3, swap 0.51-0.60)   33,033 OK   34,030 OK
+#:   37,033 OK (once, not reproducible)           36,027 OOM x2 at 30,208
+#:   37,026 OOM at 32,512                          40,028 OOM at 20,224
+#:
+#: Swap is NOT the bound: the 36k deaths happened at 51% swap. It only widens the
+#: spread (32k failed twice at 67% and passed 3/3 at 51-60%). 32,000 is the largest
+#: size with a clean 3/3, which is why the cap is that and not the 48,000 the
+#: arithmetic claims.
+SHARD_PREFILL_CEILING = 32_000
+
 #: Fraction of the Metal working set a KV cache may occupy. The rest is weights,
 #: activations and the OS.
 KV_BUDGET_FRACTION = 0.35
@@ -611,9 +631,22 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
         4: KV_BYTES_PER_TOKEN_4BIT,
         8: KV_BYTES_PER_TOKEN,
     }.get(bits or 8, KV_BYTES_PER_TOKEN)
+
     headroom = max(0, working_set - weights - ACTIVATION_RESERVE_BYTES)
     affordable = int(headroom / per_token)
     budget = min(CONTEXT_TARGET_TOKENS, window, affordable)
+
+    if mode in ("shard", pair.SERVE_PIPELINE, pair.SERVE_TENSOR):
+        # The arithmetic above describes this Mac. On a sharded load the peer is a
+        # 16 GiB machine (11.84 GiB of Metal working set against this one's 17.76)
+        # holding most of the layers, and it is the rank that dies. Measured with
+        # logging that survives the crash: a 40,028-token prompt killed rank 1 with
+        #   [METAL] Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)
+        # at 20,224 tokens of prefill, while 37,033 had completed minutes earlier on
+        # the same pair. The local figure cannot see that, so cap at the last
+        # window actually proven here rather than at what this Mac's headroom
+        # suggests.
+        budget = min(budget, SHARD_PREFILL_CEILING)
 
     if _swap_pressure() >= pair.SWAP_DANGER:
         # Not scaled by how far over the line the machine is: a prefill that dies

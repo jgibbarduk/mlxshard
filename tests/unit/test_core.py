@@ -1592,9 +1592,12 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         return model_ops.context_budget("m", mode=mode, bits=bits)
 
     def test_a_loaded_machine_is_not_told_the_full_window(self, monkeypatch):
+        # The ceiling and the pressure cap both apply: an idle machine gets the
+        # proven 36,000 (not the computed 48,000, which killed the peer), and a
+        # loaded one gets half of that again.
         roomy = self._budget(monkeypatch, swap=0.10)
         loaded = self._budget(monkeypatch, swap=0.92)
-        assert roomy == 48_000
+        assert roomy == 32_000
         assert loaded == 24_000, "pressure must halve the advertised window"
 
     def test_pressure_still_respects_a_model_that_cannot_hold_even_half(self, monkeypatch):
@@ -1634,3 +1637,42 @@ class TestACrashSurvivesTheNextRestart:
 
         cmd = pair.rank1_command(Cluster(), "/tmp/model", mode="shard")
         assert "PYTHONUNBUFFERED=1" in cmd
+
+
+class TestAShardedWindowCannotExceedWhatThePairProved:
+    """The computed window said 48,000; the pair dies at 40,028.
+
+    Measured with append-mode logs that survived the crash: 37,033 tokens
+    prefilled fine, then a 40,028-token prompt killed rank 1 with
+    `[METAL] Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)`
+    at 20,224 tokens of prefill. The peer is the 16 GiB half; `context_budget`
+    computes headroom from THIS Mac's working set and cannot see that, so the
+    computed figure is capped at what has actually been proven.
+    """
+
+    def _budget(self, monkeypatch, *, mode, swap=0.0, ws_gib=17.76, weights_gib=9.68):
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
+        monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(ws_gib * 2**30))
+        monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(weights_gib * 2**30))
+        monkeypatch.setattr(model_ops, "_swap_pressure", lambda: swap)
+        return model_ops.context_budget("m", mode=mode)
+
+    def test_a_sharded_window_is_capped_at_the_proven_figure(self, monkeypatch):
+        from mlxshard import models as model_ops
+
+        assert self._budget(monkeypatch, mode="shard") == model_ops.SHARD_PREFILL_CEILING
+        assert model_ops.SHARD_PREFILL_CEILING < 48_000, "the figure that killed the peer"
+
+    def test_the_cap_does_not_raise_a_smaller_computed_window(self, monkeypatch):
+        """A model whose own headroom is tighter keeps its tighter answer."""
+        small = self._budget(monkeypatch, mode="shard", weights_gib=16.5)
+        assert small < 32_000
+
+    def test_single_mac_is_not_capped(self, monkeypatch):
+        """The cap is about the peer dying, so it must not touch single-Mac serving."""
+        from mlxshard import models as model_ops
+
+        single = self._budget(monkeypatch, mode="single", weights_gib=7.74)
+        assert single > model_ops.SHARD_PREFILL_CEILING or single == 48_000
