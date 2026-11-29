@@ -232,43 +232,6 @@ def render(service: Service) -> bytes:
     return plistlib.dumps(payload)
 
 
-def rank1_daemon(
-    cluster_path: Path, python: Path, model_path: str, *, hostfile: Path, source_ip: str
-) -> Service:
-    """The PEER's rank 1, as a system LaunchDaemon rather than a held ssh child.
-
-    Deliberately NOT a LaunchAgent: Apple's TN3179 exempts launchd *daemons*
-    (system domain) and ssh children from Local Network Privacy, and explicitly
-    EXCLUDES launchd agents. A `gui/$UID` agent reproduces the NECP denial --
-    measured on this pair as TCP stuck in SYN_SENT until MLX gave up with
-    `[ring] Couldn't connect (error: 60)`.
-
-    `plist` points into `/Library/LaunchDaemons`, so installing it needs root.
-    `program` is `pair.rank1_flags`, the same argv the ssh path uses, so the two
-    launch paths cannot drift. `keep_alive` is False on purpose: rank 1 must join
-    AFTER rank 0 listens, and a crash-looping daemon racing a dead rank 0 is
-    worse than one that stays down until kickstarted.
-    """
-    from .pair import rank1_flags
-
-    label = RANK1_LABEL
-    return Service(
-        label=label,
-        plist=Path("/Library/LaunchDaemons") / f"{label}.plist",
-        log=cluster_path / "logs" / "rank1-daemon.log",
-        keep_alive=False,
-        program=[str(python), "-m", "mlx_lm.server", *rank1_flags(model_path)],
-        working_dir=cluster_path,
-        env={
-            "MLX_HOSTFILE": str(hostfile),
-            "MLX_RANK": "1",
-            "MLX_RING_SOURCE_IPS": source_ip,
-            "PYTHONUNBUFFERED": "1",
-        },
-        run_at_load=False,
-    )
-
-
 def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECONDS) -> Service:
     """The supervisor's service: start at login, do not crash-loop a model load."""
     return Service(
