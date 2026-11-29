@@ -283,6 +283,24 @@ class Shell:
         what makes the ring connect. The `Popen` is retained on the instance so
         it is not garbage collected, which would close the channel and orphan
         the peer again.
+
+        Re-measured 2026-11-29, because "session attribution" invites the
+        obvious retry: a launchd job is a real session, so it ought to work.
+        It does not, and a launchd *agent* is the wrong test of the question --
+        Apple's TN3179 exempts launchd *daemons* (system domain, root) and
+        ssh/Terminal children, and explicitly EXCLUDES launchd agents. A
+        `gui/$UID` agent running rank 1 reproduced the failure in a different
+        shape than the paragraph above predicts: no NECP kernel entry and no
+        instant EHOSTUNREACH, just the peer's TCP stuck in SYN_SENT until MLX
+        timed out (`ring Couldn't connect (error: 60)`), while `nc` to the same
+        10.99.0.1:5555 from an ssh shell on the same peer connected instantly.
+        So the denial is real, but it presents as silence rather than a refusal
+        -- which is why a timeout here is not evidence of an ordering bug.
+
+        The untested routes out are a system LaunchDaemon (needs root on the
+        peer) or the machine-wide `AllowedEthernetLocalNetworkAddresses` override
+        for 10.99.0.0/24. Neither is tried here: both need sudo on the peer, and
+        the held ssh session is one line that already works.
         """
         if not self.cluster.peer_configured:
             raise RuntimeError("no peer configured: set MLX_PEER to an ssh target to shard")

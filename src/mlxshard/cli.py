@@ -877,6 +877,85 @@ def cmd_doctor() -> int:
     return EXIT_OK if problems == 0 else EXIT_FAIL
 
 
+def cmd_install(*, dry_run: bool = False, idle: int = launchd.DEFAULT_IDLE_SECONDS) -> int:
+    """Set this Mac up end to end: serving venv, agent, autostart, then `doctor`.
+
+    A thin orchestrator, not a second implementation. Steps 2 and 3 CALL the
+    existing verbs rather than repeating their bodies, so `install` cannot drift
+    from `agent install` / `autostart install` -- including the write-then-load
+    policy those two share through `agentcli.install_result`.
+
+    The venv is the only step with no prior home. It is deliberately NOT in the
+    checkout (see config.VENV_PY) and takes minutes on a cold machine, so it is
+    skipped when the interpreter already answers. `--dry-run` reports the plan
+    and writes nothing -- which is why it cannot just call the verbs.
+    """
+    from . import agentcli, config
+
+    py = CLUSTER_DEFAULT.venv_py
+    lock = config.SRC_ROOT / "runtime-requirements.lock"
+
+    print(f"mac: {sys.platform} · cluster {config.CLUSTER}")
+
+    # 1. Serving interpreter. Existence is the test, not a version pin: the venv
+    #    is 400+ MB and rebuilding it on every `install` would make the command
+    #    unusable. A stale one is `doctor`'s business, not this step's.
+    if py.exists():
+        print(f"serving venv: {py} (present)")
+    elif dry_run:
+        print(f"would create serving venv {py} from {lock.name}")
+    else:
+        print(f"creating serving venv {py} (this takes a few minutes)")
+        if not _build_venv(py, lock):
+            log("venv build failed; fix the error above and re-run `mlxshard install`")
+            return EXIT_FAIL
+        print(f"created {py}")
+
+    if dry_run:
+        print("would install the node agent (mlxshard agent install)")
+        print(f"would install autostart, idle {idle}s (mlxshard autostart install)")
+        print("dry run: nothing written; `mlxshard doctor` would run here")
+        return EXIT_OK
+
+    # 2 and 3: the real verbs. Each already prints its own result and returns
+    # the shared install_result code, so there is nothing to re-check here.
+    for step, code in (
+        ("node agent", agentcli.cmd_agent("install")),
+        ("autostart", cmd_autostart(action="install", idle=idle)),
+    ):
+        if code != EXIT_OK:
+            log(f"{step} install failed; fix the error above and re-run `mlxshard install`")
+            return code
+
+    # 4. Verify with the command that already knows what "healthy" means.
+    print("\nverifying:")
+    return cmd_doctor()
+
+
+def _build_venv(py: Path, lock: Path) -> bool:
+    """Create the serving venv and install the pinned runtime deps.
+
+    Two subprocesses rather than one shell line, so a failure names the step.
+    `--python 3.12` is not incidental: the pinned wheels are built for it, and
+    this is the executable form of the recipe documented at config.VENV_PY.
+    """
+    import subprocess
+
+    for argv in (
+        ["uv", "venv", "--python", "3.12", str(py.parent.parent)],
+        ["uv", "pip", "install", "--python", str(py), "-r", str(lock)],
+    ):
+        try:
+            done = subprocess.run(argv)
+        except FileNotFoundError:
+            log(f"`{argv[0]}` not on PATH; install it from https://docs.astral.sh/uv/")
+            return False
+        if done.returncode != 0:
+            log(f"failed: {' '.join(argv)}")
+            return False
+    return True
+
+
 def _check_leaks() -> int:
     """Leaked servers hold the port a fresh start needs."""
     leaks = pair.find_leaks(CLUSTER_DEFAULT, shell=Shell())
@@ -1336,6 +1415,23 @@ def _editors(action: Literal["status", "zed"] = "status") -> int:
 def _doctor() -> int:
     """Report leaked servers, swap pressure, port state and autostart."""
     return cmd_doctor()
+
+
+@app.command(name="install")
+def _install(
+    dry_run: bool = False,
+    idle: int = launchd.DEFAULT_IDLE_SECONDS,
+) -> int:
+    """Set this Mac up end to end, then verify with `doctor`.
+
+    Parameters
+    ----------
+    dry_run
+        Report what would be created without writing anything.
+    idle
+        Seconds without a request before the boot-time supervisor unloads.
+    """
+    return cmd_install(dry_run=dry_run, idle=idle)
 
 
 @app.command(name="agent")
