@@ -18,15 +18,23 @@ from mlxshard import packed, pair
 from mlxshard.config import SERVER_PATTERN
 
 
-def write_packed(path: Path, *, fmt: str = "inkling2-packed-v1-sqyfr",
-                 npz_bytes: int = 1000, steering_bytes: int = 100) -> Path:
+def write_packed(
+    path: Path,
+    *,
+    fmt: str = "inkling2-packed-v1-sqyfr",
+    npz_bytes: int = 1000,
+    steering_bytes: int = 100,
+) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     (path / "manifest.json").write_text(json.dumps({"format": fmt}))
-    (path / "config.json").write_text(json.dumps({
-        "model_type": "inkling2_loop",
-        "text_config": {"model_type": "inkling2_loop_text",
-                        "model_max_length": 1048576},
-    }))
+    (path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "inkling2_loop",
+                "text_config": {"model_type": "inkling2_loop_text", "model_max_length": 1048576},
+            }
+        )
+    )
     (path / "layer_00_packed.npz").write_bytes(b"x" * npz_bytes)
     (path / "steering.safetensors").write_bytes(b"x" * steering_bytes)
     return path
@@ -73,10 +81,14 @@ class TestTheDrafterIsFoundBesideTheModel:
         model = write_packed(tmp_path / "Model-12.8GB")
         drafter = tmp_path / "Model-12.8GB-drafter"
         drafter.mkdir()
-        (drafter / "manifest.json").write_text(json.dumps({
-            "format": "inkling2-dspark-4bit-v1",
-            "weights": "mtp_4bit.safetensors",
-        }))
+        (drafter / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "format": "inkling2-dspark-4bit-v1",
+                    "weights": "mtp_4bit.safetensors",
+                }
+            )
+        )
         (drafter / "mtp_4bit.safetensors").write_bytes(b"x" * 10)
         assert packed.drafter_for(model) == str(drafter)
 
@@ -84,10 +96,14 @@ class TestTheDrafterIsFoundBesideTheModel:
         model = write_packed(tmp_path / "m")
         nested = model / "drafter"
         nested.mkdir()
-        (nested / "manifest.json").write_text(json.dumps({
-            "format": "inkling2-dspark-4bit-v1",
-            "weights": "mtp_4bit.safetensors",
-        }))
+        (nested / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "format": "inkling2-dspark-4bit-v1",
+                    "weights": "mtp_4bit.safetensors",
+                }
+            )
+        )
         (nested / "mtp_4bit.safetensors").write_bytes(b"x" * 10)
         assert packed.drafter_for(model) == str(nested)
 
@@ -98,10 +114,14 @@ class TestTheDrafterIsFoundBesideTheModel:
         real = write_packed(tmp_path / "store" / "Model-12.8GB")
         drafter = tmp_path / "store" / "Model-drafter"
         drafter.mkdir()
-        (drafter / "manifest.json").write_text(json.dumps({
-            "format": "inkling2-dspark-4bit-v1",
-            "weights": "mtp_4bit.safetensors",
-        }))
+        (drafter / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "format": "inkling2-dspark-4bit-v1",
+                    "weights": "mtp_4bit.safetensors",
+                }
+            )
+        )
         (drafter / "mtp_4bit.safetensors").write_bytes(b"x" * 10)
 
         link = tmp_path / "models" / "Model-12.8GB"
@@ -149,7 +169,9 @@ class TestServingUsesThePackedRuntime:
 
 
 class TestTheContextWindowIsTheServedOne:
-    def test_a_packed_model_reports_the_enforced_window_not_the_trained_one(self, tmp_path, monkeypatch):
+    def test_a_packed_model_reports_the_enforced_window_not_the_trained_one(
+        self, tmp_path, monkeypatch
+    ):
         """Its config declares 1,048,576 tokens; the server refuses past 32k.
         Advertising the trained window makes clients plan rejected turns."""
         assert packed.context_window() == 32768
@@ -161,10 +183,8 @@ class TestStopReachesThePackedServer:
         """The console script's argv starts with `.../bin/lamq`, the module form
         with `-m runtime_mlx`. Matching one left a live server on the port."""
         pattern = re.compile(SERVER_PATTERN)
-        assert pattern.search(
-            "/venv/bin/python /venv/bin/lamq serve /models/m --port 8420")
-        assert pattern.search(
-            "/venv/bin/python -m runtime_mlx serve /models/m --port 8420")
+        assert pattern.search("/venv/bin/python /venv/bin/lamq serve /models/m --port 8420")
+        assert pattern.search("/venv/bin/python -m runtime_mlx serve /models/m --port 8420")
 
     def test_a_one_shot_generate_is_not_killed(self):
         """`pkill -f` matches the whole argv, so a bare `lamq` would kill a
@@ -192,8 +212,10 @@ class TestPipelineFlagIsGated:
 
         d = _Path(tempfile.mkdtemp())
         (d / "config.json").write_text(_json.dumps({"model_type": model_type}))
-        return (pair.rank0_command(pair.CLUSTER_DEFAULT, str(d), mode=mode),
-                pair.rank1_command(pair.CLUSTER_DEFAULT, str(d), mode=mode))
+        return (
+            pair.rank0_command(pair.CLUSTER_DEFAULT, str(d), mode=mode),
+            pair.rank1_command(pair.CLUSTER_DEFAULT, str(d), mode=mode),
+        )
 
     def test_an_architecture_without_pipeline_gets_no_flag(self):
         rank0, rank1 = self._argv("qwen3")
@@ -272,8 +294,8 @@ class TestShardPreflightChecksThePeer:
         from mlxshard import pair
 
         refused = pair._shard_preflight(
-            self._cluster(), self._model(tmp_path),
-            self._shell(present=False), 0.0)
+            self._cluster(), self._model(tmp_path), self._shell(present=False), 0.0
+        )
         assert refused is not None and refused.ok is False
 
     def test_the_refusal_names_the_sync_command(self, tmp_path):
@@ -281,8 +303,8 @@ class TestShardPreflightChecksThePeer:
         from mlxshard import pair
 
         refused = pair._shard_preflight(
-            self._cluster(), self._model(tmp_path),
-            self._shell(present=False), 0.0)
+            self._cluster(), self._model(tmp_path), self._shell(present=False), 0.0
+        )
         assert "sync mirror" in refused.detail
         assert tmp_path.name in refused.detail
 
@@ -292,8 +314,8 @@ class TestShardPreflightChecksThePeer:
         # write_hostfile will fail without a real link; assert only that the peer
         # check itself did not refuse, by looking at the reason.
         refused = pair._shard_preflight(
-            self._cluster(), self._model(tmp_path),
-            self._shell(present=True), 0.0)
+            self._cluster(), self._model(tmp_path), self._shell(present=True), 0.0
+        )
         assert refused is None or "peer does not have" not in refused.detail
 
     def test_an_unanswerable_probe_does_not_refuse_the_start(self, tmp_path):
@@ -302,8 +324,7 @@ class TestShardPreflightChecksThePeer:
         from mlxshard import pair
 
         broken = self._shell(present=False, probe=None)
-        refused = pair._shard_preflight(
-            self._cluster(), self._model(tmp_path), broken, 0.0)
+        refused = pair._shard_preflight(self._cluster(), self._model(tmp_path), broken, 0.0)
         assert refused is None or "peer does not have" not in refused.detail
 
     def test_a_definite_absence_must_refuse(self, tmp_path):

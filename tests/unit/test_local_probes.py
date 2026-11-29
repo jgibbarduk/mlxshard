@@ -76,7 +76,9 @@ class TestLocalSyncProbes:
     def test_local_models_returns_name_to_bytes(self):
         out = "Qwen3-8B-4bit 1024\nGLM-4.7 2048\n"
         assert sync.local_models(FakeLocalShell(out)) == {
-            "Qwen3-8B-4bit": 1024 * 1024, "GLM-4.7": 2048 * 1024}
+            "Qwen3-8B-4bit": 1024 * 1024,
+            "GLM-4.7": 2048 * 1024,
+        }
 
     def test_local_free_bytes_converts_kib_to_bytes(self):
         assert sync.local_free_bytes(FakeLocalShell(" 500000\n")) == 500000 * 1024
@@ -89,17 +91,25 @@ class TestLocalSyncProbes:
         assert sync.local_models(object()) == {}
 
     def test_peer_models_reads_the_agent_not_ssh(self):
-        shell = type("S", (), {
-            "probe": lambda self, kind, **kw: {"one": 1024, "two": 2048},
-            "remote": lambda *a, **k: pytest.fail("read path used ssh"),
-        })()
+        shell = type(
+            "S",
+            (),
+            {
+                "probe": lambda self, kind, **kw: {"one": 1024, "two": 2048},
+                "remote": lambda *a, **k: pytest.fail("read path used ssh"),
+            },
+        )()
         assert sync.peer_models(shell) == {"one": 1024, "two": 2048}
 
     def test_peer_models_ignores_non_integer_sizes(self):
-        shell = type("S", (), {
-            "probe": lambda self, kind, **kw: {"ok": 5, "junk": "x", "flag": True},
-            "remote": lambda *a, **k: pytest.fail("read path used ssh"),
-        })()
+        shell = type(
+            "S",
+            (),
+            {
+                "probe": lambda self, kind, **kw: {"ok": 5, "junk": "x", "flag": True},
+                "remote": lambda *a, **k: pytest.fail("read path used ssh"),
+            },
+        )()
         assert sync.peer_models(shell) == {"ok": 5}
 
 
@@ -117,10 +127,14 @@ class TestWorkingSetProbe:
         assert models.local_working_set_of("/py", FakeLocalShell("")) == 0
 
     def test_peer_working_set_reads_the_agent(self):
-        shell = type("S", (), {
-            "probe": lambda self, kind, **kw: {"bytes": 12484000000},
-            "remote": lambda *a, **k: pytest.fail("read path used ssh"),
-        })()
+        shell = type(
+            "S",
+            (),
+            {
+                "probe": lambda self, kind, **kw: {"bytes": 12484000000},
+                "remote": lambda *a, **k: pytest.fail("read path used ssh"),
+            },
+        )()
         assert models.peer_working_set(shell) == 12484000000
 
     def test_peer_working_set_rejects_a_bool_size(self):
@@ -202,19 +216,15 @@ class StubTransport:
 
 class TestTransportSeam:
     def test_peer_state_uses_a_transport_answer_when_one_arrives(self):
-        shell = StubTransport({"state": {
-            "running": True, "pid": 7, "model": "/m/x"}})
-        assert pair.peer_state(shell) == {
-            "running": True, "pid": "7", "model": "/m/x"}
+        shell = StubTransport({"state": {"running": True, "pid": 7, "model": "/m/x"}})
+        assert pair.peer_state(shell) == {"running": True, "pid": "7", "model": "/m/x"}
 
     def test_a_silent_transport_reports_nothing_running(self):
         """Regression pin: `None` is a value, never an ssh fallback."""
-        assert pair.peer_state(StubTransport(None)) == {
-            "running": False, "pid": "", "model": ""}
+        assert pair.peer_state(StubTransport(None)) == {"running": False, "pid": "", "model": ""}
 
     def test_a_shell_with_no_probe_method_asks_no_ssh(self):
-        assert pair.peer_state(object()) == {
-            "running": False, "pid": "", "model": ""}
+        assert pair.peer_state(object()) == {"running": False, "pid": "", "model": ""}
 
 
 # --------------------------------------------------------------------------
@@ -250,8 +260,7 @@ class TestNoneKeepsTheOldDefaults:
 
     def test_peer_address_uses_the_transport_answer(self, monkeypatch):
         monkeypatch.setattr(pair, "_interface_address", lambda iface: "10.99.0.1")
-        shell = StubTransport({"address": {"addresses": [
-            "192.168.1.9", "10.99.0.2"]}})
+        shell = StubTransport({"address": {"addresses": ["192.168.1.9", "10.99.0.2"]}})
         assert pair._peer_address(pair.CLUSTER_DEFAULT, shell) == "10.99.0.2"
 
 
@@ -279,19 +288,26 @@ class ScriptedShell:
 class TestRealLookingOutput:
     def test_local_state_and_local_models_over_one_shell(self, monkeypatch, tmp_path):
         monkeypatch.setattr(sync, "model_dir", lambda name: tmp_path / name)
-        shell = ScriptedShell({
-            "pgrep": (0, (
-                "running=yes\npid=9137\n"
-                "model=/Users/x/mlx-cluster/models/GLM-4.7\n"
-                "INFO: loaded checkpoint\nINFO: ready\n")),
-            "du -sk": (0, (
-                "GLM-4.7 1048576\n"
-                "Qwen3-8B-4bit 524288\n")),
-        })
+        shell = ScriptedShell(
+            {
+                "pgrep": (
+                    0,
+                    (
+                        "running=yes\npid=9137\n"
+                        "model=/Users/x/mlx-cluster/models/GLM-4.7\n"
+                        "INFO: loaded checkpoint\nINFO: ready\n"
+                    ),
+                ),
+                "du -sk": (0, ("GLM-4.7 1048576\nQwen3-8B-4bit 524288\n")),
+            }
+        )
 
         state = pair.local_state(shell)
-        assert state == {"running": True, "pid": "9137",
-                         "model": "/Users/x/mlx-cluster/models/GLM-4.7"}
+        assert state == {
+            "running": True,
+            "pid": "9137",
+            "model": "/Users/x/mlx-cluster/models/GLM-4.7",
+        }
 
         listed = sync.local_models(shell)
         assert listed == {"GLM-4.7": 1 << 30, "Qwen3-8B-4bit": 512 << 20}
@@ -351,6 +367,7 @@ class TestLocalRunning:
             def local(self, cmd, *, timeout=120, stdin=None):
                 seen.append(list(cmd))
                 return subprocess.CompletedProcess(list(cmd), 0, "12\n13\n", "")
+
             #: Deliberately no `local` shell-string path to fall back through.
 
         from mlxshard.shell import local_running
@@ -416,8 +433,7 @@ class _Conn:
 
 
 def _use(monkeypatch, conn: _Conn) -> None:
-    monkeypatch.setattr(agentclient.http.client, "HTTPConnection",
-                        lambda *a, **k: conn)
+    monkeypatch.setattr(agentclient.http.client, "HTTPConnection", lambda *a, **k: conn)
 
 
 class TestAgentClient:
@@ -543,8 +559,9 @@ class TestShellProbeIsSafe:
 
     def test_no_agent_installed_is_none(self, monkeypatch):
         monkeypatch.setattr(agentclient, "installed", lambda: False)
-        monkeypatch.setattr(agentclient, "probe",
-                            lambda *a, **k: pytest.fail("must not dial the agent"))
+        monkeypatch.setattr(
+            agentclient, "probe", lambda *a, **k: pytest.fail("must not dial the agent")
+        )
         assert self._shell("peer@example.test").probe("state") is None
 
     def test_an_installed_agent_is_asked_with_the_ssh_host(self, monkeypatch):

@@ -31,15 +31,20 @@ class TestParseResultGatesOnTheReturnCode:
         assert parse_result(0, "Peak MLX memory: 5.52 GB\n") is None
 
     def test_the_payload_is_parsed(self):
-        payload = {"path": "/a.png", "width": 512, "height": 512,
-                   "seconds": 26.5, "peak_gib": 5.52}
+        payload = {"path": "/a.png", "width": 512, "height": 512, "seconds": 26.5, "peak_gib": 5.52}
         stdout = "step 8/8\n" + RESULT_PREFIX + json.dumps(payload) + "\n"
         assert parse_result(0, stdout) == payload
 
     def test_the_last_result_line_wins(self):
         """A retry or a stray earlier line must not shadow the real one."""
-        stdout = (RESULT_PREFIX + json.dumps({"path": "/stale.png"}) + "\n"
-                  + RESULT_PREFIX + json.dumps({"path": "/final.png"}) + "\n")
+        stdout = (
+            RESULT_PREFIX
+            + json.dumps({"path": "/stale.png"})
+            + "\n"
+            + RESULT_PREFIX
+            + json.dumps({"path": "/final.png"})
+            + "\n"
+        )
         assert parse_result(0, stdout)["path"] == "/final.png"
 
     def test_undecodable_payload_is_none_not_an_exception(self):
@@ -95,6 +100,7 @@ class TestWithSentinel:
         script = with_sentinel(
             "import json\nprint(RESULT_PREFIX + json.dumps({'ok': 1}), flush=True)\n"
         )
-        completed = subprocess.run([sys.executable, "-c", script],
-                                   capture_output=True, text=True, check=False)
+        completed = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, check=False
+        )
         assert parse_result(completed.returncode, completed.stdout) == {"ok": 1}

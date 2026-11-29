@@ -41,7 +41,7 @@ DEFAULT_VOICE = "nina"
 #: stderr lines carried by `SynthesisFailed`: enough for a real traceback.
 _STDERR_TAIL = 40
 
-_CHILD_BODY = r'''
+_CHILD_BODY = r"""
 import json
 import sys
 import time
@@ -84,7 +84,7 @@ def main() -> None:
 
 
 main()
-'''
+"""
 
 _CHILD = with_sentinel(_CHILD_BODY)
 
@@ -132,13 +132,18 @@ def is_tts_files(paths, blob: object = None) -> bool:
     names = {str(p) for p in paths}
     if isinstance(blob, dict) and str(blob.get("model_type") or "") == _MODEL_TYPE:
         return True
-    return ("codec.safetensors" in names
-            and any(n.startswith("frontend/") for n in names))
+    return "codec.safetensors" in names and any(n.startswith("frontend/") for n in names)
 
 
-def synthesize_argv(python: str | os.PathLike, model_path: str | os.PathLike, *,
-                    text: str, voice: str, out: str | os.PathLike,
-                    seed: int) -> list[str]:
+def synthesize_argv(
+    python: str | os.PathLike,
+    model_path: str | os.PathLike,
+    *,
+    text: str,
+    voice: str,
+    out: str | os.PathLike,
+    seed: int,
+) -> list[str]:
     """The `python -c` argv that reads one text in a fresh process.
 
     Pure, so the payload can be inspected without loading the pack.
@@ -164,11 +169,17 @@ def default_output(text: str, *, directory: str | os.PathLike) -> Path:
     return Path(directory) / f"{stem}.wav"
 
 
-def synthesize(python: str | os.PathLike, model_path: str | os.PathLike, *,
-               text: str, voice: str, out: str | os.PathLike, seed: int) -> dict:
+def synthesize(
+    python: str | os.PathLike,
+    model_path: str | os.PathLike,
+    *,
+    text: str,
+    voice: str,
+    out: str | os.PathLike,
+    seed: int,
+) -> dict:
     """Speak one text and return the child's payload."""
-    argv = synthesize_argv(python, model_path, text=text, voice=voice, out=out,
-                           seed=seed)
+    argv = synthesize_argv(python, model_path, text=text, voice=voice, out=out, seed=seed)
     completed = subprocess.run(argv, capture_output=True, text=True)
     result = parse_result(completed.returncode, completed.stdout)
     if result is None:
@@ -176,8 +187,9 @@ def synthesize(python: str | os.PathLike, model_path: str | os.PathLike, *,
     return result
 
 
-def test_gates(model_path: str | os.PathLike, python: str | os.PathLike, *,
-               directory: str | os.PathLike) -> dict[str, bool]:
+def test_gates(
+    model_path: str | os.PathLike, python: str | os.PathLike, *, directory: str | os.PathLike
+) -> dict[str, bool]:
     """Prove the runtime loads and speaks.
 
     `load` and `speech` come from ONE child on purpose: separating them would load
@@ -192,8 +204,14 @@ def test_gates(model_path: str | os.PathLike, python: str | os.PathLike, *,
     out = target / f"{Path(str(model_path)).name}.wav"
     out.unlink(missing_ok=True)
     try:
-        synthesize(python, model_path, text=kinds.GATE_SPEECH,
-                   voice=DEFAULT_VOICE, out=out, seed=kinds.GATE_SEED)
+        synthesize(
+            python,
+            model_path,
+            text=kinds.GATE_SPEECH,
+            voice=DEFAULT_VOICE,
+            out=out,
+            seed=kinds.GATE_SEED,
+        )
     except SynthesisFailed as exc:
         log(f"  speech failed: {exc}")
         return {"load": False, "speech": False}

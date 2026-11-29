@@ -11,7 +11,6 @@ therefore decides on context length, and stays configurable because the
 crossover moves with model, quantization and machine.
 """
 
-
 from mlxshard.config import ModePolicy
 
 
@@ -91,18 +90,14 @@ class TestPolicyDecides:
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
         policy = ModePolicy(by="fit", min_context_tokens=1000)
-        assert pair._serving_mode(
-            "/m", "", context_tokens=100_000, policy=policy
-        ) == "single"
+        assert pair._serving_mode("/m", "", context_tokens=100_000, policy=policy) == "single"
 
     def test_an_explicit_mode_still_wins(self, monkeypatch):
         from mlxshard import pair
 
         policy = ModePolicy(by="context", min_context_tokens=1)
-        assert pair._serving_mode("/m", "single", context_tokens=999_999,
-                                  policy=policy) == "single"
-        assert pair._serving_mode("/m", "shard", context_tokens=0,
-                                  policy=policy) == "shard"
+        assert pair._serving_mode("/m", "single", context_tokens=999_999, policy=policy) == "single"
+        assert pair._serving_mode("/m", "shard", context_tokens=0, policy=policy) == "shard"
 
 
 class TestStartUsesTheContext:
@@ -141,6 +136,5 @@ class TestStartUsesTheContext:
         model = tmp_path / "m"
         model.mkdir()
         (model / "config.json").write_text('{"model_type": "qwen3"}')
-        pair.start(cluster, str(model), shell=Shell(), ready_timeout=0.5,
-                   context_tokens=8000)
+        pair.start(cluster, str(model), shell=Shell(), ready_timeout=0.5, context_tokens=8000)
         assert "spawn1" in seen, "a long context must shard"

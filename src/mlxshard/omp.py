@@ -67,7 +67,11 @@ def _replace_provider_block(text: str, block: str) -> tuple[str, bool]:
     end = len(lines)
     for index in range(start + 1, len(lines)):
         stripped = lines[index]
-        if stripped.strip() and not stripped.startswith("        ") and not stripped.startswith("    "):
+        if (
+            stripped.strip()
+            and not stripped.startswith("        ")
+            and not stripped.startswith("    ")
+        ):
             end = index
             break
         if stripped.startswith("    ") and not stripped.startswith("        "):
@@ -79,7 +83,6 @@ def _replace_provider_block(text: str, block: str) -> tuple[str, bool]:
 # --------------------------------------------------------------------------
 # Argument parsing
 # --------------------------------------------------------------------------
-
 
 
 def omp_context_window(entry: ModelEntry, *, mode: str = "") -> int:

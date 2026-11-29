@@ -40,9 +40,7 @@ if SRC.is_dir() and str(SRC) not in sys.path:
 if SRC.is_dir():
     existing = os.environ.get("PYTHONPATH", "")
     if str(SRC) not in existing.split(os.pathsep):
-        os.environ["PYTHONPATH"] = (
-            str(SRC) if not existing else f"{SRC}{os.pathsep}{existing}"
-        )
+        os.environ["PYTHONPATH"] = str(SRC) if not existing else f"{SRC}{os.pathsep}{existing}"
 
 #: Set before mlxshard is imported, so `config.REGISTRY` is built from it.
 _REGISTRY = Path(tempfile.mkdtemp(prefix="mlxshard-tests-")) / "registry.json"

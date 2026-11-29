@@ -98,10 +98,8 @@ def no_launchctl(monkeypatch):
 
 class TestSupervisorBytesUnchanged:
     def test_rendered_supervisor_is_byte_identical(self):
-        rendered = launchd.render(
-            launchd.supervisor(Path("/repo"), Path("/python"), 300)).decode()
-        expected = _GOLDEN_SUPERVISOR.format(
-            repo="/repo", python="/python", log=launchd.LOG)
+        rendered = launchd.render(launchd.supervisor(Path("/repo"), Path("/python"), 300)).decode()
+        expected = _GOLDEN_SUPERVISOR.format(repo="/repo", python="/python", log=launchd.LOG)
         assert rendered == expected
 
     def test_supervisor_policy_is_still_keepalive_false(self):
@@ -109,8 +107,7 @@ class TestSupervisorBytesUnchanged:
 
     def test_supervisor_omits_throttle_interval(self):
         """The key was never in the supervisor plist; adding it would move bytes."""
-        payload = plistlib.loads(
-            launchd.render(launchd.supervisor(Path("/repo"), Path("/python"))))
+        payload = plistlib.loads(launchd.render(launchd.supervisor(Path("/repo"), Path("/python"))))
         assert "ThrottleInterval" not in payload
 
 
@@ -126,8 +123,7 @@ class TestAgentPlist:
 
     def test_program_is_the_agent_module(self):
         payload = plistlib.loads(launchd.render(launchd.agent(Path("/r"), Path("/p"))))
-        assert payload["ProgramArguments"] == [
-            "/p", "-m", "mlxshard.agent"]
+        assert payload["ProgramArguments"] == ["/p", "-m", "mlxshard.agent"]
 
     def test_environment_carries_only_pythonpath_never_mlx_peer(self):
         """Env wins over config.json in `peer_config()`, so an embedded peer would
@@ -143,9 +139,14 @@ class TestAgentPlist:
 
     def test_install_writes_the_plist_at_0600(self, tmp_path, no_launchctl):
         service = launchd.Service(
-            label="x", plist=tmp_path / "x.plist", log=tmp_path / "x.log",
-            keep_alive=False, program=["/p"], working_dir=tmp_path,
-            env={"PYTHONPATH": "/r"})
+            label="x",
+            plist=tmp_path / "x.plist",
+            log=tmp_path / "x.log",
+            keep_alive=False,
+            program=["/p"],
+            working_dir=tmp_path,
+            env={"PYTHONPATH": "/r"},
+        )
         installed = launchd.install(service)
         assert installed.plist == tmp_path / "x.plist"
         assert stat.S_IMODE((tmp_path / "x.plist").stat().st_mode) == 0o600
@@ -280,8 +281,7 @@ class TestStaleSweep:
         # Second run: nothing to remove, still no error.
         assert launchd.sweep_stale(launchd.LEGACY_AGENT_LABEL) is False
 
-    def test_leaves_the_current_supervisor_label_alone(self, tmp_path, monkeypatch,
-                                                      no_launchctl):
+    def test_leaves_the_current_supervisor_label_alone(self, tmp_path, monkeypatch, no_launchctl):
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
         current = tmp_path / f"{launchd.LABEL}.plist"
         current.write_bytes(b"live")
@@ -298,8 +298,7 @@ class TestStaleSweep:
         assert live.exists()
         assert no_launchctl == []
 
-    def test_refuses_any_label_it_never_created(self, tmp_path, monkeypatch,
-                                               no_launchctl):
+    def test_refuses_any_label_it_never_created(self, tmp_path, monkeypatch, no_launchctl):
         """An ALLOWLIST: a label from a caller, a typo or a file is not ours to
         delete, whether or not anyone thought to blacklist it."""
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
@@ -313,7 +312,8 @@ class TestStaleSweep:
 
 class TestInstallAgent:
     def test_install_mints_token_records_peer_and_sweeps_legacy(
-            self, tmp_path, monkeypatch, no_launchctl):
+        self, tmp_path, monkeypatch, no_launchctl
+    ):
         """The one path `agent install` takes: sweep 6f, mint the token, record
         the peer, then load the plist — each piece landing where the plan says."""
         cluster = tmp_path / "cluster"
@@ -330,14 +330,13 @@ class TestInstallAgent:
 
         assert not legacy.exists()
         assert stat.S_IMODE((cluster / "agent.token").stat().st_mode) == 0o600
-        assert json.loads((cluster / "config.json").read_text()) == {
-            "peer": "peer@10.99.0.2"}
+        assert json.loads((cluster / "config.json").read_text()) == {"peer": "peer@10.99.0.2"}
         assert installed.plist.name == f"{config.AGENT_LABEL}.plist"
         assert plistlib.loads(installed.plist.read_bytes())["KeepAlive"] == {
-            "SuccessfulExit": False}
+            "SuccessfulExit": False
+        }
 
-    def test_a_failed_bootstrap_is_reported_not_swallowed(
-            self, tmp_path, monkeypatch):
+    def test_a_failed_bootstrap_is_reported_not_swallowed(self, tmp_path, monkeypatch):
         """The plist is written either way; `loaded=False` is what stops
         `agent install` from printing "installed" with nothing running."""
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
@@ -355,8 +354,7 @@ class TestInstallAgent:
         assert installed.loaded is False
         assert "Input/output error" in installed.error
 
-    def test_a_peerless_install_creates_no_config_file(self, tmp_path, monkeypatch,
-                                                      no_launchctl):
+    def test_a_peerless_install_creates_no_config_file(self, tmp_path, monkeypatch, no_launchctl):
         """No peer and no file: `set_peer("")` must not leave a `{}` behind, nor
         rewrite one every install (the docstring now matches the behaviour)."""
         cluster = tmp_path / "cluster"
@@ -385,8 +383,8 @@ class TestSymlinkTempAttack:
         store.write_bytes_atomic(target, b"secret-token", 0o600)
 
         assert victim.read_bytes() == b"IMPORTANT DATA"  # untouched
-        assert target.read_bytes() == b"secret-token"    # written via a new name
-        assert planted.is_symlink()                       # the plant still there
+        assert target.read_bytes() == b"secret-token"  # written via a new name
+        assert planted.is_symlink()  # the plant still there
 
     def test_a_failed_write_leaves_no_temp_behind(self, tmp_path):
         """The old `finally` closed the fd but left the .tmp on an exception."""
@@ -412,8 +410,7 @@ class TestLockReentrancy:
         """The token path does check-then-write in one `_locked` section and calls
         `write_bytes_atomic` inside it; a non-reentrant flock would hang."""
         target = tmp_path / "f"
-        _run_with_timeout(
-            lambda: self._nested(target), self.TIMEOUT)
+        _run_with_timeout(lambda: self._nested(target), self.TIMEOUT)
         assert target.read_bytes() == b"x"
 
     @staticmethod
@@ -454,7 +451,7 @@ class TestLockReentrancy:
             release.set()
             worker.join(5)
         grabber.join(5)
-        assert got_b.is_set()      # released once the other thread let go
+        assert got_b.is_set()  # released once the other thread let go
 
 
 class TestTokenState:

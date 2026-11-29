@@ -37,12 +37,29 @@ from .config import (
     API_HOST,
     LAMQ_PY,
     ModePolicy,
-    Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
-    SRC_ROOT, TEMPLATE_ARGS, VENV_PY, capabilities, model_dir, model_type_of,
+    Cluster,
+    CLUSTER_DEFAULT,
+    HOME,
+    RANK0_LOG,
+    RANK1_LOG,
+    SERVER_PATTERN,
+    SRC_ROOT,
+    TEMPLATE_ARGS,
+    VENV_PY,
+    capabilities,
+    model_dir,
+    model_type_of,
 )
-from .shell import (MLX_WORKING_SET_PROBE, PROBE_BUDGETS, Shell,
-                    last_integer_line, local_running, log, run_shell_local,
-                    transport_answer)
+from .shell import (
+    MLX_WORKING_SET_PROBE,
+    PROBE_BUDGETS,
+    Shell,
+    last_integer_line,
+    local_running,
+    log,
+    run_shell_local,
+    transport_answer,
+)
 
 #: Swap in use above which a load should be expected to fail on memory pressure
 #: rather than on model size. Measured: an OOM at prefill with 93% of swap used,
@@ -155,11 +172,11 @@ def _state_command() -> str:
     return (
         f"p=$(pgrep -f {shlex.quote(SERVER_PATTERN)} | head -1); "
         'if [ -n "$p" ]; then echo "running=yes"; echo "pid=$p"; '
-        f'echo "model=$(ps -o args= -p \"$p\" | tr \" \" \"\\n\" '
-        '| grep -A1 -- \"--model\" | tail -1)"; '
+        f'echo "model=$(ps -o args= -p "$p" | tr " " "\\n" '
+        '| grep -A1 -- "--model" | tail -1)"; '
         'else echo "running=no"; fi; '
-        f'test -f {shlex.quote(RANK1_LOG)} && '
-        f'tail -n 5 {shlex.quote(RANK1_LOG)}'
+        f"test -f {shlex.quote(RANK1_LOG)} && "
+        f"tail -n 5 {shlex.quote(RANK1_LOG)}"
     )
 
 
@@ -182,8 +199,7 @@ def local_state(shell: Shell | None = None) -> dict:
     this, every probe in the package was remote-only, so code running *on* the
     peer had no way to ask about itself without ssh-ing back to rank 0.
     """
-    result = run_shell_local(shell or Shell(), _state_command(),
-                             timeout=PROBE_BUDGETS["state"])
+    result = run_shell_local(shell or Shell(), _state_command(), timeout=PROBE_BUDGETS["state"])
     return _parse_state(result.stdout or "")
 
 
@@ -219,13 +235,13 @@ def peer_kill(shell: Shell | None = None) -> bool:
         if not shell.peer_running():
             return True
         time.sleep(0.5)
-    shell.remote(f"pkill -9 -f {shlex.quote(SERVER_PATTERN)} 2>/dev/null || true",
-                 timeout=30)
+    shell.remote(f"pkill -9 -f {shlex.quote(SERVER_PATTERN)} 2>/dev/null || true", timeout=30)
     return not shell.peer_running()
 
 
-def peer_start(shell: Shell | None = None, *, model_path: str = "",
-               mode: str = "shard") -> StartResult:
+def peer_start(
+    shell: Shell | None = None, *, model_path: str = "", mode: str = "shard"
+) -> StartResult:
     """Start rank 1 on the peer as a detached process, and confirm it is alive.
 
     Ownership is the difference from `start`: `start` holds rank 1 inside an ssh
@@ -306,9 +322,12 @@ def local_working_set() -> int:
         return 0
     # The one probe text and the one parser, shared with `models.peer_working_set`:
     # both sides of the pair must measure the ceiling the same way.
-    result = run_shell_local(Shell(), f"{shlex.quote(str(VENV_PY))} -",
-                             timeout=PROBE_BUDGETS["memory"],
-                             stdin=MLX_WORKING_SET_PROBE)
+    result = run_shell_local(
+        Shell(),
+        f"{shlex.quote(str(VENV_PY))} -",
+        timeout=PROBE_BUDGETS["memory"],
+        stdin=MLX_WORKING_SET_PROBE,
+    )
     return last_integer_line(result.stdout)
 
 
@@ -326,7 +345,10 @@ def swap_used_fraction() -> float:
     try:
         out = subprocess.run(
             ["sysctl", "-n", "vm.swapusage"],
-            capture_output=True, text=True, timeout=5, check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return 0.0
@@ -453,8 +475,14 @@ def plan_from_facts(facts: dict, *, fits: bool, peer: bool = True) -> str:
     return SERVE_PIPELINE if has_pipeline else SERVE_TENSOR
 
 
-def serve_plan(model_path: str, *, mode: str = "", context_tokens: int | None = None,
-               facts: dict | None = None, peer: bool | None = None) -> str:
+def serve_plan(
+    model_path: str,
+    *,
+    mode: str = "",
+    context_tokens: int | None = None,
+    facts: dict | None = None,
+    peer: bool | None = None,
+) -> str:
     """How `use`/`serve` would serve this model, given an optional forced mode.
 
     The single source of truth for `list`'s PLAN column and the expected half of
@@ -551,15 +579,25 @@ def rank0_command(cluster: Cluster, model_path: str, *, mode: str = "single") ->
     'swapaxes'` on the first token. GLM must run fp16.
     """
     argv = [
-        str(cluster.venv_py), "-m", "mlx_lm.server",
-        "--model", model_path,
-        "--host", API_HOST,
-        "--port", str(cluster.api_port),
-        "--max-tokens", MAX_TOKENS,
-        "--prompt-cache-size", PROMPT_CACHE_ENTRIES,
-        "--prompt-cache-bytes", PROMPT_CACHE_BYTES,
-        "--prefill-step-size", PREFILL_STEP_SIZE,
-        "--log-level", "INFO",
+        str(cluster.venv_py),
+        "-m",
+        "mlx_lm.server",
+        "--model",
+        model_path,
+        "--host",
+        API_HOST,
+        "--port",
+        str(cluster.api_port),
+        "--max-tokens",
+        MAX_TOKENS,
+        "--prompt-cache-size",
+        PROMPT_CACHE_ENTRIES,
+        "--prompt-cache-bytes",
+        PROMPT_CACHE_BYTES,
+        "--prefill-step-size",
+        PREFILL_STEP_SIZE,
+        "--log-level",
+        "INFO",
     ]
     if mode == "shard" and supports_pipelining(model_path):
         # Pipeline parallelism, not tensor parallelism. Measured on this pair,
@@ -574,8 +612,7 @@ def rank0_command(cluster: Cluster, model_path: str, *, mode: str = "single") ->
         argv += ["--pipeline"]
     kv = kv_bits_for(model_path, mode=mode)
     if mode == "single" and kv:
-        argv += ["--kv-bits", str(KV_BITS),
-                 "--quantized-kv-start", str(QUANTIZED_KV_START)]
+        argv += ["--kv-bits", str(KV_BITS), "--quantized-kv-start", str(QUANTIZED_KV_START)]
     template_args = template_args_for(model_path)
     if template_args:
         argv += ["--chat-template-args", template_args]
@@ -593,10 +630,17 @@ def rank0_command(cluster: Cluster, model_path: str, *, mode: str = "single") ->
 #:   implement quantisation for it at all: `NotImplementedError: RotatingKVCache
 #:   Quantization NYI`. Measured on gpt-oss-20b — it is the only model here that
 #:   hits this path, and the failure arrives after the weights have loaded.
-MLA_MODEL_TYPES = frozenset({"glm4_moe_lite", "deepseek_v2", "deepseek_v3",
-                             "deepseek_v32", "kimi_k25",
-                             # Rotating (sliding-window) cache: no quantizer.
-                             "gpt_oss"})
+MLA_MODEL_TYPES = frozenset(
+    {
+        "glm4_moe_lite",
+        "deepseek_v2",
+        "deepseek_v3",
+        "deepseek_v32",
+        "kimi_k25",
+        # Rotating (sliding-window) cache: no quantizer.
+        "gpt_oss",
+    }
+)
 
 
 def template_args_for(model_path: str) -> str:
@@ -696,9 +740,7 @@ def write_hostfile(cluster: Cluster, shell: Shell) -> str:
             f"{cluster.local_iface} has an address"
         )
     if not cluster.peer_configured:
-        raise RuntimeError(
-            "no peer configured: set MLX_PEER to the second Mac's ssh target"
-        )
+        raise RuntimeError("no peer configured: set MLX_PEER to the second Mac's ssh target")
     theirs = _peer_address(cluster)
     if not theirs:
         raise RuntimeError(
@@ -715,7 +757,7 @@ def write_hostfile(cluster: Cluster, shell: Shell) -> str:
     # subprocess.TimeoutExpired is not an OSError, so a bare try/except cannot
     # catch this; the returncode has to be checked.
     written = shell.remote(
-        f'printf %s {shlex.quote(content)} > {shlex.quote(str(cluster.hostfile))}',
+        f"printf %s {shlex.quote(content)} > {shlex.quote(str(cluster.hostfile))}",
         timeout=30,
     )
     if written.returncode != 0:
@@ -739,7 +781,10 @@ def _ipv4_lines(text: str) -> list[str]:
 def _interface_address(iface: str) -> str:
     """IPv4 address of a local interface, or ''."""
     result = subprocess.run(
-        ["ifconfig", iface], capture_output=True, text=True, timeout=10,
+        ["ifconfig", iface],
+        capture_output=True,
+        text=True,
+        timeout=10,
     )
     addresses = _ipv4_lines(result.stdout)
     return addresses[0] if addresses else ""
@@ -751,8 +796,7 @@ def local_addresses(shell: Shell | None = None) -> list[str]:
     The local half of `_peer_address`: the peer is on the same Thunderbolt
     subnet as this Mac, so the answer is whichever of these shares that subnet.
     """
-    result = run_shell_local(shell or Shell(), "ifconfig",
-                             timeout=PROBE_BUDGETS["address"])
+    result = run_shell_local(shell or Shell(), "ifconfig", timeout=PROBE_BUDGETS["address"])
     return _ipv4_lines(result.stdout)
 
 
@@ -793,9 +837,15 @@ def _ring_source_ip(cluster: Cluster, *, rank: int) -> str:
     return _interface_address(cluster.local_iface) if rank == 0 else _peer_address(cluster)
 
 
-def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
-          ready_timeout: float = READY_TIMEOUT, mode: str = "",
-          context_tokens: int | None = None) -> StartResult:
+def start(
+    cluster: Cluster,
+    model_path: str,
+    *,
+    shell: Shell | None = None,
+    ready_timeout: float = READY_TIMEOUT,
+    mode: str = "",
+    context_tokens: int | None = None,
+) -> StartResult:
     """Serve one model and prove it can generate.
 
     A packed LookAtMyQuant checkpoint takes a different path entirely: different
@@ -821,8 +871,10 @@ def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
     if packed.is_packed(model_path):
         if mode == "shard":
             return StartResult(
-                False, "packed LookAtMyQuant checkpoints decode on one Mac; "
-                       "there is no shard() to split", 0.0)
+                False,
+                "packed LookAtMyQuant checkpoints decode on one Mac; there is no shard() to split",
+                0.0,
+            )
         return _start_packed(cluster, model_path, shell, started, ready_timeout)
 
     mode = _serving_mode(model_path, mode, context_tokens=context_tokens)
@@ -843,9 +895,11 @@ def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
     # model-size problem that does not exist.
     pressure = swap_used_fraction()
     if pressure >= SWAP_DANGER:
-        log(f"warning: {pressure:.0%} of swap in use — a load may fail with "
+        log(
+            f"warning: {pressure:.0%} of swap in use — a load may fail with "
             f"'Insufficient Memory' for reasons unrelated to model size. "
-            f"Free memory first (close apps, then: sudo purge).")
+            f"Free memory first (close apps, then: sudo purge)."
+        )
 
     stop(shell)
 
@@ -854,15 +908,15 @@ def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
     # reads like a missing Thunderbolt address rather than a stuck port.
     if not _port_free(cluster.ring_port):
         return StartResult(
-            False, f"ring port {cluster.ring_port} is still in use — "
-                   f"another rank 0 is running; retry, or run: lsof -nP -iTCP:{cluster.ring_port}",
+            False,
+            f"ring port {cluster.ring_port} is still in use — "
+            f"another rank 0 is running; retry, or run: lsof -nP -iTCP:{cluster.ring_port}",
             time.time() - started,
         )
 
     env = _server_env(cluster, mode)
     log(f"{'single Mac' if mode == 'single' else 'rank 0'}: loading {model_path}")
-    shell.spawn(rank0_command(cluster, model_path, mode=mode),
-                log_path=RANK0_LOG, env=env)
+    shell.spawn(rank0_command(cluster, model_path, mode=mode), log_path=RANK0_LOG, env=env)
 
     # In a 2-rank ring rank 1 connects *before* it accepts (rank 0 does the
     # reverse), and MLX gives it only CONN_ATTEMPTS=5 at 1s/2s/4s/8s -- about
@@ -886,8 +940,7 @@ def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
                 time.time() - started,
             )
         log("rank 1: joining")
-        shell.remote_detached(rank1_command(cluster, model_path, mode=mode),
-                                 timeout=60)
+        shell.remote_detached(rank1_command(cluster, model_path, mode=mode), timeout=60)
 
     ready = _await_generation(cluster, shell, model_path, ready_timeout)
     elapsed = time.time() - started
@@ -898,19 +951,21 @@ def start(cluster: Cluster, model_path: str, *, shell: Shell | None = None,
         if died:
             return StartResult(False, died, elapsed)
         return StartResult(
-            False, f"pair did not generate within {ready_timeout:.0f}s; "
-                   f"see {RANK0_LOG} and peer {RANK1_LOG}", elapsed,
+            False,
+            f"pair did not generate within {ready_timeout:.0f}s; "
+            f"see {RANK0_LOG} and peer {RANK1_LOG}",
+            elapsed,
         )
     if mode == "shard" and not shell.peer_running():
-        return StartResult(False, f"rank 1 exited during startup; see peer {RANK1_LOG}",
-                           elapsed)
+        return StartResult(False, f"rank 1 exited during startup; see peer {RANK1_LOG}", elapsed)
     where = "1 Mac" if mode == "single" else "2 ranks"
     log(f"ready in {elapsed:.0f}s ({where})")
     return StartResult(True, f"ready ({where})", elapsed)
 
 
-def _start_packed(cluster: Cluster, model_path: str, shell: Shell,
-                  started: float, ready_timeout: float) -> StartResult:
+def _start_packed(
+    cluster: Cluster, model_path: str, shell: Shell, started: float, ready_timeout: float
+) -> StartResult:
     """Start `lamq serve` on a packed checkpoint and prove it generates.
 
     Single process, no ring, no peer: the runtime decodes on this Mac and has no
@@ -932,21 +987,23 @@ def _start_packed(cluster: Cluster, model_path: str, shell: Shell,
 
     pressure = swap_used_fraction()
     if pressure >= SWAP_DANGER:
-        log(f"warning: {pressure:.0%} of swap in use — a load may fail with "
+        log(
+            f"warning: {pressure:.0%} of swap in use — a load may fail with "
             f"'Insufficient Memory' for reasons unrelated to model size. "
-            f"Free memory first (close apps, then: sudo purge).")
+            f"Free memory first (close apps, then: sudo purge)."
+        )
 
     stop(shell)
 
-    argv = packed.serve_argv(cluster, model_path,
-                             drafter=packed.drafter_for(model_path))
+    argv = packed.serve_argv(cluster, model_path, drafter=packed.drafter_for(model_path))
     log(f"this Mac: loading {model_path}")
     shell.spawn(argv, log_path=RANK0_LOG, env=_server_env(cluster, "single"))
 
     if not _await_generation(cluster, shell, model_path, ready_timeout):
         return StartResult(
-            False, f"packed model did not generate within {ready_timeout:.0f}s; "
-                   f"see {RANK0_LOG}", time.time() - started,
+            False,
+            f"packed model did not generate within {ready_timeout:.0f}s; see {RANK0_LOG}",
+            time.time() - started,
         )
     log(f"ready in {time.time() - started:.0f}s (1 Mac)")
     return StartResult(True, "ready (1 Mac)", time.time() - started)
@@ -967,22 +1024,22 @@ def _server_env(cluster: Cluster, mode: str) -> dict[str, str]:
     env = os.environ.copy()
     src_root = str(SRC_ROOT)
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        src_root if not existing else f"{src_root}{os.pathsep}{existing}"
-    )
+    env["PYTHONPATH"] = src_root if not existing else f"{src_root}{os.pathsep}{existing}"
     if mode == "shard":
-        env.update({
-            "MLX_HOSTFILE": str(cluster.hostfile),
-            "MLX_RANK": "0",
-            # Pin the source address the ring connects from. Without it MLX
-            # calls connect() with no source bound and the kernel picks the
-            # egress interface by route lookup -- and on this pair Wi-Fi owns
-            # the default route, so the SYN can leave on en1 and never reach
-            # the peer (mlx PR #4757, shipped in v0.32.5, which is installed).
-            # It must match the rank being launched: rank 0 binds this Mac's
-            # address on `local_iface`.
-            "MLX_RING_SOURCE_IPS": _ring_source_ip(cluster, rank=0),
-        })
+        env.update(
+            {
+                "MLX_HOSTFILE": str(cluster.hostfile),
+                "MLX_RANK": "0",
+                # Pin the source address the ring connects from. Without it MLX
+                # calls connect() with no source bound and the kernel picks the
+                # egress interface by route lookup -- and on this pair Wi-Fi owns
+                # the default route, so the SYN can leave on en1 and never reach
+                # the peer (mlx PR #4757, shipped in v0.32.5, which is installed).
+                # It must match the rank being launched: rank 0 binds this Mac's
+                # address on `local_iface`.
+                "MLX_RING_SOURCE_IPS": _ring_source_ip(cluster, rank=0),
+            }
+        )
     else:
         env.pop("MLX_HOSTFILE", None)
         env.pop("MLX_RANK", None)
@@ -990,9 +1047,13 @@ def _server_env(cluster: Cluster, mode: str) -> dict[str, str]:
     return env
 
 
-def _serving_mode(model_path: str, mode: str, *,
-                  context_tokens: int | None = None,
-                  policy: ModePolicy | None = None) -> str:
+def _serving_mode(
+    model_path: str,
+    mode: str,
+    *,
+    context_tokens: int | None = None,
+    policy: ModePolicy | None = None,
+) -> str:
     """Resolve the serving mode, deciding when the caller did not.
 
     An explicit "single" or "shard" is honoured as given -- the user asked for
@@ -1016,8 +1077,9 @@ def _serving_mode(model_path: str, mode: str, *,
     return "single"
 
 
-def _shard_preflight(cluster: Cluster, model_path: str, shell: Shell,
-                     started: float) -> StartResult | None:
+def _shard_preflight(
+    cluster: Cluster, model_path: str, shell: Shell, started: float
+) -> StartResult | None:
     """Everything that must be true before either rank launches.
 
     Returns a refusal, or None to proceed. All three checks must happen before
@@ -1036,8 +1098,7 @@ def _shard_preflight(cluster: Cluster, model_path: str, shell: Shell,
     if not ok:
         return StartResult(
             False,
-            f"cannot shard: {reason}. Serve it on one Mac instead "
-            f"(drop --mode shard).",
+            f"cannot shard: {reason}. Serve it on one Mac instead (drop --mode shard).",
             0.0,
         )
 
@@ -1111,8 +1172,7 @@ def local_pids(pattern: str) -> list[str]:
     return _pgrep(Shell(), pattern)
 
 
-def _await_generation(cluster: Cluster, shell: Shell, model_path: str,
-                      budget: float) -> bool:
+def _await_generation(cluster: Cluster, shell: Shell, model_path: str, budget: float) -> bool:
     """Wait for the first successful completion, sampling until the budget ends.
 
     The completion itself performs the sharded load, so this both waits and
@@ -1141,8 +1201,7 @@ def _await_generation(cluster: Cluster, shell: Shell, model_path: str,
     return False
 
 
-def is_wedged(cluster: Cluster = CLUSTER_DEFAULT, *,
-              probe_timeout: float = 15.0) -> bool | None:
+def is_wedged(cluster: Cluster = CLUSTER_DEFAULT, *, probe_timeout: float = 15.0) -> bool | None:
     """True when wedged, False when generating, None when busy.
 
     The server handles one request at a time, so a probe against a pair that is
@@ -1160,26 +1219,28 @@ def is_wedged(cluster: Cluster = CLUSTER_DEFAULT, *,
     if not api.healthy(cluster):
         return False
     reply = api.chat(
-        cluster, messages=[{"role": "user", "content": "hi"}],
-        max_tokens=1, timeout=probe_timeout,
+        cluster,
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=1,
+        timeout=probe_timeout,
     )
     if reply.completed:
         return False
     if not reply.error.startswith("HTTP"):
-        return None          # timed out behind another request: busy
-    return True              # the server answered and refused: genuinely wedged
+        return None  # timed out behind another request: busy
+    return True  # the server answered and refused: genuinely wedged
 
 
-def restart(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None,
-            model_path: str = "") -> StartResult:
+def restart(
+    cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None, model_path: str = ""
+) -> StartResult:
     """Stop a wedged pair and start it again on the same weights."""
     shell = shell or Shell(cluster)
     stop(shell)
     return start(cluster, model_path, shell=shell)
 
 
-def status(cluster: Cluster = CLUSTER_DEFAULT,
-           shell: Shell | None = None) -> tuple[bool, bool]:
+def status(cluster: Cluster = CLUSTER_DEFAULT, shell: Shell | None = None) -> tuple[bool, bool]:
     """(serving, peer participating).
 
     In single-Mac mode the peer is legitimately absent, so "serving and no peer"
@@ -1194,8 +1255,7 @@ def status(cluster: Cluster = CLUSTER_DEFAULT,
     return api.healthy(cluster), shell.peer_running()
 
 
-def live_ranks(cluster: Cluster = CLUSTER_DEFAULT,
-               shell: Shell | None = None) -> tuple[bool, bool]:
+def live_ranks(cluster: Cluster = CLUSTER_DEFAULT, shell: Shell | None = None) -> tuple[bool, bool]:
     """(this Mac has a server process, the peer has one).
 
     Deliberately separate from `status`: health says whether the pair can serve,
@@ -1206,8 +1266,7 @@ def live_ranks(cluster: Cluster = CLUSTER_DEFAULT,
     return local_running(shell, SERVER_PATTERN), shell.peer_running()
 
 
-def _await_listener(port: int, *, deadline: float,
-                    interval: float = 0.5) -> bool:
+def _await_listener(port: int, *, deadline: float, interval: float = 0.5) -> bool:
     """Block until something LISTENs on `port`, or the deadline passes.
 
     Polls the socket table via `_listening_pids`; never connects. See that
@@ -1232,7 +1291,9 @@ def _listening_pids(port: int) -> list[str]:
     """
     out = subprocess.run(
         ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     return [line.strip() for line in out.splitlines() if line.strip()]
 
@@ -1272,7 +1333,9 @@ def supervisor_running() -> bool:
     """True when the idle-eviction supervisor owns the client port."""
     out = subprocess.run(
         ["pgrep", "-f", "mlxshard.supervisor"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     return bool(out.strip())
 
@@ -1281,14 +1344,18 @@ def _local_server_pids() -> list[tuple[int, float]]:
     """PIDs and ages of local model-serving processes."""
     out = subprocess.run(
         ["pgrep", "-f", SERVER_PATTERN],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     pids: list[tuple[int, float]] = []
     for token in out.split():
         pid = int(token)
         age = subprocess.run(
             ["ps", "-o", "etime=", "-p", str(pid)],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout.strip()
         pids.append((pid, _parse_etime(age)))
     return pids
@@ -1313,8 +1380,7 @@ def _parse_etime(text: str) -> float:
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
-def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *,
-               shell: Shell | None = None) -> list[Leak]:
+def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None) -> list[Leak]:
     """Servers running where nothing should be serving.
 
     A wedged rank 0 keeps port 5555 bound, and the next start then fails with
@@ -1338,21 +1404,26 @@ def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *,
     serving = api.healthy(cluster)
     if not serving:
         for pid, age in _local_server_pids():
-            leaks.append(Leak(pid=pid, where="this Mac", age=age,
-                              detail="not answering on its API"))
+            leaks.append(
+                Leak(pid=pid, where="this Mac", age=age, detail="not answering on its API")
+            )
         if shell.peer_running():
             leaks.append(Leak(pid=0, where="peer", detail="peer worker still running"))
 
     # A bound ring port with nothing serving means a rank 0 that lost its client.
     if not serving and not _port_free(cluster.ring_port):
-        leaks.append(Leak(pid=0, where=f"port {cluster.ring_port}",
-                          detail="ring port held while nothing serves"))
+        leaks.append(
+            Leak(
+                pid=0,
+                where=f"port {cluster.ring_port}",
+                detail="ring port held while nothing serves",
+            )
+        )
 
     return leaks
 
 
-def kill_leaks(cluster: Cluster = CLUSTER_DEFAULT, *,
-               shell: Shell | None = None) -> list[Leak]:
+def kill_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None) -> list[Leak]:
     """Kill every leaked server, returning what was found. Idempotent."""
     shell = shell or Shell(cluster)
     leaks = find_leaks(cluster, shell=shell)
@@ -1367,7 +1438,9 @@ def _port_holder(port: int) -> str:
     """Process holding a local TCP port, for a diagnostic message."""
     out = subprocess.run(
         ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     lines = [line for line in out.splitlines()[1:] if line.strip()]
     return lines[0].split()[0] if lines else ""

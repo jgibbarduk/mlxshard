@@ -91,7 +91,9 @@ def check_planted(root: Path) -> tuple[bool, str]:
 
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "test_target.py", "-q"],
-        cwd=root, capture_output=True, text=True,
+        cwd=root,
+        capture_output=True,
+        text=True,
     )
     output = result.stdout + result.stderr
     # A collection error (missing pytest, broken import) also returns non-zero but

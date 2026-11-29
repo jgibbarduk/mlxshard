@@ -66,8 +66,9 @@ HANDLERS: dict[str, Callable[[Supervisor], bool]] = {
 }
 
 
-def answer(supervisor: Supervisor, method: str, headers: Mapping[str, str],
-           body: bytes) -> tuple[int, dict]:
+def answer(
+    supervisor: Supervisor, method: str, headers: Mapping[str, str], body: bytes
+) -> tuple[int, dict]:
     """Answer one request on the control path.
 
     `start` is idempotent (the supervisor returns whether it is running); `stop`
@@ -80,8 +81,7 @@ def answer(supervisor: Supervisor, method: str, headers: Mapping[str, str],
     if status != launchd.OK:
         return status, {"error": reason}
     if method != "POST":
-        return 405, {"error": f"{method} is not allowed on {CONTROL_PATH}; "
-                               "use POST"}
+        return 405, {"error": f"{method} is not allowed on {CONTROL_PATH}; use POST"}
     try:
         requested = json.loads(body or b"{}")
     except ValueError:
@@ -89,9 +89,11 @@ def answer(supervisor: Supervisor, method: str, headers: Mapping[str, str],
     action = requested.get("action") if isinstance(requested, dict) else None
     handler = HANDLERS.get(action) if isinstance(action, str) else None
     if handler is None:
-        return 400, {"action": action,
-                     "error": f"unknown action {action!r}; expected "
-                              + " or ".join(repr(a) for a in HANDLERS)}
+        return 400, {
+            "action": action,
+            "error": f"unknown action {action!r}; expected "
+            + " or ".join(repr(a) for a in HANDLERS),
+        }
     try:
         running = handler(supervisor)
     except Exception as exc:  # noqa: BLE001 - a request must always get bytes

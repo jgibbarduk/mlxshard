@@ -35,8 +35,7 @@ class _Server:
     def __init__(self, token_file, *, bind="127.0.0.1", addresses=None):
         holder = agent._Token()
         assert holder.load(token_file), holder.reason
-        self.server = agent.AgentServer(
-            (bind, 0), agent.AgentHandler, holder, addresses=addresses)
+        self.server = agent.AgentServer((bind, 0), agent.AgentHandler, holder, addresses=addresses)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -44,9 +43,16 @@ class _Server:
     def url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
 
-    def request(self, method: str, path: str, *, token: str | None = None,
-                headers: dict | None = None, host: str | None = None,
-                body: bytes | None = None) -> http.client.HTTPResponse:
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        headers: dict | None = None,
+        host: str | None = None,
+        body: bytes | None = None,
+    ) -> http.client.HTTPResponse:
         """A raw http.client call, so the Host header is under test control."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
@@ -107,8 +113,7 @@ class TestAuth:
         """`compare_digest(b"", b"")` is True; an empty presented header must
         never reach that comparison. 401 exactly — "not 200" would pass for a
         403 from a Host check and prove nothing about the token path."""
-        response = server.request("GET", "/health",
-                                  headers={"Authorization": "Bearer "})
+        response = server.request("GET", "/health", headers={"Authorization": "Bearer "})
         assert response.status == 401
 
     def test_the_right_token_is_200(self, server):
@@ -149,25 +154,26 @@ class TestAuth:
 
 class TestHostPolicy:
     def test_an_unexpected_host_is_403(self, server):
-        response = server.request("GET", "/health", token="test-token-123",
-                                  host="evil.example.test")
+        response = server.request(
+            "GET", "/health", token="test-token-123", host="evil.example.test"
+        )
         assert response.status == 403
 
     def test_loopback_hosts_are_allowed(self, server):
         for host in ("127.0.0.1", "localhost"):
-            assert server.request(
-                "GET", "/health", token="test-token-123", host=host
-            ).status == 200
+            assert server.request("GET", "/health", token="test-token-123", host=host).status == 200
 
     def test_a_cross_origin_request_is_403(self, server):
         response = server.request(
-            "GET", "/models", token="test-token-123",
-            headers={"Origin": "https://evil.example.test"})
+            "GET",
+            "/models",
+            token="test-token-123",
+            headers={"Origin": "https://evil.example.test"},
+        )
         assert response.status == 403
 
     def test_a_host_that_is_not_an_address_is_403(self, server):
-        response = server.request("GET", "/health", token="test-token-123",
-                                  host="not an address")
+        response = server.request("GET", "/health", token="test-token-123", host="not an address")
         assert response.status == 403
 
 
@@ -196,8 +202,7 @@ class TestEndpoints:
 
     def test_has_answers_a_name(self, server):
         pattern = urllib.parse.quote("Qwen3 8B")
-        response = server.request("GET", f"/has?name={pattern}",
-                                  token="test-token-123")
+        response = server.request("GET", f"/has?name={pattern}", token="test-token-123")
         body = json.loads(response.read())
         assert set(body) == {"present"}
 
@@ -217,6 +222,7 @@ class TestEndpoints:
         """The working set costs a Metal init; `/memory` answers from cache and
         only `?refresh=1` re-probes."""
         import mlxshard.models as models
+
         calls: list[str] = []
 
         def fake_local(python: str) -> int:
@@ -225,15 +231,12 @@ class TestEndpoints:
 
         monkeypatch.setattr(models, "local_working_set_of", fake_local)
         agent._MEMORY._bytes = None  # a fresh cache per test
-        assert server.request("GET", "/memory",
-                              token="test-token-123").status == 200
+        assert server.request("GET", "/memory", token="test-token-123").status == 200
         first = len(calls)
-        assert server.request("GET", "/memory",
-                              token="test-token-123").status == 200
-        assert len(calls) == first        # cached, not re-probed
-        assert server.request("GET", "/memory?refresh=1",
-                              token="test-token-123").status == 200
-        assert len(calls) == first + 1    # refresh busts it
+        assert server.request("GET", "/memory", token="test-token-123").status == 200
+        assert len(calls) == first  # cached, not re-probed
+        assert server.request("GET", "/memory?refresh=1", token="test-token-123").status == 200
+        assert len(calls) == first + 1  # refresh busts it
 
     def test_a_stdlib_error_carries_a_json_body(self, server):
         """`error_content_type` only relabelled the header; the body stayed the
@@ -270,8 +273,8 @@ class TestQuestionEndpointSeam:
                 assert path in agent.POST_ENDPOINTS, question
             else:
                 assert path in agent.GET_ENDPOINTS, (
-                    f"question {question!r} maps to {path!r}, which the server "
-                    "does not serve")
+                    f"question {question!r} maps to {path!r}, which the server does not serve"
+                )
 
     def test_the_client_question_table_and_the_server_routes_are_equal(self):
         """STRICT equality, not "every entry maps": a question the client can
@@ -281,14 +284,25 @@ class TestQuestionEndpointSeam:
         absent from this test, present in `agentcli._lifecycle`."""
         from mlxshard import control
 
-        served = (set(agent.GET_ENDPOINTS) | set(agent.POST_ENDPOINTS)
-                  | {control.CONTROL_PATH})
+        served = set(agent.GET_ENDPOINTS) | set(agent.POST_ENDPOINTS) | {control.CONTROL_PATH}
         assert {path for path in agentclient._ENDPOINTS.values()} == served
         # Every kind the code actually sends, named so a new verb cannot be
         # added to a caller without landing in the table.
-        sent = {"health", "state", "memory", "models", "free", "address",
-                "has", "processes", "reload", "shutdown", "start", "stop",
-                "control"}
+        sent = {
+            "health",
+            "state",
+            "memory",
+            "models",
+            "free",
+            "address",
+            "has",
+            "processes",
+            "reload",
+            "shutdown",
+            "start",
+            "stop",
+            "control",
+        }
         assert sent <= set(agentclient._ENDPOINTS)
 
     def test_an_unknown_question_is_a_hard_error_not_an_invented_path(self):
@@ -324,21 +338,22 @@ class TestProcesses:
                 return subprocess.CompletedProcess(list(cmd), 0, "42\n", "")
 
         import mlxshard.shell as shell
+
         monkeypatch.setattr(shell.Shell, "local", FakeShell.local)
         pattern = urllib.parse.quote(r"mlx_lm\.server|x; rm -rf /")
-        response = server.request("GET", f"/processes?pattern={pattern}",
-                                  token="test-token-123")
+        response = server.request("GET", f"/processes?pattern={pattern}", token="test-token-123")
         assert response.status == 200
         assert seen == [["pgrep", "-f", r"mlx_lm\.server|x; rm -rf /"]]
         assert json.loads(response.read()) == {"running": True, "pids": ["42"]}
 
     def test_a_nul_in_the_pattern_refuses_rather_than_raises(self, server, monkeypatch):
         import mlxshard.shell as shell
-        monkeypatch.setattr(shell.Shell, "local", lambda *a, **k: pytest.fail(
-            "a NUL must be refused before execve"))
+
+        monkeypatch.setattr(
+            shell.Shell, "local", lambda *a, **k: pytest.fail("a NUL must be refused before execve")
+        )
         pattern = urllib.parse.quote("a\x00b")
-        response = server.request("GET", f"/processes?pattern={pattern}",
-                                  token="test-token-123")
+        response = server.request("GET", f"/processes?pattern={pattern}", token="test-token-123")
         assert response.status == 200
         assert json.loads(response.read()) == {"running": False, "pids": []}
 
@@ -354,8 +369,7 @@ class TestReload:
     def test_a_new_token_takes_effect_after_reload(self, server, token_file):
         token_file.write_bytes(b"second-token\n")
         os.chmod(token_file, 0o600)
-        body = json.loads(server.request("POST", "/reload",
-                                         token="test-token-123").read())
+        body = json.loads(server.request("POST", "/reload", token="test-token-123").read())
         assert body["reloaded"] is True
         # The OLD token is gone, the new one works — the re-read is real, not a
         # report about a frozen import-time path.
@@ -377,8 +391,7 @@ class TestReload:
 
     def test_reload_reports_the_peer_it_resolved(self, server, monkeypatch):
         monkeypatch.setattr(config, "peer_config", lambda: "peer@10.99.0.2")
-        body = json.loads(server.request("POST", "/reload",
-                                         token="test-token-123").read())
+        body = json.loads(server.request("POST", "/reload", token="test-token-123").read())
         assert body["peer"] == "peer@10.99.0.2"
 
 
@@ -404,13 +417,11 @@ class TestShutdown:
         refusal REASON is asserted for the same reason.
         """
         monkeypatch.setattr(agent, "_loopback", lambda _addr: False)
-        response = server.request("POST", "/shutdown", token="test-token-123",
-                                  host="localhost")
+        response = server.request("POST", "/shutdown", token="test-token-123", host="localhost")
         assert response.status == 403
         assert json.loads(response.read()) == {"error": "/shutdown is loopback-only"}
 
-    def test_shutdown_succeeds_from_loopback_and_stops_the_server(
-            self, server, token_file):
+    def test_shutdown_succeeds_from_loopback_and_stops_the_server(self, server, token_file):
         response = server.request("POST", "/shutdown", token="test-token-123")
         assert response.status == 200
         server.thread.join(timeout=5)
@@ -425,14 +436,14 @@ class TestShutdown:
         200 turns into `Result(None, None)` = unreachable. Draining makes the
         answer arrive."""
         big = b"x" * agent.AgentHandler.MAX_BODY
-        response = server.request("POST", "/reload", token="test-token-123",
-                                   body=big)
-        assert response.status in (200, 500)   # token loads in the fixture
-        json.loads(response.read())            # a complete JSON body arrived
+        response = server.request("POST", "/reload", token="test-token-123", body=big)
+        assert response.status in (200, 500)  # token loads in the fixture
+        json.loads(response.read())  # a complete JSON body arrived
 
     def test_an_oversized_body_is_refused_with_413(self, server):
-        response = server.request("POST", "/reload", token="test-token-123",
-                                  body=b"x" * (agent.AgentHandler.MAX_BODY + 1))
+        response = server.request(
+            "POST", "/reload", token="test-token-123", body=b"x" * (agent.AgentHandler.MAX_BODY + 1)
+        )
         assert response.status == 413
         assert "exceeds" in json.loads(response.read())["error"]
 
@@ -463,19 +474,19 @@ class TestModelLifecycleVerbs:
 
     def test_stop_relays_the_supervisors_answer(self, server, monkeypatch):
         monkeypatch.setattr(
-            agentclient, "command",
-            lambda kind, **kw: agentclient.Result(
-                200, {"action": "stop", "running": False}))
+            agentclient,
+            "command",
+            lambda kind, **kw: agentclient.Result(200, {"action": "stop", "running": False}),
+        )
         response = server.request("POST", "/stop", token="test-token-123")
         assert response.status == 200
         assert json.loads(response.read()) == {"action": "stop", "running": False}
 
-    def test_a_refused_supervisor_is_answered_distinctly(
-            self, server, monkeypatch):
+    def test_a_refused_supervisor_is_answered_distinctly(self, server, monkeypatch):
         """A refused connection is the ONE absence: name launchd, which owns it."""
         monkeypatch.setattr(
-            agentclient, "command",
-            lambda kind, **kw: agentclient.Result(None, None, refused=True))
+            agentclient, "command", lambda kind, **kw: agentclient.Result(None, None, refused=True)
+        )
         response = server.request("POST", "/start", token="test-token-123")
         assert response.status == 503
         message = json.loads(response.read())["error"]
@@ -486,14 +497,16 @@ class TestModelLifecycleVerbs:
         assert "not restarted automatically" in message
         assert "launchd owns it" not in message
 
-    def test_a_timeout_does_not_claim_the_supervisor_is_absent(
-            self, server, monkeypatch):
+    def test_a_timeout_does_not_claim_the_supervisor_is_absent(self, server, monkeypatch):
         """A live supervisor mid-start outlasts any budget; a timeout is not
         absence, and saying so would be the wrong diagnosis this verb fights."""
         monkeypatch.setattr(
-            agentclient, "command",
+            agentclient,
+            "command",
             lambda kind, **kw: agentclient.Result(
-                None, {"error": "no answer within 700s", "timeout": True}))
+                None, {"error": "no answer within 700s", "timeout": True}
+            ),
+        )
         response = server.request("POST", "/start", token="test-token-123")
         assert response.status == 504
         message = json.loads(response.read())["error"]
@@ -501,8 +514,7 @@ class TestModelLifecycleVerbs:
         assert "not running" not in message
         assert "mlxshard ps" in message
 
-    def test_the_relay_budget_is_the_supervisors_worst_case(
-            self, server, monkeypatch):
+    def test_the_relay_budget_is_the_supervisors_worst_case(self, server, monkeypatch):
         from mlxshard.supervisor import START_BUDGET, STOP_BUDGET
 
         budgets: list[float] = []
@@ -517,12 +529,14 @@ class TestModelLifecycleVerbs:
         assert budgets == [START_BUDGET, STOP_BUDGET]
         assert START_BUDGET >= 2 * 300 and STOP_BUDGET >= 180
 
-    def test_a_supervisor_503_is_relayed_not_swallowed(
-            self, server, monkeypatch):
+    def test_a_supervisor_503_is_relayed_not_swallowed(self, server, monkeypatch):
         monkeypatch.setattr(
-            agentclient, "command",
+            agentclient,
+            "command",
             lambda kind, **kw: agentclient.Result(
-                503, {"error": "control is unavailable: token is empty"}))
+                503, {"error": "control is unavailable: token is empty"}
+            ),
+        )
         response = server.request("POST", "/stop", token="test-token-123")
         assert response.status == 503
         assert "token is empty" in json.loads(response.read())["error"]
@@ -531,12 +545,12 @@ class TestModelLifecycleVerbs:
         assert server.request("POST", "/start").status == 401
         assert server.request("POST", "/stop").status == 401
 
-    def test_a_supervisor_refusal_keeps_its_status_and_message(
-            self, server, monkeypatch):
+    def test_a_supervisor_refusal_keeps_its_status_and_message(self, server, monkeypatch):
         monkeypatch.setattr(
-            agentclient, "command",
-            lambda kind, **kw: agentclient.Result(
-                400, {"error": "unknown action 'explode'"}))
+            agentclient,
+            "command",
+            lambda kind, **kw: agentclient.Result(400, {"error": "unknown action 'explode'"}),
+        )
         response = server.request("POST", "/start", token="test-token-123")
         assert response.status == 400
         assert "unknown action" in json.loads(response.read())["error"]
@@ -567,13 +581,11 @@ class TestTheCliLegGetsTheLifecycleBudget:
             def close(self) -> None:
                 pass
 
-        monkeypatch.setattr(agentclient.http.client, "HTTPConnection",
-                            FakeConnection)
+        monkeypatch.setattr(agentclient.http.client, "HTTPConnection", FakeConnection)
         agentclient.command(kind, method="POST", host="127.0.0.1", port=1)
         return seen["timeout"]
 
-    def test_start_with_no_explicit_timeout_uses_the_supervisor_start_budget(
-            self, monkeypatch):
+    def test_start_with_no_explicit_timeout_uses_the_supervisor_start_budget(self, monkeypatch):
         from mlxshard import supervisor
         from mlxshard.shell import DEFAULT_PROBE_BUDGET
 
@@ -581,8 +593,7 @@ class TestTheCliLegGetsTheLifecycleBudget:
         assert budget == supervisor.START_BUDGET
         assert budget > DEFAULT_PROBE_BUDGET, "start must not use the probe default"
 
-    def test_stop_with_no_explicit_timeout_uses_the_supervisor_stop_budget(
-            self, monkeypatch):
+    def test_stop_with_no_explicit_timeout_uses_the_supervisor_stop_budget(self, monkeypatch):
         from mlxshard import supervisor
         from mlxshard.shell import DEFAULT_PROBE_BUDGET
 
@@ -610,11 +621,14 @@ class TestShutdownExitCode:
         env["MLX_AGENT_PORT"] = str(port)
         env["MLX_AGENT_TOKEN"] = str(token_file)
         env["PYTHONPATH"] = os.pathsep.join(
-            p for p in (str(_SRC_ROOT), env.get("PYTHONPATH", "")) if p)
+            p for p in (str(_SRC_ROOT), env.get("PYTHONPATH", "")) if p
+        )
         child = subprocess.Popen(
-            [sys.executable, "-c",
-             "import sys; from mlxshard.agent import main; sys.exit(main())"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            [sys.executable, "-c", "import sys; from mlxshard.agent import main; sys.exit(main())"],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
             deadline = time.time() + 10
             while time.time() < deadline:
@@ -624,8 +638,8 @@ class TestShutdownExitCode:
                 except OSError:
                     time.sleep(0.05)
             result = agentclient.command(
-                "shutdown", method="POST", host="127.0.0.1", port=port,
-                timeout=5)
+                "shutdown", method="POST", host="127.0.0.1", port=port, timeout=5
+            )
             assert result.ok, result.error()
             code = child.wait(timeout=10)
         finally:
@@ -648,7 +662,8 @@ class TestHandlerErrors:
         assert "handle_error" in agent.AgentServer.__dict__
 
     def test_a_raising_handler_logs_one_line_not_a_traceback_wall(
-            self, server, monkeypatch, capsys):
+        self, server, monkeypatch, capsys
+    ):
         def boom(_params):
             raise ValueError("kaboom")
 
@@ -671,7 +686,7 @@ class TestHandlerErrors:
             try:
                 server.server.process_request(a, ("127.0.0.1", 0))
                 a.close()
-                assert b.recv(1) == b""   # closed, no handler thread started
+                assert b.recv(1) == b""  # closed, no handler thread started
             finally:
                 b.close()
         finally:
@@ -687,12 +702,9 @@ class TestHandlerErrors:
 class TestResult:
     def test_unreachable_vs_401_vs_403_vs_500(self):
         assert agentclient.Result(None, None).error() == "unreachable"
-        assert agentclient.Result(401, {"error": "bad token"}).error() \
-            == "401 bad token"
-        assert agentclient.Result(403, {"error": "refused"}).error() \
-            == "403 refused"
-        assert agentclient.Result(500, {"error": "disk full"}).error() \
-            == "500 disk full"
+        assert agentclient.Result(401, {"error": "bad token"}).error() == "401 bad token"
+        assert agentclient.Result(403, {"error": "refused"}).error() == "403 refused"
+        assert agentclient.Result(500, {"error": "disk full"}).error() == "500 disk full"
         assert agentclient.Result(200, {}).error() == ""
 
     def test_the_agent_message_distinguishes_the_three_403s(self):
@@ -740,7 +752,7 @@ class TestPeerTarget:
         path = tmp_path / "config.json"
         monkeypatch.setattr(config, "CLUSTER_CONFIG", path)
         monkeypatch.delenv("MLX_PEER", raising=False)
-        assert config.peer_config() == ""            # damaged/missing -> empty
+        assert config.peer_config() == ""  # damaged/missing -> empty
         path.write_text(json.dumps({"peer": "me@10.99.0.2"}), encoding="utf-8")
         assert config.peer_config() == "me@10.99.0.2"
         assert config.Cluster().peer == "me@10.99.0.2"
@@ -771,16 +783,14 @@ class TestPeerTarget:
     def test_a_bad_port_is_refused(self):
         assert agentclient._parse_target("10.99.0.2:notaport").error
 
-    def test_shell_probe_logs_the_problem_instead_of_a_silent_none(
-            self, monkeypatch, capsys):
+    def test_shell_probe_logs_the_problem_instead_of_a_silent_none(self, monkeypatch, capsys):
         import dataclasses
 
         from mlxshard.config import CLUSTER_DEFAULT
         from mlxshard.shell import Shell
 
         monkeypatch.setattr(agentclient, "installed", lambda: True)
-        shell = Shell(dataclasses.replace(CLUSTER_DEFAULT,
-                                          peer_override="peer@mac-mini.local"))
+        shell = Shell(dataclasses.replace(CLUSTER_DEFAULT, peer_override="peer@mac-mini.local"))
         assert shell.probe("state") is None
         assert "not a literal IP" in capsys.readouterr().err
 
@@ -836,7 +846,7 @@ class TestWriteBytesAtomic:
         payload = b"x" * 1000
         store.write_bytes_atomic(path, payload)
         assert path.read_bytes() == payload
-        assert len(calls) > 1          # it looped, rather than one short write
+        assert len(calls) > 1  # it looped, rather than one short write
 
     def test_a_zero_write_raises_rather_than_spinning(self, tmp_path, monkeypatch):
         monkeypatch.setattr(os, "write", lambda fd, data: 0)
@@ -856,7 +866,8 @@ class TestTheRelayPresentsTheAdmittedBytes:
     """
 
     def test_a_rotated_file_does_not_replace_the_bytes_the_relay_presents(
-            self, server, token_file, monkeypatch):
+        self, server, token_file, monkeypatch
+    ):
         seen: list[dict] = []
 
         def fake(kind, **kwargs):

@@ -29,5 +29,10 @@ jobs:
           uv pip install --python "$HOME/mlxshard/.venv/bin/python" -r runtime-requirements.lock
       - name: lint
         run: uvx ruff@0.15.21 check src/ tests/
+      - name: format
+        # `ruff check` and `ruff format` disagree about layout, so a green lint
+        # said nothing about formatting and the tree drifted 50 files deep. This
+        # is the gate `task fmt` was always meant to have.
+        run: uvx ruff@0.15.21 format --check src/ tests/
       - name: test
         run: python -m pytest tests/unit -q

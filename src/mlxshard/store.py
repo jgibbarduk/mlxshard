@@ -111,8 +111,7 @@ def _tmp_file(path: Path, mode: int = 0o666):
     On any failure the temp file is unlinked, so a failed write leaves no `.tmp`
     behind; on success it has already been renamed away.
     """
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
         os.fchmod(fd, mode)

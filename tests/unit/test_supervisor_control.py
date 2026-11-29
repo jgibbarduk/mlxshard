@@ -139,19 +139,17 @@ def control_server(tmp_path, monkeypatch):
     monkeypatch.setattr(sup, "Shell", lambda cluster=None: shell)
     monkeypatch.setattr(sup, "_resident_path", lambda: "/m/stub")
     monkeypatch.setattr(sup, "_resident_mode", lambda path: "single")
-    monkeypatch.setattr(sup, "_supervised_argv",
-                        lambda c, p, port, *, mode="single": ["stub"])
+    monkeypatch.setattr(sup, "_supervised_argv", lambda c, p, port, *, mode="single": ["stub"])
     monkeypatch.setattr(sup, "_await_health", lambda *a, **k: True)
-    monkeypatch.setattr("mlxshard.pair._server_env",
-                        lambda c, m: {}, raising=False)
+    monkeypatch.setattr("mlxshard.pair._server_env", lambda c, m: {}, raising=False)
 
     # A SMALL NON-ZERO idle, so eviction is LIVE in every control test. An
     # `idle_seconds=0` fixture disables eviction entirely and made the suite
     # green over a start that the idle loop immediately undid.
-    supervisor = sup.Supervisor(Cluster(api_port=client_port),
-                                idle_seconds=1, upstream_port=upstream)
-    thread = threading.Thread(
-        target=sup.serve_forever, args=(supervisor,), daemon=True)
+    supervisor = sup.Supervisor(
+        Cluster(api_port=client_port), idle_seconds=1, upstream_port=upstream
+    )
+    thread = threading.Thread(target=sup.serve_forever, args=(supervisor,), daemon=True)
     thread.start()
     _await_accepting(client_port)
     yield supervisor, client_port, model, token
@@ -175,15 +173,15 @@ def _await_accepting(port: int, deadline: float = 5.0) -> None:
     pytest.fail(f"supervisor never started accepting on {port}")
 
 
-def _post_control(port: int, body: dict, *, token: str | None,
-                  timeout: float = 10.0) -> tuple[int, dict]:
+def _post_control(
+    port: int, body: dict, *, token: str | None, timeout: float = 10.0
+) -> tuple[int, dict]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         headers = {"Content-Type": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
-        conn.request("POST", control.CONTROL_PATH, body=json.dumps(body),
-                     headers=headers)
+        conn.request("POST", control.CONTROL_PATH, body=json.dumps(body), headers=headers)
         response = conn.getresponse()
         return response.status, json.loads(response.read())
     finally:
@@ -220,8 +218,7 @@ def _bench_port() -> int:
     import sys as _sys
     from pathlib import Path
 
-    path = (Path(__file__).resolve().parents[1]
-            / "smoke" / "mode_bench" / "matrix.py")
+    path = Path(__file__).resolve().parents[1] / "smoke" / "mode_bench" / "matrix.py"
     spec = importlib.util.spec_from_file_location("_bench_matrix", path)
     module = importlib.util.module_from_spec(spec)
     # Dataclass field resolution looks the module up in `sys.modules`.
@@ -249,9 +246,11 @@ class TestThePortsAreDistinct:
         }
         assert sup.Supervisor().upstream == config.API_PORT + 1
         assert len(set(ports.values())) == len(ports), (
-            f"two services would bind the same port: {ports}")
+            f"two services would bind the same port: {ports}"
+        )
         assert config.AGENT_PORT == config.API_PORT + 2, (
-            "the agent must sit above the reserved model-upstream port")
+            "the agent must sit above the reserved model-upstream port"
+        )
 
 
 # --------------------------------------------------------------------------
@@ -260,8 +259,7 @@ class TestThePortsAreDistinct:
 
 
 class TestTheListenerOutlivesTheModel:
-    def test_evict_leaves_the_listener_accepting_and_the_model_restarts(
-            self, control_server):
+    def test_evict_leaves_the_listener_accepting_and_the_model_restarts(self, control_server):
         supervisor, port, model, token = control_server
         control_thread = supervisor._stopping
 
@@ -269,15 +267,13 @@ class TestTheListenerOutlivesTheModel:
         assert _is_accepting(port)
 
         # e) POST /control {"action":"start"} with a valid token -> running=true.
-        status, payload = _post_control(port, {"action": "start"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "start"}, token="control-token")
         assert status == 200
         assert payload == {"action": "start", "running": True}
         assert model.starts == 1
 
         # b) POST /control {"action":"stop"} evicts the model.
-        status, payload = _post_control(port, {"action": "stop"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "stop"}, token="control-token")
         assert status == 200
         assert payload == {"action": "stop", "running": False}
         assert supervisor.running() is False
@@ -289,9 +285,12 @@ class TestTheListenerOutlivesTheModel:
         # d) the next client request lazily restarts the model.
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
         try:
-            conn.request("POST", "/v1/chat/completions",
-                         body=json.dumps({"prompt": "hi"}),
-                         headers={"Content-Type": "application/json"})
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"prompt": "hi"}),
+                headers={"Content-Type": "application/json"},
+            )
             response = conn.getresponse()
             assert response.status == 200
             assert json.loads(response.read())["choices"][0]["text"] == "stub"
@@ -310,14 +309,14 @@ class TestControlAuth:
     def test_without_a_token_is_401_even_from_loopback(self, control_server):
         """A local process must not be able to stop the model just by asking."""
         supervisor, port, model, _token = control_server
-        assert _post_control(port, {"action": "start"},
-                             token="control-token")[0] == 200
+        assert _post_control(port, {"action": "start"}, token="control-token")[0] == 200
         started = model.starts
         status, payload = _post_control(port, {"action": "stop"}, token=None)
         assert status == 401
         assert "token" in payload["error"]
         assert model.starts == started and supervisor.running(), (
-            "an unauthenticated stop must not evict")
+            "an unauthenticated stop must not evict"
+        )
 
     def test_a_wrong_token_is_401(self, control_server):
         _supervisor, port, _model, _token = control_server
@@ -345,27 +344,22 @@ class TestControlAuth:
         finally:
             conn.close()
 
-    def test_a_permissive_token_file_makes_control_unavailable(
-            self, control_server):
+    def test_a_permissive_token_file_makes_control_unavailable(self, control_server):
         """Group/other-readable is not a token: the path answers 503, not 200."""
         _supervisor, port, _model, token = control_server
         os.chmod(token, 0o644)
-        status, payload = _post_control(port, {"action": "stop"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "stop"}, token="control-token")
         assert status == 503
         assert "unusable" in payload["error"]
 
-    def test_a_missing_token_file_makes_control_unavailable(
-            self, control_server):
+    def test_a_missing_token_file_makes_control_unavailable(self, control_server):
         _supervisor, port, _model, token = control_server
         token.unlink()
-        status, payload = _post_control(port, {"action": "stop"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "stop"}, token="control-token")
         assert status == 503
         assert "unusable" in payload["error"]
 
-    def test_a_raising_start_is_answered_503_with_its_text(self, control_server,
-                                                           monkeypatch):
+    def test_a_raising_start_is_answered_503_with_its_text(self, control_server, monkeypatch):
         """A handler that dies leaves the client a FIN, not an answer. The proxy
         branch answers 503 for the same class; control must too."""
         supervisor, port, _model, _token = control_server
@@ -374,30 +368,27 @@ class TestControlAuth:
             raise RuntimeError("no verified model — run: mlxshard test <name>")
 
         monkeypatch.setattr(supervisor, "start", boom)
-        status, payload = _post_control(port, {"action": "start"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "start"}, token="control-token")
         assert status == 503
         assert payload["running"] is False
         assert "no verified model" in payload["error"]
         assert _is_accepting(port), "the handler thread must not take the listener"
 
-    def test_a_raising_evict_is_answered_503_with_its_text(self, control_server,
-                                                           monkeypatch):
+    def test_a_raising_evict_is_answered_503_with_its_text(self, control_server, monkeypatch):
         supervisor, port, _model, _token = control_server
-        assert _post_control(port, {"action": "start"},
-                             token="control-token")[0] == 200
+        assert _post_control(port, {"action": "start"}, token="control-token")[0] == 200
 
         def boom() -> None:
             raise OSError("cannot kill the peer's rank 1")
 
         monkeypatch.setattr(supervisor, "evict", boom)
-        status, payload = _post_control(port, {"action": "stop"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "stop"}, token="control-token")
         assert status == 503
         assert "cannot kill the peer" in payload["error"]
 
     def test_start_counts_as_activity_so_eviction_does_not_undo_it(
-            self, control_server, monkeypatch):
+        self, control_server, monkeypatch
+    ):
         """The normal case on a long-lived supervisor: the clock is stale, start
         reports running:true, and the next tick used to unload it again.
 
@@ -410,15 +401,15 @@ class TestControlAuth:
         supervisor.idle.last_activity -= 10
         assert supervisor.idle.should_evict(), "the pre-start clock is stale"
 
-        status, payload = _post_control(port, {"action": "start"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "start"}, token="control-token")
         assert status == 200 and payload["running"] is True
         assert not supervisor.idle.should_evict(), "start must count as activity"
 
         # One tick exactly as `idle_loop` runs it: the gate is closed, so no
         # evict happens and the operator's model stays up.
-        monkeypatch.setattr(supervisor, "evict",
-                            lambda: pytest.fail("a tick evicted the model just started"))
+        monkeypatch.setattr(
+            supervisor, "evict", lambda: pytest.fail("a tick evicted the model just started")
+        )
         if supervisor.idle.should_evict():
             supervisor.evict()
         assert supervisor.running() is True
@@ -437,7 +428,6 @@ class TestControlAuth:
 
     def test_an_unknown_action_is_400_with_the_reason(self, control_server):
         _supervisor, port, _model, _token = control_server
-        status, payload = _post_control(port, {"action": "explode"},
-                                        token="control-token")
+        status, payload = _post_control(port, {"action": "explode"}, token="control-token")
         assert status == 400
         assert "unknown action" in payload["error"]

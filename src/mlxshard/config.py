@@ -72,7 +72,7 @@ SUPERVISED_LOG = str(LOGS / "supervised.log")
 #: A real directory outside the tree makes that impossible.
 #: Rebuild with: uv venv --python 3.12 ~/mlxshard/.venv, then
 #: uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
-VENV_PY = (HOME / "mlxshard" / ".venv" / "bin" / "python")
+VENV_PY = HOME / "mlxshard" / ".venv" / "bin" / "python"
 
 #: The second Mac, as an ssh target (`user@host` or a `~/.ssh/config` alias).
 #:
@@ -182,7 +182,8 @@ def set_peer(peer: str) -> None:
         if blob is _UNREADABLE and CLUSTER_CONFIG.exists():
             raise ValueError(
                 f"{CLUSTER_CONFIG} exists but is not valid JSON; refusing to "
-                f"overwrite it — repair or remove the file first")
+                f"overwrite it — repair or remove the file first"
+            )
         current = blob if isinstance(blob, dict) else {}
         if peer.strip():
             current["peer"] = peer.strip()
@@ -276,8 +277,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 #: plausible. Derived from `REPO_ROOT` so the two can never disagree.
 SRC_ROOT = REPO_ROOT / "src"
 
-LAMQ_PY = Path(os.environ.get(
-    "MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
+LAMQ_PY = Path(os.environ.get("MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
 
 #: Context window a packed model is served with. `lamq serve` defaults to the
 #: same number, but it is passed explicitly so omp's fallback (used when a model's
@@ -527,6 +527,7 @@ class ModePolicy:
 # Reading a model's config
 # --------------------------------------------------------------------------
 
+
 def read_config(model_path: str) -> dict:
     """A model directory's `config.json`, or {} when it cannot be read.
 
@@ -688,7 +689,10 @@ def _run_probe(target: str, python: Path | None) -> dict[str, dict]:
     try:
         out = subprocess.run(
             [str(python), "-c", _CAPABILITIES_PROBE, target],
-            capture_output=True, text=True, timeout=300, check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return {}

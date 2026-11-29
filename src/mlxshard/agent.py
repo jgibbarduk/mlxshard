@@ -47,6 +47,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import launchd, pair, sync
 
+
 #: The package version, or "source" when running from a checkout. `/health`
 #: publishes it so a client can tell which agent it reached; a source checkout
 #: has no dist metadata and must not crash the server over a cosmetic header.
@@ -78,8 +79,7 @@ GET_ENDPOINTS: dict[str, str] = {
 #: loopback gate to `/shutdown` and no GET may be dispatched there. `/start`
 #: and `/stop` are lifecycle verbs: they forward to the supervisor's one
 #: `/control` path rather than owning a model themselves.
-POST_ENDPOINTS: frozenset[str] = frozenset(
-    {"/reload", "/shutdown", "/start", "/stop"})
+POST_ENDPOINTS: frozenset[str] = frozenset({"/reload", "/shutdown", "/start", "/stop"})
 
 
 class _Token:
@@ -216,8 +216,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         """
         # `self.headers` is passed as the Mapping it is, so the header lookup
         # stays case-insensitive; `dict(...)` would freeze the client's casing.
-        return launchd.bearer_ok(self.headers,
-                                 expected=self.server.token.bytes)[0] == launchd.OK
+        return launchd.bearer_ok(self.headers, expected=self.server.token.bytes)[0] == launchd.OK
 
     def _deny(self) -> None:
         self._fail(401, launchd.TOKEN_REFUSAL)
@@ -243,8 +242,7 @@ class AgentHandler(BaseHTTPRequestHandler):
             return False
         if address.is_loopback:
             return True
-        return any(address == ipaddress.ip_address(local)
-                   for local in self.server.addresses)
+        return any(address == ipaddress.ip_address(local) for local in self.server.addresses)
 
     def _origin_ok(self) -> bool:
         """Reject a cross-origin request: this agent has no browser clients."""
@@ -427,21 +425,28 @@ class AgentHandler(BaseHTTPRequestHandler):
         # Cluster field froze the value when the dataclass was defined, so a
         # repointed API port would send this verb to the old listener.
         result = agentclient.command(
-            "control", method="POST", body={"action": action},
-            host="127.0.0.1", port=config.API_PORT,
-            timeout=budget, bearer=self.server.token.bytes.decode("utf-8"))
+            "control",
+            method="POST",
+            body={"action": action},
+            host="127.0.0.1",
+            port=config.API_PORT,
+            timeout=budget,
+            bearer=self.server.token.bytes.decode("utf-8"),
+        )
         if result.unreachable:
             if result.refused:
                 self._fail(
                     503,
                     "the supervisor is not running; its launchd job is "
                     "KeepAlive false, so it is not restarted automatically — "
-                    "fix: mlxshard autostart install (or log in again)")
+                    "fix: mlxshard autostart install (or log in again)",
+                )
             else:
                 self._fail(
                     504,
                     f"the supervisor did not answer within {budget:.0f}s; the "
-                    "operation may still be running — check: mlxshard ps")
+                    "operation may still be running — check: mlxshard ps",
+                )
             return
         if result.ok:
             self._send(200, result.payload or {})
@@ -543,12 +548,10 @@ class AgentServer(ThreadingHTTPServer):
     #: an unauthenticated flood cannot exhaust the process's thread table.
     MAX_WORKERS = 32
 
-    def __init__(self, address, handler, token: _Token,
-                 addresses: list[str] | None = None):
+    def __init__(self, address, handler, token: _Token, addresses: list[str] | None = None):
         self.token = token
         self.started_at = time.time()
-        self.addresses = (list(addresses) if addresses is not None
-                          else pair.local_addresses())
+        self.addresses = list(addresses) if addresses is not None else pair.local_addresses()
         self._workers = threading.BoundedSemaphore(self.MAX_WORKERS)
         super().__init__(address, handler)
 

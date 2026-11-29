@@ -25,8 +25,7 @@ from .shell import log
 
 #: THE action list. `cli.py`'s `Literal` is built from this, so a new action is
 #: added once and cannot be offered by the parser but missing from the dispatch.
-ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token",
-           "start", "stop")
+ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token", "start", "stop")
 Action = Literal[*ACTIONS]
 
 #: The consequence of the settled one-token-per-cluster decision, said out loud.
@@ -35,7 +34,8 @@ Action = Literal[*ACTIONS]
 #: stay silent about that — it is not something an operator can infer.
 _SHARED_TOKEN_WARNING = (
     "the token is shared with the peer: a compromise of either Mac reaches "
-    "both control planes (per-host tokens are deferred)")
+    "both control planes (per-host tokens are deferred)"
+)
 
 
 def _service_root() -> Path:
@@ -100,8 +100,7 @@ def cmd_agent(action: Action = "status") -> int:
     }
     handler = handlers.get(action)
     if handler is None:
-        log(f"unknown agent action {action!r}; expected one of: "
-            f"{', '.join(ACTIONS)}")
+        log(f"unknown agent action {action!r}; expected one of: {', '.join(ACTIONS)}")
         return EXIT_USAGE
     return handler()
 
@@ -128,13 +127,17 @@ def _uninstall() -> int:
     service = agent_service()
     was_installed = service.plist.exists()
     launchd.uninstall(service)
-    print(f"agent uninstalled ({service.label} "
-          f"{'removed from' if was_installed else 'was already absent from'} "
-          f"launchd)")
-    print(f"token KEPT at {config.AGENT_TOKEN_FILE} — so a reinstall does not "
-          f"invalidate the token this Mac already uses; the peer keeps whatever "
-          f"copy it has — run `mlxshard sync --action token` to give both Macs "
-          f"the same one")
+    print(
+        f"agent uninstalled ({service.label} "
+        f"{'removed from' if was_installed else 'was already absent from'} "
+        f"launchd)"
+    )
+    print(
+        f"token KEPT at {config.AGENT_TOKEN_FILE} — so a reinstall does not "
+        f"invalidate the token this Mac already uses; the peer keeps whatever "
+        f"copy it has — run `mlxshard sync --action token` to give both Macs "
+        f"the same one"
+    )
     return EXIT_OK
 
 
@@ -146,8 +149,7 @@ def _status() -> int:
         return EXIT_OK
     loaded, state = launchd.status(service)
     if not loaded:
-        print(f"agent: installed but not loaded ({state}) — "
-              f"fix: mlxshard agent install")
+        print(f"agent: installed but not loaded ({state}) — fix: mlxshard agent install")
         return EXIT_FAIL
     result = agentclient.command("health")
     if not result.ok:
@@ -156,10 +158,14 @@ def _status() -> int:
     payload = result.payload or {}
     version = str(payload.get("version") or "")
     uptime = payload.get("uptime")
-    details = [part for part in (
-        f"version {version}" if version else "",
-        f"up {uptime}s" if uptime is not None else "",
-    ) if part]
+    details = [
+        part
+        for part in (
+            f"version {version}" if version else "",
+            f"up {uptime}s" if uptime is not None else "",
+        )
+        if part
+    ]
     suffix = f" ({', '.join(details)})" if details else ""
     print(f"agent: loaded and answering{suffix}")
     return EXIT_OK
@@ -183,8 +189,7 @@ def _shutdown() -> int:
     if not result.ok:
         log(f"shutdown failed: {result.error()}")
         return EXIT_FAIL
-    print("agent shutting down; it stays stopped until the next login or "
-          "`mlxshard agent install`")
+    print("agent shutting down; it stays stopped until the next login or `mlxshard agent install`")
     return EXIT_OK
 
 
@@ -225,8 +230,7 @@ def _token() -> int:
     path = config.AGENT_TOKEN_FILE
     if not path.exists():
         log(f"token: {path} — not created yet; fix: mlxshard agent install")
-        log("  `mlxshard agent status` is the authority on whether the agent "
-            "is actually installed")
+        log("  `mlxshard agent status` is the authority on whether the agent is actually installed")
         return EXIT_FAIL
     ok, reason = launchd.token_problem(path)
     try:
@@ -258,22 +262,24 @@ def agent_check() -> int:
         print("agent: not installed here")
         return 0
     if not token_exists:
-        print(f"agent: installed but the token is missing "
-              f"({config.AGENT_TOKEN_FILE}) — the daemon refuses to start; "
-              f"fix: mlxshard agent install")
+        print(
+            f"agent: installed but the token is missing "
+            f"({config.AGENT_TOKEN_FILE}) — the daemon refuses to start; "
+            f"fix: mlxshard agent install"
+        )
         return 1
     loaded, state = launchd.status(service)
     if not plist_exists or not loaded:
-        print(f"agent: installed but not loaded ({state}) — "
-              f"fix: mlxshard agent install")
+        print(f"agent: installed but not loaded ({state}) — fix: mlxshard agent install")
         return 1
     result = agentclient.command("health")
     if result.unreachable:
         print(f"agent: loaded but unreachable on port {config.AGENT_PORT}")
         return 1
     if result.status == 401:
-        print(f"agent: loaded, token refused — {result.error()}; "
-              f"token file {config.AGENT_TOKEN_FILE}")
+        print(
+            f"agent: loaded, token refused — {result.error()}; token file {config.AGENT_TOKEN_FILE}"
+        )
         return 1
     if result.status == 403:
         print(f"agent: loaded but refused — {result.error()}")
@@ -296,13 +302,14 @@ def agent_check() -> int:
         # Named, but not counted as a problem: the LOCAL agent is healthy, and a
         # fresh pair has not run the token sync yet. Failing doctor here would
         # make every fresh pair look broken; `sync token` is the fix it names.
-        print(f"agent: loaded and answering; the peer agent answered "
-              f"{answer.status} — its token differs; fix: "
-              f"mlxshard sync --action token")
+        print(
+            f"agent: loaded and answering; the peer agent answered "
+            f"{answer.status} — its token differs; fix: "
+            f"mlxshard sync --action token"
+        )
         return 0
     if answer.unreachable:
-        print(f"agent: loaded and answering — peer {peer} "
-              f"({answer.error()})")
+        print(f"agent: loaded and answering — peer {peer} ({answer.error()})")
         return 0
     print(f"agent: loaded and answering — peer {peer}")
     return 0

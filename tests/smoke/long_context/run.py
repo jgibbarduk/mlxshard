@@ -65,15 +65,18 @@ def build_corpus(root: Path) -> tuple[str, str, str]:
         raise SystemExit(f"corpus is not failing as expected: {detail}")
 
     files = sorted(p for p in project.rglob("*.py") if "test_" not in p.name)
-    corpus = "\n\n".join(
-        f"### FILE: {p.relative_to(project)}\n{p.read_text()}" for p in files
-    )
+    corpus = "\n\n".join(f"### FILE: {p.relative_to(project)}\n{p.read_text()}" for p in files)
     output = subprocess.run(
         [sys.executable, "-m", "pytest", "test_target.py", "-q"],
-        cwd=project, capture_output=True, text=True,
+        cwd=project,
+        capture_output=True,
+        text=True,
     )
-    print(f"corpus: {modules} modules, {len(corpus):,} chars "
-          f"(~{len(corpus) // 35 / 100:.1f}k tokens), {detail}", flush=True)
+    print(
+        f"corpus: {modules} modules, {len(corpus):,} chars "
+        f"(~{len(corpus) // 35 / 100:.1f}k tokens), {detail}",
+        flush=True,
+    )
     return corpus, (project / "test_target.py").read_text(), output.stdout + output.stderr
 
 
@@ -91,22 +94,25 @@ def grade(root: Path, reply: str) -> tuple[bool, str]:
     module.write_text(extract_code(reply))
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "test_target.py", "-q"],
-        cwd=root, capture_output=True, text=True,
+        cwd=root,
+        capture_output=True,
+        text=True,
     )
     return result.returncode == 0, (result.stdout + result.stderr).strip()
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keep", action="store_true",
-                        help="keep the corpus for inspection")
+    parser.add_argument("--keep", action="store_true", help="keep the corpus for inspection")
     parser.add_argument("--max-tokens", type=int, default=3000)
     args = parser.parse_args()
 
     health = api.healthy(CLUSTER_DEFAULT)
     if not health:
-        print(f"no server on :{CLUSTER_DEFAULT.api_port} — run `mlx use <name>` first",
-              file=sys.stderr)
+        print(
+            f"no server on :{CLUSTER_DEFAULT.api_port} — run `mlx use <name>` first",
+            file=sys.stderr,
+        )
         return 2
 
     corpus, tests, output = build_corpus(DEFAULT_ROOT)

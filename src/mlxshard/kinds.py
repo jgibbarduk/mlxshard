@@ -107,14 +107,16 @@ def table_rows(models: dict, sizes: dict[str, int]) -> dict[str, list[tuple[str,
         kind = normalize(entry.kind)
         if kind == DEFAULT_KIND:
             continue
-        grouped.setdefault(kind, []).append((
-            entry.name,
-            human_size(sizes.get(entry.name, 0)),
-            runtime_for(kind),
-            resolutions(entry),
-            "yes" if entry.verified else "no",
-            human_age(entry.verified_at) if entry.verified else "Never",
-        ))
+        grouped.setdefault(kind, []).append(
+            (
+                entry.name,
+                human_size(sizes.get(entry.name, 0)),
+                runtime_for(kind),
+                resolutions(entry),
+                "yes" if entry.verified else "no",
+                human_age(entry.verified_at) if entry.verified else "Never",
+            )
+        )
     return grouped
 
 

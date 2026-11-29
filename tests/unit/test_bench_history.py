@@ -19,9 +19,18 @@ def db(tmp_path):
 
 
 def _row(**kw):
-    base = dict(model="GLM-4.7-Flash-4bit", arch="glm4_moe_lite", kind="MoE",
-                layers=47, gib=15.7, mode="shard", ctx=1500,
-                prefill_s=2.58, decode_tps=36.44, repeat=2)
+    base = dict(
+        model="GLM-4.7-Flash-4bit",
+        arch="glm4_moe_lite",
+        kind="MoE",
+        layers=47,
+        gib=15.7,
+        mode="shard",
+        ctx=1500,
+        prefill_s=2.58,
+        decode_tps=36.44,
+        repeat=2,
+    )
     base.update(kw)
     return base
 
@@ -100,15 +109,15 @@ class TestSchemaVersioning:
     def test_fresh_db_records_the_schema_version(self, db):
         bench_history.record(db, _row())
         conn = sqlite3.connect(db)
-        version = conn.execute(
-            "SELECT value FROM _meta WHERE key='schema_version'").fetchone()[0]
+        version = conn.execute("SELECT value FROM _meta WHERE key='schema_version'").fetchone()[0]
         conn.close()
         assert int(version) == bench_history.SCHEMA_VERSION
 
     def test_migrations_are_contiguous_from_one(self):
         """A gap would skip a rung and leave the schema half-built."""
         assert [r.version for r in bench_history.MIGRATIONS] == list(
-            range(1, len(bench_history.MIGRATIONS) + 1))
+            range(1, len(bench_history.MIGRATIONS) + 1)
+        )
 
     def test_an_old_db_is_upgraded_in_place(self, db):
         """A v1 database (no arch/kind columns) gains them without losing rows."""

@@ -24,8 +24,15 @@ from .registry import ModelEntry, with_disk
 from .shell import Shell, log
 
 
-def image(prompt: str, out: str = "", size: str = "", seed: int = -1,
-          steps: int = 0, model: str = "", json_output: bool = False) -> int:
+def image(
+    prompt: str,
+    out: str = "",
+    size: str = "",
+    seed: int = -1,
+    steps: int = 0,
+    model: str = "",
+    json_output: bool = False,
+) -> int:
     """Generate one image with mflux. Refuses while an LLM is resident."""
     from . import image as runtime
 
@@ -37,15 +44,21 @@ def image(prompt: str, out: str = "", size: str = "", seed: int = -1,
         return FAIL
     if _refuse_while_serving("image"):
         return FAIL
-    target = Path(out) if out else runtime.default_output(prompt, seed,
-                                                          directory=PICTURES)
+    target = Path(out) if out else runtime.default_output(prompt, seed, directory=PICTURES)
     target.parent.mkdir(parents=True, exist_ok=True)
-    log(f"{width}x{height}, {steps or runtime.DEFAULT_STEPS} steps — one process, "
-        f"~26 s at 512 and ~105 s at 1024")
+    log(
+        f"{width}x{height}, {steps or runtime.DEFAULT_STEPS} steps — one process, "
+        f"~26 s at 512 and ~105 s at 1024"
+    )
     try:
         result = runtime.generate(
-            VENV_PY, entry_path(entry), prompt=prompt, out=target,
-            width=width, height=height, steps=steps or runtime.DEFAULT_STEPS,
+            VENV_PY,
+            entry_path(entry),
+            prompt=prompt,
+            out=target,
+            width=width,
+            height=height,
+            steps=steps or runtime.DEFAULT_STEPS,
             seed=seed,
         )
     except runtime.GenerationFailed as exc:
@@ -54,8 +67,14 @@ def image(prompt: str, out: str = "", size: str = "", seed: int = -1,
     return _report_result(result, json_output=json_output)
 
 
-def say(text: str, out: str = "", voice: str = "", seed: int = 0,
-        model: str = "", json_output: bool = False) -> int:
+def say(
+    text: str,
+    out: str = "",
+    voice: str = "",
+    seed: int = 0,
+    model: str = "",
+    json_output: bool = False,
+) -> int:
     """Read one text with Libra-TTS."""
     from . import tts
 
@@ -72,16 +91,24 @@ def say(text: str, out: str = "", voice: str = "", seed: int = 0,
     target.parent.mkdir(parents=True, exist_ok=True)
     log(f"reading {len(text)} characters as {voice}")
     try:
-        result = tts.synthesize(VENV_PY, entry_path(entry), text=text,
-                                voice=voice, out=target, seed=seed)
+        result = tts.synthesize(
+            VENV_PY, entry_path(entry), text=text, voice=voice, out=target, seed=seed
+        )
     except tts.SynthesisFailed as exc:
         log(str(exc))
         return FAIL
     return _report_result(result, json_output=json_output)
 
 
-def video(prompt: str, out: str = "", size: str = "", frames: int = 0,
-          seed: int = -1, model: str = "", json_output: bool = False) -> int:
+def video(
+    prompt: str,
+    out: str = "",
+    size: str = "",
+    frames: int = 0,
+    seed: int = -1,
+    model: str = "",
+    json_output: bool = False,
+) -> int:
     """Render one clip with LTX-2.5. Minutes, not seconds."""
     from . import video as runtime
 
@@ -96,12 +123,22 @@ def video(prompt: str, out: str = "", size: str = "", frames: int = 0,
 
     target = Path(out) if out else runtime.default_output(prompt, seed)
     target.parent.mkdir(parents=True, exist_ok=True)
-    log(f"{width}x{height}, {'auto duration' if frames <= 0 else f'{frames} frames'} "
-        f"— a 480p clip is ~4 minutes on this class of Mac")
+    log(
+        f"{width}x{height}, {'auto duration' if frames <= 0 else f'{frames} frames'} "
+        f"— a 480p clip is ~4 minutes on this class of Mac"
+    )
     try:
-        result = runtime.clip(VENV_PY, entry_path(entry), prompt=prompt, out=target,
-                              width=width, height=height, frames=max(0, frames),
-                              frame_rate=runtime.DEFAULT_FRAME_RATE, seed=seed)
+        result = runtime.clip(
+            VENV_PY,
+            entry_path(entry),
+            prompt=prompt,
+            out=target,
+            width=width,
+            height=height,
+            frames=max(0, frames),
+            frame_rate=runtime.DEFAULT_FRAME_RATE,
+            seed=seed,
+        )
     except runtime.ClipFailed as exc:
         log(str(exc))
         return FAIL
@@ -121,8 +158,10 @@ def _one_shot_entry(kind: str, name: str) -> ModelEntry | None:
         log(f"{named} — run: mlxshard use <{kind}-model>")
         return None
     if not entry.verified:
-        log(f"{entry.name} is not verified (failed: "
-            f"{', '.join(entry.failed_gates())}) — run: mlxshard test {entry.name}")
+        log(
+            f"{entry.name} is not verified (failed: "
+            f"{', '.join(entry.failed_gates())}) — run: mlxshard test {entry.name}"
+        )
         return None
     return entry
 
@@ -152,8 +191,7 @@ def _refuse_while_serving(what: str) -> bool:
     if pair.status(CLUSTER_DEFAULT, shell=shell)[0]:
         log(f"a model is serving; stop it first ({what} does not co-fit with it): mlxshard stop")
     else:
-        log(f"a stopped pair still holds memory ({what} does not co-fit with it): "
-            "mlxshard stop")
+        log(f"a stopped pair still holds memory ({what} does not co-fit with it): mlxshard stop")
     return True
 
 
@@ -164,8 +202,7 @@ def _report_result(result: dict, *, json_output: bool) -> int:
         return OK
     size = human_size(int(result.get("bytes") or 0))
     seconds = result.get("seconds")
-    print(f"{result.get('path')}  ({size}"
-          + (f", {seconds}s" if seconds else "") + ")")
+    print(f"{result.get('path')}  ({size}" + (f", {seconds}s" if seconds else "") + ")")
     return OK
 
 

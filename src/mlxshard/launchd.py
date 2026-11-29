@@ -84,8 +84,9 @@ def token_state(path: Path) -> tuple[str, str]:
     if not token:
         return "empty", f"{path} is empty"
     if path.stat().st_mode & 0o077:
-        return "permissive", (f"{path} is group- or other-readable "
-                              f"(mode 0o077 set); fix: chmod 600 {path}")
+        return "permissive", (
+            f"{path} is group- or other-readable (mode 0o077 set); fix: chmod 600 {path}"
+        )
     return "ok", ""
 
 
@@ -106,8 +107,9 @@ UNAUTHORISED = 401
 UNAVAILABLE = 503
 
 
-def bearer_ok(headers: Mapping[str, str], path: Path | None = None,
-              expected: bytes | None = None) -> tuple[int, str]:
+def bearer_ok(
+    headers: Mapping[str, str], path: Path | None = None, expected: bytes | None = None
+) -> tuple[int, str]:
     """`(status, reason)`: the ONE bearer-header check, beside `token_state`.
 
     `status` is `OK` (200), `UNAUTHORISED` (401) or `UNAVAILABLE` (503); `reason`
@@ -225,16 +227,14 @@ def render(service: Service) -> bytes:
     return plistlib.dumps(payload)
 
 
-def supervisor(repo: Path, python: Path,
-               idle_seconds: int = DEFAULT_IDLE_SECONDS) -> Service:
+def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECONDS) -> Service:
     """The supervisor's service: start at login, do not crash-loop a model load."""
     return Service(
         label=LABEL,
         plist=_launch_agents() / f"{LABEL}.plist",
         log=LOG,
         keep_alive=False,
-        program=[str(python), "-m", "mlxshard.supervisor",
-                 "--idle", str(idle_seconds)],
+        program=[str(python), "-m", "mlxshard.supervisor", "--idle", str(idle_seconds)],
         working_dir=repo,
         env={"PYTHONPATH": str(repo)},
     )
@@ -280,8 +280,7 @@ def install(service: Service) -> Installed:
     if result.returncode == 0:
         return Installed(service.plist)
     error = (getattr(result, "stderr", "") or "").strip()
-    return Installed(service.plist,
-                     error or f"launchctl bootstrap exited {result.returncode}")
+    return Installed(service.plist, error or f"launchctl bootstrap exited {result.returncode}")
 
 
 def uninstall(service: Service) -> None:
@@ -355,13 +354,14 @@ def ensure_token(path: Path | None = None) -> Path:
             raise TokenRefused(
                 f"refusing to overwrite {target}: mode is group- or "
                 f"other-readable; run `chmod 600 {target}` to keep it, "
-                f"or delete it to mint a new one")
+                f"or delete it to mint a new one"
+            )
         if code in ("missing", "empty"):
             # No secret exists yet, so minting at 0600 both creates the token
             # and tightens a permissive placeholder.
             store.write_bytes_atomic(
-                target, secrets.token_urlsafe(TOKEN_BYTES).encode("utf-8"),
-                TOKEN_MODE)
+                target, secrets.token_urlsafe(TOKEN_BYTES).encode("utf-8"), TOKEN_MODE
+            )
             return target
         raise TokenRefused(f"refusing to replace {target}: {_reason}")
 
@@ -407,11 +407,13 @@ def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedPro
     "not loaded / refused" path then says so in its own words.
     """
     try:
-        return subprocess.run(["launchctl", *args], capture_output=capture_text,
-                              text=capture_text, check=False)
+        return subprocess.run(
+            ["launchctl", *args], capture_output=capture_text, text=capture_text, check=False
+        )
     except FileNotFoundError:
         return subprocess.CompletedProcess(
-            ["launchctl", *args], 127, "", "launchctl: command not found")
+            ["launchctl", *args], 127, "", "launchctl: command not found"
+        )
 
 
 def _launch_agents() -> Path:

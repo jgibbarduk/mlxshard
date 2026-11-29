@@ -75,8 +75,7 @@ def probe_budget(kind: str) -> float:
     if kind in ("start", "stop"):
         from . import supervisor
 
-        return (supervisor.START_BUDGET if kind == "start"
-                else supervisor.STOP_BUDGET)
+        return supervisor.START_BUDGET if kind == "start" else supervisor.STOP_BUDGET
     return PROBE_BUDGETS.get(kind, DEFAULT_PROBE_BUDGET)
 
 
@@ -91,8 +90,7 @@ def log(msg: str) -> None:
 #: ceiling and the peer's must be measured by the identical expression, or the
 #: memory gate compares two numbers it obtained two different ways.
 MLX_WORKING_SET_PROBE = (
-    "import mlx.core as mx\n"
-    "print(int(mx.device_info()['max_recommended_working_set_size']))\n"
+    "import mlx.core as mx\nprint(int(mx.device_info()['max_recommended_working_set_size']))\n"
 )
 
 
@@ -165,8 +163,9 @@ def int_field(answer: dict, key: str, default: int) -> int:
     return default
 
 
-def run_shell_local(shell: object, command: str, *, timeout: float = 30,
-                    stdin: str | None = None) -> subprocess.CompletedProcess:
+def run_shell_local(
+    shell: object, command: str, *, timeout: float = 30, stdin: str | None = None
+) -> subprocess.CompletedProcess:
     """Run one shell command string on THIS machine through the Shell seam.
 
     The local half of every probe. It goes through `Shell.local` rather than a
@@ -178,7 +177,9 @@ def run_shell_local(shell: object, command: str, *, timeout: float = 30,
     local = getattr(shell, "local", None)
     if local is None:
         return subprocess.CompletedProcess(
-            ["/bin/sh", "-c", command], NO_PEER_RC, "",
+            ["/bin/sh", "-c", command],
+            NO_PEER_RC,
+            "",
             "no local runner on this shell",
         )
     return local(["/bin/sh", "-c", command], timeout=timeout, stdin=stdin)
@@ -210,19 +211,24 @@ class Shell:
         #: The ssh child holding rank 1 open; see remote_detached.
         self._rank1: subprocess.Popen | None = None
 
-    def local(self, cmd: Sequence[str], *, timeout: float = 120,
-              stdin: str | None = None) -> subprocess.CompletedProcess:
+    def local(
+        self, cmd: Sequence[str], *, timeout: float = 120, stdin: str | None = None
+    ) -> subprocess.CompletedProcess:
         """Run a local command, capturing output. Never raises on exit code."""
         try:
             return subprocess.run(
-                list(cmd), capture_output=True, text=True,
-                timeout=timeout, input=stdin,
+                list(cmd),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                input=stdin,
             )
         except subprocess.TimeoutExpired as exc:
             return subprocess.CompletedProcess(list(cmd), 124, "", f"timeout: {exc}")
 
-    def remote(self, cmd: str, *, timeout: float = 120,
-               stdin: str | None = None) -> subprocess.CompletedProcess:
+    def remote(
+        self, cmd: str, *, timeout: float = 120, stdin: str | None = None
+    ) -> subprocess.CompletedProcess:
         """Run a shell command on the peer with a usable PATH.
 
         No peer configured is not an ssh failure: there is nobody to ask. It
@@ -232,23 +238,31 @@ class Shell:
         """
         if not self.cluster.peer_configured:
             return subprocess.CompletedProcess(
-                ["ssh"], NO_PEER_RC,
-                "", "no peer configured: set MLX_PEER to an ssh target",
+                ["ssh"],
+                NO_PEER_RC,
+                "",
+                "no peer configured: set MLX_PEER to an ssh target",
             )
         full = f"export PATH={self.cluster.remote_path}; {cmd}"
         return self.local(
             ["ssh", "-o", "BatchMode=yes", self.cluster.peer, full],
-            timeout=timeout, stdin=stdin,
+            timeout=timeout,
+            stdin=stdin,
         )
 
-    def spawn(self, cmd: Sequence[str], *, log_path: str,
-              env: dict[str, str] | None = None) -> subprocess.Popen:
+    def spawn(
+        self, cmd: Sequence[str], *, log_path: str, env: dict[str, str] | None = None
+    ) -> subprocess.Popen:
         """Start a detached long-lived process whose output goes to a file."""
         handle = _open_log(log_path)
         try:
             return subprocess.Popen(
-                list(cmd), env=env, stdout=handle, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, start_new_session=True,
+                list(cmd),
+                env=env,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
             )
         finally:
             handle.close()  # the child keeps its own descriptor
@@ -271,15 +285,14 @@ class Shell:
         the peer again.
         """
         if not self.cluster.peer_configured:
-            raise RuntimeError(
-                "no peer configured: set MLX_PEER to an ssh target to shard"
-            )
+            raise RuntimeError("no peer configured: set MLX_PEER to an ssh target to shard")
         full = f"export PATH={self.cluster.remote_path}; exec {cmd}"
         handle = _open_log(RANK1_LOG)
         try:
             self._rank1 = subprocess.Popen(
                 ["ssh", "-o", "BatchMode=yes", self.cluster.peer, full],
-                stdout=handle, stderr=subprocess.STDOUT,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
             )
         finally:
@@ -298,8 +311,7 @@ class Shell:
             return ""
         return f"rank 1 exited with {code}; see peer {RANK1_LOG}"
 
-    def probe(self, kind: str, *, timeout: float | None = None,
-              **params) -> dict | None:
+    def probe(self, kind: str, *, timeout: float | None = None, **params) -> dict | None:
         """Ask the peer's agent one read-only question; None when it cannot answer.
 
         The seam group B completes. Every read-only peer probe now has one

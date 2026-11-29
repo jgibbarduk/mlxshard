@@ -102,9 +102,12 @@ def _parse_target(raw: str) -> _Target:
     if not text:
         return _Target()
     if "://" in text:
-        return _Target(error=(
-            f"peer {text!r} is a URL; the agent takes host[:port], "
-            "e.g. MLX_AGENT_URL=10.99.0.2:8422"))
+        return _Target(
+            error=(
+                f"peer {text!r} is a URL; the agent takes host[:port], "
+                "e.g. MLX_AGENT_URL=10.99.0.2:8422"
+            )
+        )
     try:
         split = urlsplit(f"//{text}")
         host = split.hostname or ""
@@ -117,9 +120,12 @@ def _parse_target(raw: str) -> _Target:
         try:
             ipaddress.ip_address(host)
         except ValueError:
-            return _Target(error=(
-                f"peer {host!r} is not a literal IP, so the agent's Host "
-                "allowlist would refuse it; set MLX_AGENT_URL=<ip>[:port]"))
+            return _Target(
+                error=(
+                    f"peer {host!r} is not a literal IP, so the agent's Host "
+                    "allowlist would refuse it; set MLX_AGENT_URL=<ip>[:port]"
+                )
+            )
     return _Target(host, port)
 
 
@@ -134,8 +140,7 @@ def _agent_target(host: str = "") -> _Target:
     """
     from . import config
 
-    return _parse_target(host or config.AGENT_URL
-                         or os.environ.get("MLX_AGENT_HOST", ""))
+    return _parse_target(host or config.AGENT_URL or os.environ.get("MLX_AGENT_HOST", ""))
 
 
 def target_problem(host: str = "") -> str:
@@ -250,10 +255,17 @@ class Result:
         return f"{self.status} {hint}"
 
 
-def command(kind: str, *, method: str = "GET", body: dict | None = None,
-            host: str = "", port: int | None = None,
-            timeout: float | None = None, bearer: str | None = None,
-            **params) -> Result:
+def command(
+    kind: str,
+    *,
+    method: str = "GET",
+    body: dict | None = None,
+    host: str = "",
+    port: int | None = None,
+    timeout: float | None = None,
+    bearer: str | None = None,
+    **params,
+) -> Result:
     """Run one request against a node agent; the ONLY transport in this file.
 
     GETs answer in the path; POSTs in the body. The verb is a parameter, not
@@ -321,8 +333,7 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
     except TimeoutError:
         # Alive but silent within the budget — NOT absence. Naming the budget
         # stops a caller reporting a live operation as a dead service.
-        return Result(None, {"error": f"no answer within {budget:.0f}s",
-                             "timeout": True})
+        return Result(None, {"error": f"no answer within {budget:.0f}s", "timeout": True})
     except (OSError, http.client.HTTPException):
         # OSError covers a reset connection; HTTPException a malformed line.
         return Result(None, None)
@@ -345,8 +356,9 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
     return Result(status, decoded if isinstance(decoded, dict) else None)
 
 
-def probe(kind: str, *, host: str = "", port: int | None = None,
-          timeout: float | None = None, **params) -> dict | None:
+def probe(
+    kind: str, *, host: str = "", port: int | None = None, timeout: float | None = None, **params
+) -> dict | None:
     """GET one read-only fact from a node agent; None when it cannot answer.
 
     The thin wrapper over `command` the read callers have always had: `probe`

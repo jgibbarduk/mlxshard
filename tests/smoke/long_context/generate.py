@@ -73,8 +73,7 @@ def module_source(pkg: str, name: str) -> str:
             "    return [v for v in values if v.weight >= floor]",
             "",
             "",
-            f"def {name}_merge_{index}(a: {name.title()}0, b: {name.title()}0)"
-            f" -> {name.title()}0:",
+            f"def {name}_merge_{index}(a: {name.title()}0, b: {name.title()}0) -> {name.title()}0:",
             '    """Merge two values, preferring the heavier."""',
             "    return a if a.weight >= b.weight else b",
             "",

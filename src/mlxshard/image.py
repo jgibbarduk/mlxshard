@@ -61,7 +61,7 @@ _STDERR_TAIL = 40
 #: asserts the scheduler config rather than trusting this alone.
 DEFAULT_STEPS = 8
 
-_CHILD_BODY = r'''
+_CHILD_BODY = r"""
 import argparse
 import json
 import sys
@@ -140,7 +140,7 @@ def main() -> None:
 
 
 main()
-'''
+"""
 
 #: The child script. Its `RESULT_PREFIX` comes from `proc`, never a second copy:
 #: tqdm owns stderr, so stdout carries this sentinel and the payload.
@@ -193,9 +193,17 @@ def is_image_files(paths) -> bool:
     return all(any(n.startswith(part + "/") for n in names) for part in _PACK_PARTS)
 
 
-def generate_argv(python: str | os.PathLike, model_path: str | os.PathLike, *,
-                  prompt: str, out: str | os.PathLike, width: int, height: int,
-                  steps: int, seed: int) -> list[str]:
+def generate_argv(
+    python: str | os.PathLike,
+    model_path: str | os.PathLike,
+    *,
+    prompt: str,
+    out: str | os.PathLike,
+    width: int,
+    height: int,
+    steps: int,
+    seed: int,
+) -> list[str]:
     """The `python -c` argv that generates one image in a fresh process.
 
     Pure, so the payload can be inspected without launching 9.4 GB of weights.
@@ -220,8 +228,7 @@ def _slug(prompt: str) -> str:
     return kinds.slug(prompt, fallback="image")
 
 
-def default_output(prompt: str, seed: int, *,
-                   directory: str | os.PathLike) -> Path:
+def default_output(prompt: str, seed: int, *, directory: str | os.PathLike) -> Path:
     """`<directory>/<slug>-<seed>.png`.
 
     The seed is in the name so a re-run does not collide with the last one, which
@@ -230,17 +237,33 @@ def default_output(prompt: str, seed: int, *,
     return Path(directory) / f"{_slug(prompt)}-{seed}.png"
 
 
-def generate(python: str | os.PathLike, model_path: str | os.PathLike, *,
-             prompt: str, out: str | os.PathLike, width: int, height: int,
-             steps: int, seed: int) -> dict:
+def generate(
+    python: str | os.PathLike,
+    model_path: str | os.PathLike,
+    *,
+    prompt: str,
+    out: str | os.PathLike,
+    width: int,
+    height: int,
+    steps: int,
+    seed: int,
+) -> dict:
     """Generate one image and return `{path, width, height, seconds, peak_gib}`.
 
     stderr is captured rather than streamed in this layer; a caller that wants
     mflux's step progress can read it from the raised exception, and stdout stays
     reserved for the result payload.
     """
-    argv = generate_argv(python, model_path, prompt=prompt, out=out, width=width,
-                         height=height, steps=steps, seed=seed)
+    argv = generate_argv(
+        python,
+        model_path,
+        prompt=prompt,
+        out=out,
+        width=width,
+        height=height,
+        steps=steps,
+        seed=seed,
+    )
     completed = subprocess.run(argv, capture_output=True, text=True)
     result = parse_result(completed.returncode, completed.stdout)
     if result is None:
@@ -248,8 +271,9 @@ def generate(python: str | os.PathLike, model_path: str | os.PathLike, *,
     return result
 
 
-def test_gates(model_path: str | os.PathLike, python: str | os.PathLike, *,
-               directory: str | os.PathLike) -> dict[str, bool]:
+def test_gates(
+    model_path: str | os.PathLike, python: str | os.PathLike, *, directory: str | os.PathLike
+) -> dict[str, bool]:
     """Prove generation at every gate resolution, one child process each.
 
     Two resolutions in ONE process peak at 18.69 GiB against 5.52 GiB for a single
@@ -266,9 +290,16 @@ def test_gates(model_path: str | os.PathLike, python: str | os.PathLike, *,
         out = target / f"{Path(str(model_path)).name}-{size}.png"
         out.unlink(missing_ok=True)
         try:
-            generate(python, model_path, prompt=kinds.GATE_PROMPT, out=out,
-                     width=size, height=size, steps=DEFAULT_STEPS,
-                     seed=kinds.GATE_SEED)
+            generate(
+                python,
+                model_path,
+                prompt=kinds.GATE_PROMPT,
+                out=out,
+                width=size,
+                height=size,
+                steps=DEFAULT_STEPS,
+                seed=kinds.GATE_SEED,
+            )
         except GenerationFailed as exc:
             log(f"  {size}x{size} failed: {exc}")
             results[str(size)] = False

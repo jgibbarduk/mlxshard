@@ -22,11 +22,26 @@ from pathlib import Path
 
 from . import api, pair
 from .pair import SHARD_RANK_BUDGET
-from .config import (CLUSTER_DEFAULT, MLX_ALLOW_PATTERNS, VENV_PY, Cluster,
-                     entry_path, model_dir, weights_dir)
+from .config import (
+    CLUSTER_DEFAULT,
+    MLX_ALLOW_PATTERNS,
+    VENV_PY,
+    Cluster,
+    entry_path,
+    model_dir,
+    weights_dir,
+)
 from .registry import ModelEntry
-from .shell import (MLX_WORKING_SET_PROBE, PROBE_BUDGETS, Shell, int_field,
-                    last_integer_line, log, run_shell_local, transport_answer)
+from .shell import (
+    MLX_WORKING_SET_PROBE,
+    PROBE_BUDGETS,
+    Shell,
+    int_field,
+    last_integer_line,
+    log,
+    run_shell_local,
+    transport_answer,
+)
 
 #: Free space that must remain on each machine after a pull.
 DISK_HEADROOM_BYTES = 8 * 1000**3
@@ -51,7 +66,7 @@ CONTEXT_TARGET_TOKENS = 48_000
 #:
 #: These are post-quantization figures, which is what serving now uses.
 KV_BYTES_PER_TOKEN_FP16 = 192 * 1024
-KV_BYTES_PER_TOKEN = 54 * 1024      # 8-bit, measured
+KV_BYTES_PER_TOKEN = 54 * 1024  # 8-bit, measured
 KV_BYTES_PER_TOKEN_4BIT = 30 * 1024
 
 #: Memory kept free for activations, prefill buffers and the tokenizer. A gate that
@@ -153,8 +168,7 @@ def _hub_index(repo: str, revision: str) -> set[str]:
     from huggingface_hub import hf_hub_download
 
     try:
-        path = hf_hub_download(
-            repo, "model.safetensors.index.json", revision=revision or None)
+        path = hf_hub_download(repo, "model.safetensors.index.json", revision=revision or None)
         return _index_shards(json.loads(Path(path).read_text()))
     except Exception:  # noqa: BLE001 - absent or unreadable index: decide without it
         return set()
@@ -179,10 +193,11 @@ def select_files(paths: list[str], indexed: set[str]) -> tuple[list[str], str]:
     if indexed:
         missing = indexed - set(wanted)
         if missing:
-            return [], (f"the index names {len(missing)} shard(s) the allowlist would "
-                        f"not fetch, e.g. {sorted(missing)[0]}")
-        keep = [p for p in wanted
-                if not _SHARD.match(p) or p in indexed]
+            return [], (
+                f"the index names {len(missing)} shard(s) the allowlist would "
+                f"not fetch, e.g. {sorted(missing)[0]}"
+            )
+        keep = [p for p in wanted if not _SHARD.match(p) or p in indexed]
         return keep, ""
 
     if len(sets) > 1:
@@ -204,9 +219,13 @@ def plan_pull(repo: str, *, name: str = "", revision: str = "") -> PullPlan:
     info = hub.model_info(repo, revision=revision or None)
     commit = info.sha or ""
     try:
-        files = list(hub.list_repo_tree(
-            repo, revision=commit or None, recursive=True,
-        ))
+        files = list(
+            hub.list_repo_tree(
+                repo,
+                revision=commit or None,
+                recursive=True,
+            )
+        )
     except Exception as exc:  # noqa: BLE001 - a size we cannot read is a refusal
         # The disk check below is the only thing standing between a 100 GiB repo
         # and a full disk. Falling through with an empty listing made
@@ -217,10 +236,7 @@ def plan_pull(repo: str, *, name: str = "", revision: str = "") -> PullPlan:
             f"{repo}: cannot size the repository ({type(exc).__name__}: {exc}); "
             f"refusing to pull without knowing what it costs"
         ) from exc
-    sizes = {
-        str(getattr(item, "path", "")): int(getattr(item, "size", 0) or 0)
-        for item in files
-    }
+    sizes = {str(getattr(item, "path", "")): int(getattr(item, "size", 0) or 0) for item in files}
     chosen, refusal = select_files(list(sizes), _hub_index(repo, commit))
     if refusal:
         raise ValueError(f"{repo}: {refusal}")
@@ -273,8 +289,7 @@ def _local_index_shards(directory: Path) -> set[str]:
     return _index_shards(blob)
 
 
-def verify_complete(name: str, revision: str, *, repo: str = "",
-                    local_dir=None) -> None:
+def verify_complete(name: str, revision: str, *, repo: str = "", local_dir=None) -> None:
     """Raise unless the local snapshot is provably complete, without a network.
 
     The commit sha matters: with a branch name the library skips the check and
@@ -308,9 +323,9 @@ def verify_complete(name: str, revision: str, *, repo: str = "",
         raise ValueError(f"{name}: incomplete snapshot at {exc.snapshot_path}") from exc
 
 
-def test_model(cluster: Cluster, entry: ModelEntry, *,
-               shell: Shell | None = None,
-               mode: str = "") -> dict[str, bool]:
+def test_model(
+    cluster: Cluster, entry: ModelEntry, *, shell: Shell | None = None, mode: str = ""
+) -> dict[str, bool]:
     """Run every gate this model's kind has. Returns gate -> passed.
 
     `mode` forces "single" or "shard"; empty decides by whether the weights fit
@@ -326,8 +341,7 @@ def test_model(cluster: Cluster, entry: ModelEntry, *,
     if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND:
         # The one-shot runtimes live in the serving interpreter, exactly like the
         # LLM ones: the tool env has neither mflux nor Libra nor LTX.
-        return kinds.test_entry(entry, python=str(VENV_PY),
-                                directory=kinds.gate_dir())
+        return kinds.test_entry(entry, python=str(VENV_PY), directory=kinds.gate_dir())
 
     shell = shell or Shell(cluster)
     path = entry_path(entry)
@@ -349,8 +363,7 @@ def test_model(cluster: Cluster, entry: ModelEntry, *,
             log(f"  load failed: {started.detail}")
             return results
         log("gate generate: one real completion")
-        reply = api.chat(cluster, messages=[{"role": "user", "content": "Say OK."}],
-                         max_tokens=256)
+        reply = api.chat(cluster, messages=[{"role": "user", "content": "Say OK."}], max_tokens=256)
         results["generate"] = reply.ok
         if not reply.ok:
             log(f"  generate failed: {reply.error}")
@@ -385,8 +398,7 @@ def test_model(cluster: Cluster, entry: ModelEntry, *,
     # 16 tokens is entirely consumed by a reasoning model's think block, which
     # reports finish_reason="length" with empty content. Give it room to finish
     # thinking and still answer.
-    reply = api.chat(cluster, messages=[{"role": "user", "content": "Say OK."}],
-                     max_tokens=256)
+    reply = api.chat(cluster, messages=[{"role": "user", "content": "Say OK."}], max_tokens=256)
     results["generate"] = reply.ok
     if not reply.ok:
         log(f"  generate failed: {reply.error}")
@@ -403,8 +415,7 @@ def test_model(cluster: Cluster, entry: ModelEntry, *,
     return results
 
 
-def _gate_memory(path: str, shell: Shell | None = None, *,
-                 mode: str = "shard") -> bool:
+def _gate_memory(path: str, shell: Shell | None = None, *, mode: str = "shard") -> bool:
     """Weights per rank, plus KV allowance, under the serving budget.
 
     In `shard` mode the two ranks divide the layers, and the binding constraint
@@ -440,10 +451,14 @@ def _gate_memory(path: str, shell: Shell | None = None, *,
     if peer_ws <= 0:
         # Distinguish "no peer" from "peer unreachable": the fix differs, and a
         # bare `memory fail` sends the user looking for a model-size problem.
-        log("  memory: the peer's Metal working set could not be read — "
-            + ("no peer is configured, so serve this model with --mode single"
-               if not cluster.peer_configured
-               else f"is the agent on {cluster.peer} answering?"))
+        log(
+            "  memory: the peer's Metal working set could not be read — "
+            + (
+                "no peer is configured, so serve this model with --mode single"
+                if not cluster.peer_configured
+                else f"is the agent on {cluster.peer} answering?"
+            )
+        )
         return False
 
     # The ranks need only cover the model between them, but each must be able
@@ -456,9 +471,7 @@ def _gate_memory(path: str, shell: Shell | None = None, *,
         return (weights / 2) <= peer_ws * SHARD_RANK_BUDGET
 
     per_layer = weights / layers
-    usable = per_layer * (
-        int(local_ws * 0.55 / per_layer) + int(peer_ws * 0.55 / per_layer)
-    )
+    usable = per_layer * (int(local_ws * 0.55 / per_layer) + int(peer_ws * 0.55 / per_layer))
     return usable >= weights
 
 
@@ -494,9 +507,12 @@ def local_working_set_of(python: str, shell: Shell | None = None) -> int:
     ceiling with this, without ssh-ing back to rank 0. The budget is the one
     `peer_working_set` is given, so both halves time out together.
     """
-    result = run_shell_local(shell or Shell(), f"{shlex.quote(python)} -",
-                             timeout=PROBE_BUDGETS["memory"],
-                             stdin=MLX_WORKING_SET_PROBE)
+    result = run_shell_local(
+        shell or Shell(),
+        f"{shlex.quote(python)} -",
+        timeout=PROBE_BUDGETS["memory"],
+        stdin=MLX_WORKING_SET_PROBE,
+    )
     return last_integer_line(result.stdout)
 
 
@@ -543,8 +559,7 @@ def _gate_tools(cluster: Cluster, path: str = "") -> bool:
     }
     reply = api.chat(
         cluster,
-        messages=[{"role": "user",
-                   "content": "What time is it in Paris? Use the get_time tool."}],
+        messages=[{"role": "user", "content": "What time is it in Paris? Use the get_time tool."}],
         tools=[tool],
         max_tokens=256,
     )
@@ -556,8 +571,10 @@ def _gate_tools(cluster: Cluster, path: str = "") -> bool:
 
     why = UNPARSEABLE_TOOL_FORMATS.get(model_type_of(path) if path else "")
     if why:
-        log(f"  {why}; the call was emitted but stayed as text. This model "
-            f"works for chat, not as an agent, until mlx-lm parses it.")
+        log(
+            f"  {why}; the call was emitted but stayed as text. This model "
+            f"works for chat, not as an agent, until mlx-lm parses it."
+        )
     return False
 
 
@@ -659,8 +676,11 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
         # suggests.
         from .pair import PREFILL_STEP_SIZE
 
-        ceiling = (SHARD_PREFILL_CEILING_SMALL_STEP
-                   if int(PREFILL_STEP_SIZE) <= 128 else SHARD_PREFILL_CEILING)
+        ceiling = (
+            SHARD_PREFILL_CEILING_SMALL_STEP
+            if int(PREFILL_STEP_SIZE) <= 128
+            else SHARD_PREFILL_CEILING
+        )
         budget = min(budget, ceiling)
 
     if _swap_pressure() >= pair.SWAP_DANGER:
@@ -688,8 +708,7 @@ def _gate_context(cluster: Cluster, name: str) -> bool:
     filler = " ".join(["token"] * target_words)
     reply = api.chat(
         cluster,
-        messages=[{"role": "user",
-                   "content": f"Reply with the single word DONE.\n\n{filler}"}],
+        messages=[{"role": "user", "content": f"Reply with the single word DONE.\n\n{filler}"}],
         max_tokens=256,
         timeout=900.0,
     )
@@ -712,8 +731,7 @@ def _gate_context_packed(cluster: Cluster, path: str) -> bool:
     filler = " ".join(["token"] * target_words)
     reply = api.chat(
         cluster,
-        messages=[{"role": "user",
-                   "content": f"Reply with the single word DONE.\n\n{filler}"}],
+        messages=[{"role": "user", "content": f"Reply with the single word DONE.\n\n{filler}"}],
         max_tokens=256,
         timeout=900.0,
     )
@@ -736,9 +754,11 @@ def _gate_memory_packed(path: str) -> bool:
         return False
     fits = weights <= working_set * pair.SINGLE_RANK_BUDGET
     if not fits:
-        log(f"  {human_gib(weights)} of packed weights exceeds the "
+        log(
+            f"  {human_gib(weights)} of packed weights exceeds the "
             f"{human_gib(int(working_set * pair.SINGLE_RANK_BUDGET))} "
-            f"this Mac can serve")
+            f"this Mac can serve"
+        )
     return fits
 
 
@@ -781,13 +801,27 @@ def list_rows() -> list[dict]:
     for path in sorted(p for p in root.iterdir() if p.is_dir()):
         facts = model_facts(path)
         if facts is None:
-            rows.append({"name": path.name, "arch": "?", "kind": "unknown",
-                         "layers": 0,
-                         "gib": sum(f.stat().st_size for f in path.glob("*.safetensors")) / 2**30
-                         if list(path.glob("*.safetensors")) else 0.0})
+            rows.append(
+                {
+                    "name": path.name,
+                    "arch": "?",
+                    "kind": "unknown",
+                    "layers": 0,
+                    "gib": sum(f.stat().st_size for f in path.glob("*.safetensors")) / 2**30
+                    if list(path.glob("*.safetensors"))
+                    else 0.0,
+                }
+            )
         else:
-            rows.append({"name": path.name, "arch": facts.arch, "kind": facts.kind,
-                         "layers": facts.layers, "gib": facts.gib})
+            rows.append(
+                {
+                    "name": path.name,
+                    "arch": facts.arch,
+                    "kind": facts.kind,
+                    "layers": facts.layers,
+                    "gib": facts.gib,
+                }
+            )
     return rows
 
 
@@ -796,15 +830,14 @@ class ModelFacts:
     """What `task ls` shows about a model, and what the benchmark needs."""
 
     arch: str
-    kind: str      # "MoE" or "dense"
+    kind: str  # "MoE" or "dense"
     layers: int
     gib: float
 
 
 #: Config keys that only appear on Mixture-of-Experts models. Converters are not
 #: consistent: some drop `num_experts` and keep `moe_intermediate_size`.
-_MOE_KEYS = ("num_experts", "n_routed_experts", "num_local_experts",
-             "moe_intermediate_size")
+_MOE_KEYS = ("num_experts", "n_routed_experts", "num_local_experts", "moe_intermediate_size")
 
 
 def model_facts(path) -> ModelFacts | None:
@@ -838,16 +871,18 @@ def model_facts(path) -> ModelFacts | None:
 
     arch = text.get("model_type") or config.get("model_type") or "?"
     layers = (
-        config.get("num_hidden_layers") or config.get("n_layers")
-        or text.get("num_hidden_layers") or text.get("n_layers") or 0
+        config.get("num_hidden_layers")
+        or config.get("n_layers")
+        or text.get("num_hidden_layers")
+        or text.get("n_layers")
+        or 0
     )
     moe = any(key in config or key in text for key in _MOE_KEYS)
     try:
         gib = sum(f.stat().st_size for f in path.glob("*.safetensors")) / 2**30
     except OSError:
         gib = 0.0
-    return ModelFacts(arch=arch, kind="MoE" if moe else "dense",
-                      layers=layers, gib=gib)
+    return ModelFacts(arch=arch, kind="MoE" if moe else "dense", layers=layers, gib=gib)
 
 
 def supports_sharding(path: str) -> tuple[bool, str]:
@@ -874,12 +909,13 @@ def supports_sharding(path: str) -> tuple[bool, str]:
 
     facts = capabilities(model_type, VENV_PY)
     if not facts.get("found"):
-        return False, (f"mlx-lm has no module for '{model_type}'; it is not an "
-                       f"architecture this runtime can load")
+        return False, (
+            f"mlx-lm has no module for '{model_type}'; it is not an "
+            f"architecture this runtime can load"
+        )
 
     if not facts.get("shard_owner"):
         return False, (
-            f"'{model_type}' implements no shard() in mlx-lm, so it cannot be "
-            f"split across ranks"
+            f"'{model_type}' implements no shard() in mlx-lm, so it cannot be split across ranks"
         )
     return True, ""

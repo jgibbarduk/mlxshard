@@ -62,6 +62,7 @@ class TestAPollutedProbeStillClassifies:
 
     def test_a_failed_child_is_still_reported_as_missing(self, monkeypatch):
         """The return code still gates: a crash is not a classification."""
+
         def fake_run(argv, **kwargs):
             return subprocess.CompletedProcess(
                 argv, 1, "MLXSHARD_RESULT " + json.dumps({"olmo": {"found": True}}), ""
@@ -99,7 +100,9 @@ class TestAPollutedProbeStillClassifies:
         )
         completed = subprocess.run(
             [sys.executable, "-c", config._CAPABILITIES_PROBE, "noisy"],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
             env=dict(os.environ, PYTHONPATH=str(tmp_path)),
         )
         assert completed.returncode == 0
@@ -107,8 +110,7 @@ class TestAPollutedProbeStillClassifies:
         # and the sentinel payload is still what comes back.
         assert completed.stdout.splitlines()[0].startswith("To run noisy")
         assert parse_result(completed.returncode, completed.stdout) == {
-            "noisy": {"found": True, "shard_owner": "mlx_lm.models.noisy",
-                      "has_pipeline": True},
+            "noisy": {"found": True, "shard_owner": "mlx_lm.models.noisy", "has_pipeline": True},
         }
 
 
@@ -163,11 +165,18 @@ class TestArchitectureTable:
     """`discover`'s vocabulary over `config`'s facts."""
 
     def test_it_renames_the_facts_without_recomputing_them(self, monkeypatch):
-        monkeypatch.setattr(discover, "capability_table", lambda python: {
-            "qwen3_5": {"found": True, "shard_owner": "mlx_lm.models.qwen3_5",
-                        "has_pipeline": True},
-            "olmo": {"found": False, "module": "olmo", "error": "SystemExit"},
-        })
+        monkeypatch.setattr(
+            discover,
+            "capability_table",
+            lambda python: {
+                "qwen3_5": {
+                    "found": True,
+                    "shard_owner": "mlx_lm.models.qwen3_5",
+                    "has_pipeline": True,
+                },
+                "olmo": {"found": False, "module": "olmo", "error": "SystemExit"},
+            },
+        )
         table = discover.architecture_table()
         assert table["qwen3_5"] == {"found": True, "pipeline": True, "shard": True}
         assert table["olmo"] == {"found": False, "pipeline": False, "shard": False}
@@ -225,8 +234,6 @@ class TestClassify:
         assert discover.classify(self.row("qwen3_5", 657.0), self.TABLE) == "not-feasible"
         assert discover.classify(self.row("qwen3_next", 84.7), self.TABLE) == "not-feasible"
 
-
-
     def test_an_architecture_mlx_lm_lacks_is_unknown_at_any_size(self):
         assert discover.classify(self.row("olmo", 1.0), self.TABLE) == "unknown"
         assert discover.classify(self.row("olmo", 100.0), self.TABLE) == "unknown"
@@ -258,7 +265,7 @@ class TestCatalogRow:
             "config": {"model_type": "qwen3"},
             "siblings": [
                 type("S", (), {"rfilename": "config.json", "size": 1024})(),
-                type("S", (), {"rfilename": "model.safetensors", "size": 2 ** 30})(),
+                type("S", (), {"rfilename": "model.safetensors", "size": 2**30})(),
             ],
         }
         base.update(overrides)
@@ -267,7 +274,7 @@ class TestCatalogRow:
     def test_sizes_are_summed_from_the_file_listing(self):
         info = self.info()
         row = discover._catalog_row(_StubHub(info), info, {"qwen3": {"found": True}})
-        assert row["size_gb"] == round((2 ** 30 + 1024) / 2 ** 30, 2)
+        assert row["size_gb"] == round((2**30 + 1024) / 2**30, 2)
 
     def test_the_architecture_comes_from_the_config_not_the_name(self):
         info = self.info(id="someone/not-qwen3-actually")
@@ -282,14 +289,11 @@ class TestCatalogRow:
             config=None,
             siblings=[
                 type("S", (), {"rfilename": "mlx-4bit/config.json", "size": 900})(),
-                type("S", (), {"rfilename": "mlx-4bit/model.safetensors",
-                               "size": 15 * 2 ** 30})(),
+                type("S", (), {"rfilename": "mlx-4bit/model.safetensors", "size": 15 * 2**30})(),
                 type("S", (), {"rfilename": "mlx-8bit/config.json", "size": 900})(),
-                type("S", (), {"rfilename": "mlx-8bit/model.safetensors",
-                               "size": 28 * 2 ** 30})(),
+                type("S", (), {"rfilename": "mlx-8bit/model.safetensors", "size": 28 * 2**30})(),
                 type("S", (), {"rfilename": "bf16/config.json", "size": 900})(),
-                type("S", (), {"rfilename": "bf16/model.safetensors",
-                               "size": 54 * 2 ** 30})(),
+                type("S", (), {"rfilename": "bf16/model.safetensors", "size": 54 * 2**30})(),
             ],
             **overrides,
         )
@@ -297,7 +301,8 @@ class TestCatalogRow:
     def test_a_missing_root_config_reads_the_quant_tier(self, monkeypatch):
         """A tiered repo has no root config; `mlx-4bit/config.json` is the answer."""
         monkeypatch.setattr(
-            discover, "_remote_config",
+            discover,
+            "_remote_config",
             lambda repo, path: {"model_type": "qwen3_5"} if "config.json" in path else {},
         )
         info = self.tiered()
@@ -309,12 +314,13 @@ class TestCatalogRow:
 
         Same duplicate-set fault `models.select_files` fixes for pulls.
         """
-        monkeypatch.setattr(discover, "_remote_config",
-                            lambda repo, path: {"model_type": "qwen3_5"})
+        monkeypatch.setattr(
+            discover, "_remote_config", lambda repo, path: {"model_type": "qwen3_5"}
+        )
         info = self.tiered()
         facts = {"qwen3_5": {"found": True, "pipeline": True, "shard": True}}
         row = discover._catalog_row(_StubHub(info), info, facts)
-        assert row["size_gb"] == round((15 * 2 ** 30 + 900) / 2 ** 30, 2)
+        assert row["size_gb"] == round((15 * 2**30 + 900) / 2**30, 2)
         assert row["verdict"] == "pipeline", (
             "15 GiB is over the 13.32 GiB single-Mac budget, so the measured tier "
             "size must reach classify rather than the three sets summed"
@@ -324,8 +330,7 @@ class TestCatalogRow:
         """Most repos publish no tiers; a blind five-request fan-out per repo is
         what this avoids."""
         calls: list[str] = []
-        monkeypatch.setattr(discover, "_remote_config",
-                            lambda repo, path: calls.append(path) or {})
+        monkeypatch.setattr(discover, "_remote_config", lambda repo, path: calls.append(path) or {})
         info = self.info(config=None)
         row = discover._catalog_row(_StubHub(info), info, {})
         assert calls == []
@@ -341,9 +346,9 @@ class TestCatalogRow:
 
     def test_the_row_carries_the_verdict_and_the_facts(self):
         info = self.info()
-        row = discover._catalog_row(_StubHub(info), info,
-                                    {"qwen3": {"found": True, "pipeline": False,
-                                               "shard": True}})
+        row = discover._catalog_row(
+            _StubHub(info), info, {"qwen3": {"found": True, "pipeline": False, "shard": True}}
+        )
         assert row["verdict"] == "single"
         assert row["pipeline"] is False and row["shard"] is True
 
@@ -379,24 +384,37 @@ class TestCatalogTable:
 
     @staticmethod
     def row(name, verdict, downloads=0):
-        return {"id": name, "downloads": downloads, "last_modified": "2026-01-01",
-                "size_gb": 1.0, "model_type": "qwen3", "pipeline": verdict == "pipeline",
-                "shard": True, "verdict": verdict}
+        return {
+            "id": name,
+            "downloads": downloads,
+            "last_modified": "2026-01-01",
+            "size_gb": 1.0,
+            "model_type": "qwen3",
+            "pipeline": verdict == "pipeline",
+            "shard": True,
+            "verdict": verdict,
+        }
 
     def test_pipeline_rows_come_first_then_single_then_the_rest(self):
-        out = discover.catalog_table([
-            self.row("d/unknown", "unknown"),
-            self.row("a/single", "single"),
-            self.row("c/too-big", "too-big"),
-            self.row("b/pipeline", "pipeline"),
-        ])
+        out = discover.catalog_table(
+            [
+                self.row("d/unknown", "unknown"),
+                self.row("a/single", "single"),
+                self.row("c/too-big", "too-big"),
+                self.row("b/pipeline", "pipeline"),
+            ]
+        )
         order = [line.split()[0] for line in out.splitlines()[1:]]
         assert order == ["b/pipeline", "a/single", "c/too-big", "d/unknown"]
 
     def test_the_header_names_the_four_decisions(self):
         out = discover.catalog_table([self.row("a/single", "single")])
         assert out.splitlines()[0].split() == [
-            "MODEL", "SIZE", "ARCH", "PIPELINE", "VERDICT",
+            "MODEL",
+            "SIZE",
+            "ARCH",
+            "PIPELINE",
+            "VERDICT",
         ]
 
     def test_an_empty_catalog_is_a_header_not_a_crash(self):
@@ -423,10 +441,12 @@ class TestCatalogTable:
         assert "kimi" in discover.catalog_table(rows, show_unfeasible=True)
 
     def test_equal_verdicts_rank_by_downloads(self):
-        out = discover.catalog_table([
-            self.row("a/low", "pipeline", downloads=1),
-            self.row("b/high", "pipeline", downloads=99),
-        ])
+        out = discover.catalog_table(
+            [
+                self.row("a/low", "pipeline", downloads=1),
+                self.row("b/high", "pipeline", downloads=99),
+            ]
+        )
         assert out.splitlines()[1].startswith("b/high")
 
 
@@ -470,10 +490,17 @@ class TestFetchCatalogRefusesToLie:
 
             def model_info(self, repo_id, **kwargs):
                 calls.append(repo_id)
-                return type("I", (), {
-                    "id": repo_id, "downloads": 1, "last_modified": None,
-                    "config": {"model_type": "qwen3"}, "siblings": [],
-                })()
+                return type(
+                    "I",
+                    (),
+                    {
+                        "id": repo_id,
+                        "downloads": 1,
+                        "last_modified": None,
+                        "config": {"model_type": "qwen3"},
+                        "siblings": [],
+                    },
+                )()
 
         monkeypatch.setattr(discover, "architecture_table", lambda python: {})
         monkeypatch.setattr("huggingface_hub.HfApi", lambda: Hub())

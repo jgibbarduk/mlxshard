@@ -43,7 +43,7 @@ SORTS = {"downloads": "downloads", "recent": "lastModified"}
 #: answer, so it comes first.
 VERDICT_ORDER = ("pipeline", "single", "not-feasible", "too-big", "unknown")
 
-_BYTES_PER_GIB = 2 ** 30
+_BYTES_PER_GIB = 2**30
 
 
 def architecture_table(python: Path | str = VENV_PY) -> dict[str, dict]:
@@ -67,8 +67,9 @@ def architecture_table(python: Path | str = VENV_PY) -> dict[str, dict]:
     }
 
 
-def classify(catalog_row: dict, table: dict[str, dict],
-             working_set_gib: float = DEFAULT_WORKING_SET_GIB) -> str:
+def classify(
+    catalog_row: dict, table: dict[str, dict], working_set_gib: float = DEFAULT_WORKING_SET_GIB
+) -> str:
     """Which serving mode a catalog row is good for, from table facts alone.
 
     Pure and table-driven, so it is unit-tested without a Hub call or a model:
@@ -103,9 +104,13 @@ def classify(catalog_row: dict, table: dict[str, dict],
     return "not-feasible"
 
 
-def fetch_catalog(*, sort: str = "downloads", limit: int = 40,
-                  since: str | None = None,
-                  pipeline_tag: str = "text-generation") -> list[dict]:
+def fetch_catalog(
+    *,
+    sort: str = "downloads",
+    limit: int = 40,
+    since: str | None = None,
+    pipeline_tag: str = "text-generation",
+) -> list[dict]:
     """Live MLX catalog from the Hub, newest answer every call.
 
     Returns `{id, downloads, last_modified, size_gb, model_type, pipeline,
@@ -122,11 +127,13 @@ def fetch_catalog(*, sort: str = "downloads", limit: int = 40,
         raise ValueError(f"unknown sort {sort!r}; expected one of {sorted(SORTS)}")
     hub = HfApi()
     listed = hub.list_models(
-        filter="mlx", pipeline_tag=pipeline_tag, sort=hub_sort, limit=limit,
+        filter="mlx",
+        pipeline_tag=pipeline_tag,
+        sort=hub_sort,
+        limit=limit,
         expand=["lastModified", "downloads"],
     )
-    wanted = [info for info in listed
-              if not since or _iso_date(info.last_modified) >= since]
+    wanted = [info for info in listed if not since or _iso_date(info.last_modified) >= since]
     facts = architecture_table(VENV_PY)
     # One Hub call per row (the batch endpoint omits file sizes), so a 40-row
     # catalog is ~5 s of silence. Report progress on stderr, matching log(), so
@@ -153,8 +160,12 @@ def _progress(index: int, total: int, label: str) -> None:
     if not sys.stderr.isatty():
         return
     width = len(str(total))
-    print(f"\r  [{index:>{width}}/{total}] {label[:60]:<60}\x1b[K", end="",
-          file=sys.stderr, flush=True)
+    print(
+        f"\r  [{index:>{width}}/{total}] {label[:60]:<60}\x1b[K",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _clear_progress() -> None:
@@ -199,14 +210,14 @@ def _size_gib(info, tier: str = "") -> float:
     selected, only that subtree is counted.
     """
     prefix = f"{tier}/" if tier else ""
-    files = [s for s in (info.siblings or ())
-             if str(getattr(s, "rfilename", "")).startswith(prefix)]
+    files = [
+        s for s in (info.siblings or ()) if str(getattr(s, "rfilename", "")).startswith(prefix)
+    ]
     total = sum(int(getattr(s, "size", 0) or 0) for s in files)
     # A repo with no tier and multiple quant formats (GGUF + several
     # safetensors shard-sets) sums every variant into one meaningless number --
     # 239 GB for a 27B model. Flag it, so the verdict is not read as a real size.
-    formats = {str(getattr(s, "rfilename", "")).rsplit(".", 1)[-1].lower()
-               for s in files}
+    formats = {str(getattr(s, "rfilename", "")).rsplit(".", 1)[-1].lower() for s in files}
     if not tier and {"gguf", "safetensors"} <= formats:
         return 0.0
     return round(total / _BYTES_PER_GIB, 2)
@@ -289,16 +300,17 @@ def catalog_table(rows: list[dict], *, show_unfeasible: bool = False) -> str:
     """
     if not show_unfeasible:
         rows = [row for row in rows if row["verdict"] != "not-feasible"]
-    ordered = sorted(rows, key=lambda row: (VERDICT_ORDER.index(row["verdict"]),
-                                            -row["downloads"]))
+    ordered = sorted(rows, key=lambda row: (VERDICT_ORDER.index(row["verdict"]), -row["downloads"]))
     body = [
-        (row["id"],
-         # 0 means "unknown", not "empty": a repo with several quant formats has
-         # no single size, and "0 B" would read like a broken upload.
-         human_size(int(row["size_gb"] * _BYTES_PER_GIB)) if row["size_gb"]
-         else "multiple",
-         row["model_type"] or "?", "yes" if row["pipeline"] else "-",
-         row["verdict"])
+        (
+            row["id"],
+            # 0 means "unknown", not "empty": a repo with several quant formats has
+            # no single size, and "0 B" would read like a broken upload.
+            human_size(int(row["size_gb"] * _BYTES_PER_GIB)) if row["size_gb"] else "multiple",
+            row["model_type"] or "?",
+            "yes" if row["pipeline"] else "-",
+            row["verdict"],
+        )
         for row in ordered
     ]
     return filled(("MODEL", "SIZE", "ARCH", "PIPELINE", "VERDICT"), body)
