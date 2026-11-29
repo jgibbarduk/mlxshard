@@ -18,14 +18,21 @@ is too large for one machine.
 
 ## Install
 
-Requires macOS on Apple Silicon and Python 3.11 or newer.
+Requires macOS on Apple Silicon, Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/).
+
+One command sets up a Mac: it builds the serving venv, installs the node agent,
+installs the boot-time supervisor, and finishes by running `doctor`.
 
 ```sh
 uv tool install -e .          # puts mlxshard on PATH
+mlxshard install              # venv, agent, autostart, then doctor
 ```
 
-Serve runs in a separate interpreter, because the CLI must stay importable on a
-bare Python while MLX does not install everywhere:
+`mlxshard install --dry-run` prints the plan and writes nothing. Each step is
+idempotent, so re-running it repairs a partial install rather than duplicating
+one; the venv is skipped when its interpreter already answers.
+
+The venv step is what the long form does by hand, and needs PyPI access:
 
 ```sh
 uv venv --python 3.12 ~/mlxshard/.venv
@@ -33,6 +40,34 @@ uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
 ```
 
 `mlxshard doctor` reports anything missing.
+
+### Setting up the second Mac
+
+Rank 1 has to run on the peer, so the peer needs this same code. It does not
+need git, or a Python environment, or this repo — only `rsync` and `ssh`, both
+shipped with macOS. Run this **on the peer**:
+
+```sh
+# on the peer, before anything is installed there
+sudo mkdir -p ~/mlxshard   # or just run the next line if ~/mlxshard exists
+rsync -a --exclude .venv --exclude .git --exclude __pycache__ \
+  you@10.99.0.1:~/mlxshard/ ~/mlxshard/
+
+cd ~/mlxshard && uv tool install -e . && mlxshard install
+```
+
+Or let the tool do the copy, once it is importable on the peer:
+
+```sh
+mlxshard peer --source you@10.99.0.1     # run ON the peer
+```
+
+Rank 1 itself is **not** installed as a service, and deliberately so: macOS
+Local Network Privacy exempts launchd *daemons* (which run as root and have no
+Metal GPU, so the model crashes with `GPU Timeout Error`) and ssh children, but
+not launchd *agents*. The first Mac launches rank 1 inside an ssh session it
+holds open, which is the only arrangement that has both the GPU and the network
+on the peer. See `Shell.remote_detached` for the measurements.
 
 ## Quickstart
 
@@ -163,6 +198,8 @@ crossover. A missing peer is not an error; `list` reports `no-peer` rather than
 | `video <prompt>` | One video clip with sound. `--size`, `--frames`, `--seed`, `--json`. |
 | `rm <name>` | Delete the model everywhere, after stopping the server. |
 | `doctor` | Report leaked servers, swap pressure and port state. Exit 1 on a problem. |
+| `install` | Set this Mac up end to end: serving venv, node agent, autostart, then `doctor`. Idempotent; `--dry-run` writes nothing. |
+| `peer` | Run **on the second Mac** to copy this project there over the link. Only needs `rsync` and `ssh`. |
 | `stop` | Stop every server, including ones that outlived an earlier command. |
 
 ## The gates

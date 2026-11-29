@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 import urllib.error
@@ -1139,12 +1140,31 @@ def _check_can_generate() -> int:
 def _report_ring_port() -> int:
     """A held ring port is expected in cluster mode, so report, don't fail."""
     port = CLUSTER_DEFAULT.ring_port
-    if pair._port_free(port):
+    if pair._port_free(port) and not _ring_established(port):
         print(f"ring port {port}: free")
     else:
-        holders = pair._port_holder(port)
+        holders = pair._port_holder(port) or _ring_established(port)
         print(f"ring port {port}: held by {holders or 'unknown'}")
     return 0
+
+
+def _ring_established(port: int) -> str:
+    """PIDs with an ESTABLISHED socket on the ring port, or "".
+
+    `_port_free` asks `-sTCP:LISTEN`, which is the right question BEFORE a pair
+    forms and the wrong one after: MLX accepts exactly one connection and closes
+    the listener, so a live pair shows two ESTABLISHED sockets and no LISTEN.
+    Doctor then said "ring port 5555: free" while `ps` said "2 ranks up" -- a
+    reading that would send someone hunting for a port conflict that is really a
+    working pair. Measured on this machine, 2026-11-29.
+    """
+    out = subprocess.run(
+        ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:ESTABLISHED", "-t"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    return ",".join(line.strip() for line in out.splitlines() if line.strip())
 
 
 def _report_and_clear_leaks() -> None:

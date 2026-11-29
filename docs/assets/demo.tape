@@ -15,7 +15,9 @@
 #   * `ps` reports `pipeline` and `2 ranks up` — the actual topology;
 #   * the peer really is serving rank 1 over the Thunderbolt link (`agent status`);
 #   * the completion is a real multi-line answer, not the word DONE, so the
-#     reader sees a model responding through both machines.
+#     reader sees a model responding through both machines;
+#   * `install --dry-run` is safe to run against a live pair, so the demo can
+#     show setup without perturbing what someone else is serving.
 #
 # Deliberately avoids `mlxshard use`: it restarts the server on a new model, so a
 # recording against a live pair would evict what someone else is serving.
@@ -74,5 +76,13 @@ Sleep 350ms
 Type "mlxshard doctor"
 Enter
 Sleep 6s
+
+Sleep 500ms
+Type "# One command sets a Mac up; --dry-run shows the plan, writes nothing"
+Enter
+Sleep 350ms
+Type "mlxshard install --dry-run"
+Enter
+Sleep 4s
 
 Sleep 1500ms
