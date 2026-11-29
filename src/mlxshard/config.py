@@ -161,10 +161,21 @@ def set_peer(peer: str) -> None:
     `set_peer("")` is a REMOVAL of the key, not an empty string: `peer_config()`
     treats a missing key and an empty one alike, and dropping the key leaves no
     stale host for a future reader to trip over.
+
+    A file that EXISTS but does not parse is REFUSED, not overwritten. This is
+    the first writer that persists cluster state here; `read_json` is
+    deliberately forgiving (missing and damaged both yield the default), which
+    for a reader is right and for a writer would silently discard recoverable
+    keys. The sentinel default makes the two distinguishable INSIDE
+    `update_json`'s lock, reusing its one parser rather than adding a second.
     """
     from .store import update_json
 
     def merge(blob: object) -> dict:
+        if blob is _UNREADABLE and CLUSTER_CONFIG.exists():
+            raise ValueError(
+                f"{CLUSTER_CONFIG} exists but is not valid JSON; refusing to "
+                f"overwrite it — repair or remove the file first")
         current = blob if isinstance(blob, dict) else {}
         if peer.strip():
             current["peer"] = peer.strip()
@@ -172,7 +183,12 @@ def set_peer(peer: str) -> None:
             current.pop("peer", None)
         return current
 
-    update_json(CLUSTER_CONFIG, merge, default={}, mode=0o600)
+    update_json(CLUSTER_CONFIG, merge, default=_UNREADABLE, mode=0o600)
+
+
+#: Distinct from `None` and from any JSON value, so `set_peer` can tell "no file"
+#: from "a file `read_json` could not parse" (both otherwise return the default).
+_UNREADABLE = object()
 
 
 API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))

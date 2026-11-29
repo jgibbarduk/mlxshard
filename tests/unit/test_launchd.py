@@ -9,13 +9,35 @@ the supervisor's bytes did not move when the second policy was added.
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import stat
+import threading
 from pathlib import Path
 
 import pytest
 
 from mlxshard import config, launchd, store
+
+
+def _run_with_timeout(work, seconds: float) -> None:
+    """Run `work()` and fail rather than hang: pytest has no timeout plugin here,
+    and a deadlock would otherwise burn the whole run's wall clock."""
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            work()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below, in the test thread
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"blocked for more than {seconds}s (deadlock?)"
+    if errors:
+        raise errors[0]
+
 
 #: The supervisor plist exactly as the pre-`Service` renderer emitted it, with
 #: the machine-specific log path templated out. Captured from `git show
@@ -164,6 +186,34 @@ class TestTokenLifecycle:
         monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "late.token")
         assert launchd.ensure_token() == tmp_path / "late.token"
 
+    def test_two_concurrent_installs_mint_exactly_one_token(self, tmp_path):
+        """The docstring's guarantee, tested: the check-then-write is one critical
+        section, so a second installer either sees the first's token or blocks on
+        the lock — it never mints a second one. Two distinct tokens would
+        de-authenticate whichever agent lost the race."""
+        target = tmp_path / "agent.token"
+        start = threading.Barrier(2)
+        seen: list[bytes] = []
+        errors: list[BaseException] = []
+
+        def install() -> None:
+            try:
+                start.wait(5)
+                launchd.ensure_token(target)
+                seen.append(target.read_bytes())
+            except BaseException as exc:  # noqa: BLE001 - surfaced below
+                errors.append(exc)
+
+        workers = [threading.Thread(target=install, daemon=True) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(10)
+
+        assert not errors
+        assert len(seen) == 2
+        assert len(set(seen)) == 1, "two installs produced two different tokens"
+
 
 class TestSetPeer:
     def test_creates_the_file_with_0600(self, tmp_path, monkeypatch):
@@ -199,6 +249,24 @@ class TestSetPeer:
         config.set_peer("")
         assert json.loads(path.read_text()) == {"other": 1}
 
+    def test_a_corrupt_file_is_refused_not_overwritten(self, tmp_path, monkeypatch):
+        """`read_json` swallows ValueError for readers; a writer must not treat
+        "damaged" as "empty" and drop every key it could not parse."""
+        path = tmp_path / "config.json"
+        path.write_text("{not json")
+        monkeypatch.setattr(config, "CLUSTER_CONFIG", path)
+        with pytest.raises(ValueError, match="not valid JSON"):
+            config.set_peer("me@10.99.0.2")
+        assert path.read_text() == "{not json"
+
+    def test_a_missing_file_is_created_not_refused(self, tmp_path, monkeypatch):
+        """The refusal above must not catch the ordinary first-write case."""
+        path = tmp_path / "config.json"
+        monkeypatch.setattr(config, "CLUSTER_CONFIG", path)
+        monkeypatch.delenv("MLX_PEER", raising=False)
+        config.set_peer("me@10.99.0.2")
+        assert json.loads(path.read_text()) == {"peer": "me@10.99.0.2"}
+
 
 class TestStaleSweep:
     def test_sweeps_a_legacy_label_once(self, tmp_path, monkeypatch, no_launchctl):
@@ -228,6 +296,18 @@ class TestStaleSweep:
         assert live.exists()
         assert no_launchctl == []
 
+    def test_refuses_any_label_it_never_created(self, tmp_path, monkeypatch,
+                                               no_launchctl):
+        """An ALLOWLIST: a label from a caller, a typo or a file is not ours to
+        delete, whether or not anyone thought to blacklist it."""
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        stranger = tmp_path / "com.example.unrelated.plist"
+        stranger.write_bytes(b"not ours")
+        assert launchd.sweep_stale("com.example.unrelated") is False
+        assert stranger.exists()
+        assert no_launchctl == []
+        assert launchd.SWEEPABLE_LABELS == {launchd.LEGACY_AGENT_LABEL}
+
 
 class TestInstallAgent:
     def test_install_mints_token_records_peer_and_sweeps_legacy(
@@ -254,12 +334,103 @@ class TestInstallAgent:
         assert plistlib.loads(plist.read_bytes())["KeepAlive"] == {
             "SuccessfulExit": False}
 
+    def test_a_peerless_install_creates_no_config_file(self, tmp_path, monkeypatch,
+                                                      no_launchctl):
+        """No peer and no file: `set_peer("")` must not leave a `{}` behind, nor
+        rewrite one every install (the docstring now matches the behaviour)."""
+        cluster = tmp_path / "cluster"
+        cluster.mkdir()
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        monkeypatch.setattr(config, "CLUSTER_CONFIG", cluster / "config.json")
+        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", cluster / "agent.token")
+        monkeypatch.delenv("MLX_PEER", raising=False)
+        launchd.install_agent(Path("/repo"), Path("/python"))
+        assert not (cluster / "config.json").exists()
+
+
+class TestSymlinkTempAttack:
+    def test_a_preplanted_temp_symlink_cannot_redirect_the_write(self, tmp_path):
+        """The disclosure primitive: a local attacker pre-plants
+        `<name>.<pid>.tmp` as a symlink to a file they can read, and the
+        predictable-name `O_CREAT|O_TRUNC` write followed it, pouring the bearer
+        token into the victim. `mkstemp`'s `O_EXCL` refuses the existing entry."""
+        victim = tmp_path / "victim.txt"
+        victim.write_bytes(b"IMPORTANT DATA")
+        target = tmp_path / "agent.token"
+        # Exactly the name the old writer would have used.
+        planted = tmp_path / f"agent.token.{os.getpid()}.tmp"
+        planted.symlink_to(victim)
+
+        store.write_bytes_atomic(target, b"secret-token", 0o600)
+
+        assert victim.read_bytes() == b"IMPORTANT DATA"  # untouched
+        assert target.read_bytes() == b"secret-token"    # written via a new name
+        assert planted.is_symlink()                       # the plant still there
+
+    def test_a_failed_write_leaves_no_temp_behind(self, tmp_path):
+        """The old `finally` closed the fd but left the .tmp on an exception."""
+        target = tmp_path / "f"
+
+        class Boom(RuntimeError):
+            pass
+
+        with pytest.raises(Boom):
+            with store._tmp_file(target, 0o600) as fd:
+                os.write(fd, b"partial")
+                raise Boom()
+        assert list(tmp_path.glob("f.*.tmp")) == []
+        assert not target.exists()
+
 
 class TestLockReentrancy:
+    #: A hang is not a red test: without this the deadlock waits for the runner's
+    #: whole-suite timeout. Five seconds is far beyond the real work.
+    TIMEOUT = 5
+
     def test_write_bytes_atomic_inside_locked_does_not_deadlock(self, tmp_path):
         """The token path does check-then-write in one `_locked` section and calls
         `write_bytes_atomic` inside it; a non-reentrant flock would hang."""
         target = tmp_path / "f"
+        _run_with_timeout(
+            lambda: self._nested(target), self.TIMEOUT)
+        assert target.read_bytes() == b"x"
+
+    @staticmethod
+    def _nested(target: Path) -> None:
         with store._locked(target):
             store.write_bytes_atomic(target, b"x", 0o600)
-        assert target.read_bytes() == b"x"
+
+    def test_a_different_path_really_locks(self, tmp_path):
+        """A second `_locked(B)` must still block while another thread holds B,
+        even though this thread holds A. Deduping on anything path-independent
+        would let it sail through."""
+        a, b = tmp_path / "a", tmp_path / "b"
+        release = threading.Event()
+        entered_b = threading.Event()
+
+        def hold_b() -> None:
+            with store._locked(b):
+                entered_b.set()
+                release.wait(5)
+
+        worker = threading.Thread(target=hold_b, daemon=True)
+        worker.start()
+        assert entered_b.wait(5)
+
+        got_b = threading.Event()
+
+        def grab_b() -> None:
+            with store._locked(b):
+                got_b.set()
+
+        grabber = threading.Thread(target=grab_b, daemon=True)
+        try:
+            with store._locked(a):
+                grabber.start()
+                # B is held by `worker`, so this must wait — joining would be a bug.
+                assert not got_b.wait(0.5), "a second _locked(B) joined A's section"
+        finally:
+            release.set()
+            worker.join(5)
+        grabber.join(5)
+        assert got_b.is_set()      # released once the other thread let go

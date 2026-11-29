@@ -36,13 +36,13 @@ from . import store
 #: Reverse-DNS label. `local.` is not a registrable domain, so no third party's
 #: namespace is claimed and nothing ties the agent to one person's domain.
 LABEL = "local.mlxshard.supervisor"
-PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG = Path.home() / "Library" / "Logs" / "mlx-supervisor.log"
 
-#: The label an earlier release used for the agent service. `agent install`
-#: sweeps it (bootout + unlink) so a renamed service cannot leave two agents
-#: fighting over the port. Never the supervisor's CURRENT label: that is a
-#: different service the user may be running deliberately.
+#: The label an earlier release used for the agent service. The installer
+#: (`install_agent`) sweeps it (bootout + unlink) so a renamed service cannot
+#: leave two agents fighting over the port. It is the only label in
+#: `SWEEPABLE_LABELS`; the supervisor's current label is a different service the
+#: user may be running deliberately and is never swept.
 LEGACY_AGENT_LABEL = "net.dingous.mlx-supervisor"
 
 #: Every plist this module writes is 0600. launchd reads it as the user, so the
@@ -72,13 +72,22 @@ class Service:
     log: Path
     #: `False` or a `KeepAlive` dict; the policy, not a boolean flag, because
     #: the two services need different restart conditions (see module docstring).
-    keep_alive: object
+    keep_alive: bool | dict[str, bool]
     program: list[str]
     working_dir: Path
     env: dict[str, str]
     #: `None` omits the key (the supervisor's plist predates it and stays
     #: byte-identical); the agent states launchd's default of 10 explicitly.
     throttle_interval: int | None = None
+
+    def __hash__(self) -> int:
+        """Hash by label: `env` is a dict, which `frozen=True` alone cannot hash.
+
+        A dataclass with a dict field raises TypeError from the generated
+        `__hash__`, so `{service: ...}` or a set would blow up at the call site
+        rather than here. The label identifies a LaunchAgent, so it is the key.
+        """
+        return hash(self.label)
 
 
 def render(service: Service) -> bytes:
@@ -105,7 +114,7 @@ def supervisor(repo: Path, python: Path,
     """The supervisor's service: start at login, do not crash-loop a model load."""
     return Service(
         label=LABEL,
-        plist=PLIST,
+        plist=_launch_agents() / f"{LABEL}.plist",
         log=LOG,
         keep_alive=False,
         program=[str(python), "-m", "mlxshard.supervisor",
@@ -157,8 +166,7 @@ def uninstall(service: Service) -> None:
 
 def status(service: Service) -> tuple[bool, str]:
     """(loaded, description) for the service as launchd sees it."""
-    result = _launchctl("print", f"gui/{_uid()}/{service.label}",
-                        capture_text=True)
+    result = _launchctl("print", f"gui/{_uid()}/{service.label}")
     if result.returncode != 0:
         return False, "not loaded"
     for line in result.stdout.splitlines():
@@ -168,18 +176,24 @@ def status(service: Service) -> tuple[bool, str]:
 
 
 def install_agent(repo: Path, python: Path) -> Path:
-    """`agent install`: sweep the old label, settle the token, record the peer, load.
+    """The installer behind `agent install`: sweep, token, peer, load.
+
+    A LIBRARY entry point with no CLI caller yet — the `agent` command group
+    lands with MLXS-17 — so nothing here is reachable from the shell today.
 
     The token is minted HERE, never at agent start: two agents booting together
-    must not mint two tokens and de-authenticate each other. `set_peer` writes
-    the current setting so a moved peer survives a reboot without a reinstall;
-    an empty peer is the file's default, so no file is created for it.
+    must not mint two tokens and de-authenticate each other. The peer is recorded
+    so it survives a reboot without a reinstall — but only when there IS one, or
+    one is already recorded: `set_peer("")` would otherwise create a config.json
+    holding "{}" on every peer-less install, and rewrite its mtime every time.
     """
     from . import config
 
     sweep_stale(LEGACY_AGENT_LABEL)
     ensure_token()
-    config.set_peer(config.peer_config())
+    peer = config.peer_config()
+    if peer or config.CLUSTER_CONFIG.exists():
+        config.set_peer(peer)
     return install(agent(repo, python))
 
 
@@ -225,16 +239,21 @@ def ensure_token(path: Path | None = None) -> Path:
     return target
 
 
+#: The ONLY labels `sweep_stale` will ever remove. An allowlist, not "everything
+#: except these two": a label reaching the function from anywhere else — a
+#: future caller, a typo, a value read from a file — must be refused, and a
+#: blacklist of two known-good labels cannot express that.
+SWEEPABLE_LABELS = frozenset({LEGACY_AGENT_LABEL})
+
+
 def sweep_stale(label: str) -> bool:
-    """Boot out and delete a legacy plist. True when it existed; idempotent.
+    """Boot out and delete an allowlisted legacy plist. True when it existed.
 
-    Refuses the supervisor's current label and the agent's own label: those are
-    services the user may be running deliberately, and a sweep must never take
-    one down as a side effect.
+    Refuses every label outside `SWEEPABLE_LABELS`: the current supervisor and
+    the agent are services the user may be running deliberately, and any other
+    label was never ours to delete. Idempotent — a second call finds nothing.
     """
-    from . import config
-
-    if label in (LABEL, config.AGENT_LABEL):
+    if label not in SWEEPABLE_LABELS:
         return False
     plist = _launch_agents() / f"{label}.plist"
     existed = plist.exists()
@@ -248,8 +267,13 @@ def _bootout(label: str) -> None:
     _launchctl("bootout", f"gui/{_uid()}/{label}")
 
 
-def _launchctl(*args: str, capture_text: bool = False) -> subprocess.CompletedProcess:
-    """One launchctl call, never fatal: every caller decides what a failure means."""
+def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedProcess:
+    """One launchctl call, never fatal: every caller decides what a failure means.
+
+    Output is captured by DEFAULT, because `bootstrap` prints a job summary that
+    used to be swallowed and would otherwise be dumped into `mlxshard autostart
+    install`'s stdout. `status` reads its output; nothing needs a live stream.
+    """
     return subprocess.run(["launchctl", *args], capture_output=capture_text,
                           text=capture_text, check=False)
 

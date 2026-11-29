@@ -24,6 +24,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -45,24 +46,29 @@ def _locked(path: Path) -> Iterator[None]:
     writing it) opens `_locked`, and the `write_bytes_atomic` it calls inside
     opens `_locked` again. `flock` is per open file description, so a second
     `open` + `LOCK_EX` in the same process BLOCKS on its own lock — a silent
-    deadlock. Holding the path in a thread-local set turns the inner call into a
-    no-op instead, so one lock still covers both.
+    deadlock. Holding the lock file's IDENTITY in a thread-local set turns the
+    inner call into a no-op instead, so one lock still covers both.
+
+    Identity is the lock file's INODE, not its path string: if the lock file is
+    removed and recreated between the outer and inner acquire, the path is the
+    same while the inode is different, and treating them as one would join a
+    critical section held on a file that no longer exists.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
-    held: set[str] = getattr(_HELD, "paths", None) or set()
-    _HELD.paths = held
-    key = str(lock.resolve())
-    if key in held:
-        yield
-        return
+    if not hasattr(_HELD, "inodes"):
+        _HELD.inodes = set()
     with open(lock, "a+") as handle:
+        inode = os.fstat(handle.fileno()).st_ino
+        if inode in _HELD.inodes:
+            yield
+            return
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        held.add(key)
+        _HELD.inodes.add(inode)
         try:
             yield
         finally:
-            held.discard(key)
+            _HELD.inodes.discard(inode)
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
@@ -89,13 +95,25 @@ def _tmp_file(path: Path, mode: int = 0o666):
     """Publish `path` by the fsync-rename dance, whatever the writer writes.
 
     ONE definition of "rewrite a file without ever publishing a torn one": a
-    per-process temp name, the writer's block filling it, then fsync, replace,
-    dir fsync. `update_json` (text) and `write_bytes_atomic` (bytes, and a mode
-    that is itself the secret) both go through this, so a durability fix lands
-    on every writer at once.
+    temp file, the writer's block filling it, then fsync, replace, dir fsync.
+    `update_json` (text) and `write_bytes_atomic` (bytes, and a mode that is
+    itself the secret) both go through this, so a durability fix lands on every
+    writer at once.
+
+    `tempfile.mkstemp` creates the temp with `O_CREAT | O_EXCL` and a RANDOM
+    name. A predictable `<name>.<pid>.tmp` was a disclosure primitive: a local
+    attacker who pre-planted a symlink at that name made the next write follow
+    it, so `ensure_token` wrote the bearer token into a file the attacker could
+    read (and truncated the victim). `O_EXCL` refuses an existing entry —
+    symlink included — instead of following it. The random name removes the
+    guess, `O_EXCL` removes the race.
+
+    On any failure the temp file is unlinked, so a failed write leaves no `.tmp`
+    behind; on success it has already been renamed away.
     """
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(tmp_name)
     try:
         os.fchmod(fd, mode)
         yield fd
@@ -146,10 +164,12 @@ def _write_bytes_locked(path: Path, data: bytes, mode: int) -> None:
     """`write_bytes_atomic`'s publish step, for a caller that already holds the lock.
 
     One implementation of "publish these bytes atomically", two entry points:
-    `write_bytes_atomic` takes `_locked` itself, while `ensure_token` must do a
-    check-then-write inside ONE critical section (a generate outside the lock
-    lets two concurrent installs mint two tokens) and therefore cannot re-enter
-    the non-reentrant flock. Neither path re-implements the temp-file dance.
+    `write_bytes_atomic` takes `_locked` itself, while a caller that needs its
+    own check-then-write inside ONE critical section can open `_locked` and call
+    this. `ensure_token` goes through the public `write_bytes_atomic` instead —
+    `_locked` is reentrant within a thread, so the inner acquire is a no-op —
+    and this split stays because an explicit already-locked entry point is
+    honest about the contract. Neither path re-implements the temp-file dance.
     """
     with _tmp_file(path, mode) as fd:
         _write_all(fd, data)
