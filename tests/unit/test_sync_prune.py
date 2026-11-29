@@ -59,7 +59,7 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "REMOVED", tmp_path / "removed.json")
     monkeypatch.setattr(config, "CLUSTER", tmp_path)
     monkeypatch.setattr(config, "CLUSTER_DEFAULT",
-                        replace(config.CLUSTER_DEFAULT, peer="peer@example.test"))
+                        replace(config.CLUSTER_DEFAULT, peer_override="peer@example.test"))
     monkeypatch.setattr(sync, "CLUSTER_DEFAULT", config.CLUSTER_DEFAULT)
     monkeypatch.setattr(sync, "model_dir", lambda name: tmp_path / "models" / name)
     return tmp_path

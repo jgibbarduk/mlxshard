@@ -16,7 +16,7 @@ import subprocess
 
 import pytest
 
-from mlxshard import agentclient, models, pair, shell, sync
+from mlxshard import agentclient, config, models, pair, shell, sync
 from mlxshard.shell import DEFAULT_PROBE_BUDGET, NO_PEER_RC
 
 
@@ -503,14 +503,14 @@ class TestAgentClient:
     def test_the_token_is_sent_when_one_is_installed(self, monkeypatch, tmp_path):
         token = tmp_path / "agent.token"
         token.write_text("s3cret\n")
-        monkeypatch.setattr(agentclient, "AGENT_TOKEN_FILE", token)
+        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", token)
         seen: dict = {}
         _use(monkeypatch, _Conn(on_request=lambda m, p, h: seen.update(header=h)))
         agentclient.probe("state")
         assert seen["header"] == {"Authorization": "Bearer s3cret"}
 
     def test_no_token_file_means_no_authorization_header(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(agentclient, "AGENT_TOKEN_FILE", tmp_path / "absent")
+        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "absent")
         seen: dict = {}
         _use(monkeypatch, _Conn(on_request=lambda m, p, h: seen.update(header=h)))
         agentclient.probe("state")
@@ -536,7 +536,7 @@ class TestShellProbeIsSafe:
         from mlxshard.config import CLUSTER_DEFAULT
         from mlxshard.shell import Shell
 
-        return Shell(replace(CLUSTER_DEFAULT, peer=peer))
+        return Shell(replace(CLUSTER_DEFAULT, peer_override=peer))
 
     def test_no_peer_configured_is_none(self):
         assert self._shell("").probe("state") is None

@@ -111,7 +111,7 @@ class TestStartUsesTheContext:
         from mlxshard import pair
         from mlxshard.config import Cluster
 
-        cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
+        cluster = Cluster(hostfile=tmp_path / "hosts.json", peer_override="peer@example.test")
         seen = []
         monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
         monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)

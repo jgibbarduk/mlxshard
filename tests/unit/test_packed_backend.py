@@ -266,7 +266,7 @@ class TestShardPreflightChecksThePeer:
 
         from mlxshard import pair
 
-        return dataclasses.replace(pair.CLUSTER_DEFAULT, peer="peer@example.test")
+        return dataclasses.replace(pair.CLUSTER_DEFAULT, peer_override="peer@example.test")
 
     def test_refuses_when_the_peer_lacks_the_model(self, tmp_path):
         from mlxshard import pair

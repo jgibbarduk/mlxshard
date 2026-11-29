@@ -1104,16 +1104,6 @@ def local_has_model(name: str) -> bool:
         return False
 
 
-def local_running_any(pattern: str, shell: Shell | None = None) -> bool:
-    """Whether THIS machine has a process matching `pattern`.
-
-    The `local_running` helper re-exported under this module's namespace so the
-    agent can reach it without importing `shell` (the agent must never import
-    the ssh module). Same argv and NUL policy, one definition in `shell`.
-    """
-    return local_running(shell or Shell(), pattern)
-
-
 def local_pids(pattern: str) -> list[str]:
     """Matching pids on THIS machine, via `shell.local_pgrep`'s one policy."""
     from .shell import local_pgrep as _pgrep

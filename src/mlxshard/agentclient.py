@@ -11,10 +11,17 @@ one JSON object per endpoint.
     GET /memory            -> {"bytes": int}
     GET /models            -> {name: bytes}
     GET /free              -> {"bytes": int}
-    GET /address           -> {"addresses": [str, ...]}
+    GET /addresses         -> {"addresses": [str, ...]}
     GET /has?name=<name>   -> {"present": bool}
     GET /processes?pattern=<regex>
                            -> {"running": bool, "pids": [str, ...]}
+
+Questions are named in this module's vocabulary; `_ENDPOINTS` below is the ONE
+place a question is mapped to the path the server's table (`agent.GET_ENDPOINTS`)
+actually serves, and a test asserts every question here is in that table. The
+`address` question asks `/addresses` — a one-name difference that used to 404
+silently, which is why the mapping is explicit and tested rather than implicit
+in an f-string.
 
 `/processes` is the general primitive: the pattern arrives as a query parameter
 and the agent passes it to `pgrep -f` as an argv element, never interpolated into
@@ -34,11 +41,98 @@ from __future__ import annotations
 
 import dataclasses
 import http.client
+import ipaddress
 import json
 import os
+from pathlib import Path
 from urllib.parse import urlencode
 
-from .config import AGENT_PORT, AGENT_TOKEN_FILE, AGENT_URL
+from .config import AGENT_PORT
+
+#: Question name -> the path the server serves it at. THE ONE mapping, and it
+#: goes one way: questions are client vocabulary, paths are server vocabulary.
+#: `address` differs from its endpoint (`/addresses`) and that difference used
+#: to be an implicit f-string, which 404'd silently on every pair. A test asserts
+#: every value here is a path `agent` actually serves.
+_ENDPOINTS: dict[str, str] = {
+    "health": "/health",
+    "state": "/state",
+    "memory": "/memory",
+    "models": "/models",
+    "free": "/free",
+    "address": "/addresses",
+    "has": "/has",
+    "processes": "/processes",
+    "reload": "/reload",
+    "shutdown": "/shutdown",
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class _Target:
+    """A parsed `host[:port]`, or the reason it cannot be dialled."""
+
+    host: str = "127.0.0.1"
+    port: int | None = None
+    error: str = ""
+
+
+def _parse_target(raw: str) -> _Target:
+    """Split `host[:port]` and refuse anything the agent's Host allowlist would.
+
+    `AGENT_URL` (and an ssh peer's host part) is `host[:port]`, NOT a URL: an
+    `http://…` spelling makes `HTTPConnection` fail with Errno 8. And a name that
+    resolves to something other than a literal IP is refused by the agent's
+    Host allowlist with a 403, which `probe` then collapses into a silent
+    `None`. Both are checked HERE, once, so the caller gets a diagnosable reason
+    instead of an empty peer: the allowlist admits literal IPs, `localhost` and
+    loopback only.
+    """
+    from urllib.parse import urlsplit
+
+    text = raw.strip()
+    if not text:
+        return _Target()
+    if "://" in text:
+        return _Target(error=(
+            f"peer {text!r} is a URL; the agent takes host[:port], "
+            "e.g. MLX_AGENT_URL=10.99.0.2:8421"))
+    try:
+        split = urlsplit(f"//{text}")
+        host = split.hostname or ""
+        port = split.port
+    except ValueError as exc:
+        return _Target(error=f"peer {text!r} is not host[:port]: {exc}")
+    if not host:
+        return _Target(error=f"peer {text!r} names no host")
+    if host != "localhost":
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return _Target(error=(
+                f"peer {host!r} is not a literal IP, so the agent's Host "
+                "allowlist would refuse it; set MLX_AGENT_URL=<ip>[:port]"))
+    return _Target(host, port)
+
+
+def _agent_target(host: str = "") -> _Target:
+    """Where to point, from an explicit host, `AGENT_URL`, then `MLX_AGENT_HOST`.
+
+    One code path so an explicit peer host and the environment spelling cannot
+    disagree about what is diallable. An explicit `host` wins over `AGENT_URL`
+    (the deliberate override) and both fall away for the loopback default.
+    `config.AGENT_URL` is read at CALL time, like the token path, so a repointed
+    override takes effect in a live process and in a test.
+    """
+    from . import config
+
+    return _parse_target(host or config.AGENT_URL
+                         or os.environ.get("MLX_AGENT_HOST", ""))
+
+
+def target_problem(host: str = "") -> str:
+    """Why `host` cannot be dialled, "" when it can. One parse, one answer."""
+    return _agent_target(host).error
 
 
 def timeout_for(kind: str) -> float:
@@ -54,20 +148,23 @@ def timeout_for(kind: str) -> float:
     return probe_budget(kind)
 
 
-def _agent_target() -> str:
-    """Where to point when the caller named no host.
+def _token_file() -> Path:
+    """Where the bearer token lives, read from `config` at CALL time.
 
-    An explicit `AGENT_URL` wins over `MLX_AGENT_HOST` because it is the
-    deliberate override; both fall away so a caller with a `host=` argument
-    (the peer path in `Shell.probe`) is never second-guessed.
+    Not a module-level `from .config import AGENT_TOKEN_FILE`: that binds the
+    path once at import, so a test that repoints it, or a process that sets
+    `MLX_AGENT_TOKEN` after import, would keep reading the old file. The same
+    frozen-default defect the agent's `_Token.load` had.
     """
-    return AGENT_URL or os.environ.get("MLX_AGENT_HOST", "").strip()
+    from . import config
+
+    return config.AGENT_TOKEN_FILE
 
 
 def _token() -> str:
     """The bearer token, or '' when none has been installed."""
     try:
-        return AGENT_TOKEN_FILE.read_text(encoding="utf-8").strip()
+        return _token_file().read_text(encoding="utf-8").strip()
     except OSError:
         return ""
 
@@ -79,7 +176,7 @@ def installed() -> bool:
     Callers use this to skip a pointless TCP attempt before any agent exists.
     """
     try:
-        return AGENT_TOKEN_FILE.is_file()
+        return _token_file().is_file()
     except OSError:
         return False
 
@@ -111,21 +208,28 @@ class Result:
         """One human line for a failure, "" when the command succeeded.
 
         The distinction the GET-only client collapsed, named: a refused
-        `/shutdown` is an answer, not a dead agent.
+        `/shutdown` is an answer, not a dead agent. The agent's own message is
+        always included — three different 403s (a wrong Origin, an unserved
+        Host, `/shutdown` off-loopback) are the reason this class exists, and a
+        bare "403 forbidden" made them indistinguishable. A `{"error": null}`
+        renders the status alone rather than "500 None".
         """
         if self.ok:
             return ""
         if self.unreachable:
-            return "unreachable"
-        if self.status == 401:
-            return "401 unauthorized"
-        if self.status == 403:
-            return "403 forbidden"
+            reason = ""
+            if isinstance(self.payload, dict):
+                raw = self.payload.get("error")
+                reason = raw.strip() if isinstance(raw, str) else ""
+            return f"unreachable: {reason}" if reason else "unreachable"
         message = ""
         if isinstance(self.payload, dict):
-            message = str(self.payload.get("error", ""))
-        label = f"{self.status} {message}".strip()
-        return label if " " in label else f"{self.status} error"
+            raw = self.payload.get("error")
+            message = raw.strip() if isinstance(raw, str) else ""
+        if message:
+            return f"{self.status} {message}"
+        hint = {401: "unauthorized", 403: "forbidden"}.get(self.status or 0, "error")
+        return f"{self.status} {hint}"
 
 
 def command(kind: str, *, method: str = "GET", body: dict | None = None,
@@ -135,7 +239,8 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
 
     GETs answer in the path; POSTs in the body. The verb is a parameter, not
     separate functions, so a new verb adds no second HTTP implementation — the
-    same timeout table and the same token path serve both.
+    same timeout table and the same token path serve both. The question name is
+    translated to a path through `_ENDPOINTS`, never by string concatenation.
 
     `http.client` rather than `urllib`, and `OSError` rather than
     `urllib.error.URLError`: an exception escaping a simple HTTP handler yields
@@ -149,10 +254,18 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
     caller passes none, the per-question budget from `timeout_for` applies — a
     `du` listing and a `pgrep` do not deserve the same bound.
     """
-    target = host or _agent_target() or "127.0.0.1"
-    number = AGENT_PORT if port is None else port
+    parsed = _agent_target(host)
+    if parsed.error:
+        # A peer we cannot honestly dial is unreachable with a reason, not an
+        # exception: every caller already treats None as "no answer".
+        return Result(None, {"error": parsed.error})
+    target = parsed.host
+    if port is not None:
+        number = port
+    else:
+        number = parsed.port or AGENT_PORT
     budget = timeout_for(kind) if timeout is None else timeout
-    path = f"/{kind}"
+    path = _ENDPOINTS.get(kind, f"/{kind}")
     if params:
         path = f"{path}?{urlencode(params)}"
     token = _token()

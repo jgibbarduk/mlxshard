@@ -42,6 +42,24 @@ def _locked(path: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte of `data`, raising on a short write.
+
+    POSIX permits `os.write` to write fewer bytes than it was given, and the
+    return value was discarded: under a short write the rename below publishes a
+    TRUNCATED file with no error anywhere, and for the token file that is a
+    silent lockout rather than a loud failure. Loop until the buffer is drained,
+    and treat a zero return (a full disk that reported nothing) as an error
+    rather than spinning.
+    """
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if not written:
+            raise OSError(f"short write: {len(view)} bytes left in {fd}")
+        view = view[written:]
+
+
 @contextmanager
 def _tmp_file(path: Path, mode: int = 0o666):
     """Publish `path` by the fsync-rename dance, whatever the writer writes.
@@ -91,9 +109,9 @@ def update_json(path: Path, mutate, default=None) -> None:
     """
     with _locked(path):
         payload = mutate(read_json(path, default))
-        # os.write, not fdopen: `_tmp_file` owns the fd and closes it once.
+        # A write-all loop, not fdopen: `_tmp_file` owns the fd and closes it once.
         with _tmp_file(path, 0o644) as fd:
-            os.write(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+            _write_all(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
 
 
 def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -113,4 +131,4 @@ def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
     """
     with _locked(path):
         with _tmp_file(path, mode) as fd:
-            os.write(fd, data)
+            _write_all(fd, data)

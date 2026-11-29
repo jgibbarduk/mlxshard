@@ -534,7 +534,7 @@ class TestShardCapability:
         monkeypatch.setattr(pair, "spawn", boom, raising=False)
         monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
 
-        result = pair.start(Cluster(peer="peer@example.test"), str(model), mode="shard",
+        result = pair.start(Cluster(peer_override="peer@example.test"), str(model), mode="shard",
                             shell=_RefusingShell())
         assert result.ok is False
         assert "cannot shard" in result.detail

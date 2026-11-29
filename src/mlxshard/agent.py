@@ -6,10 +6,11 @@ Thunderbolt link reach it; the bearer token is the ONLY authorisation boundary.
 An IP check on `/shutdown` is convenience, not security, and must never be
 promoted to authz — see the comment on `do_POST`.
 
-STRUCTURE BUDGET: this module is over the 300-line warn line. The pending split,
-recorded so nobody mistakes the size for an endorsement: `AgentHandler` plus its
-endpoint table (the request half) from the server lifecycle (`AgentServer`,
-`_Token`, `main`, the signal handler). Do not add endpoints without making it.
+STRUCTURE BUDGET: this module is over the 300-line warn line, and group B's
+review fixes added to it. The pending split, recorded so nobody mistakes the
+size for an endorsement: `AgentHandler` plus the endpoint tables (the request
+half) from the server lifecycle (`AgentServer`, `_Token`, `_Memory`, `main`,
+the signal handler). Do not add endpoints without making it.
 
 This module is the SERVER half only. It imports the `local_*` probes from
 `pair`, `sync` and `models` — the same functions `Shell.probe`'s answers come
@@ -24,8 +25,10 @@ Security posture, summarised (docs/plans/2026-11-29-node-agent-plan.md):
   token would authenticate every request on the LAN.
 * The token is compared as BYTES both sides, and an empty presented header is
   refused before that comparison for the same reason.
-* A pre-auth thread must be bounded: `timeout = 10` on the handler class, and
-  the token check runs before any probe work.
+* A pre-auth thread must be bounded: `timeout = 10` on the handler class bounds
+  how long one connection may hold a thread, and `AgentServer.MAX_WORKERS`
+  bounds how many threads exist at once. `timeout` alone bounds duration, not
+  count.
 """
 
 from __future__ import annotations
@@ -44,7 +47,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import pair, sync
-from .config import AGENT_TOKEN_FILE
 
 #: The package version, or "source" when running from a checkout. `/health`
 #: publishes it so a client can tell which agent it reached; a source checkout
@@ -58,6 +60,25 @@ def _version() -> str:
 
 _VERSION = _version()
 
+#: The endpoints this server actually serves, path -> handler method name. The
+#: ONE definition of the server's vocabulary: `do_GET` dispatches from it, and
+#: the client's question table is tested against it. A question the client can
+#: send that is absent here is a 404 that no question-level stub can see.
+GET_ENDPOINTS: dict[str, str] = {
+    "/health": "_health",
+    "/state": "_state",
+    "/memory": "_memory",
+    "/models": "_models",
+    "/free": "_free",
+    "/addresses": "_addresses",
+    "/has": "_has",
+    "/processes": "_processes",
+}
+
+#: The verbs. Separate from `GET_ENDPOINTS` because `do_POST` applies the
+#: loopback gate to `/shutdown` and no GET may be dispatched there.
+POST_ENDPOINTS: frozenset[str] = frozenset({"/reload", "/shutdown"})
+
 
 class _Token:
     """The bearer token, re-readable, refusing an unusable one.
@@ -66,14 +87,24 @@ class _Token:
     0o077`): the agent must not come up half-authenticated. `reload` re-reads
     for `/reload` and KEEPS the old token on any failure — a reload that
     de-authenticates the service is worse than a reload that does nothing.
+
+    The default path is resolved at CALL time from `config`, never bound as a
+    default argument: a default argument freezes the import-time value, so a
+    `/reload` after `MLX_AGENT_TOKEN` (or the config constant) changed would
+    re-read the old file and report success. That is precisely the
+    re-invocable-config property this holder exists to provide.
     """
 
     def __init__(self) -> None:
         self.bytes = b""
         self.reason = ""
 
-    def load(self, path: Path = AGENT_TOKEN_FILE) -> bool:
-        """Read and validate `path`; False with `reason` set when unusable."""
+    def load(self, path: Path | None = None) -> bool:
+        """Read and validate `path` (default: config's now); False when unusable."""
+        if path is None:
+            from . import config
+
+            path = config.AGENT_TOKEN_FILE
         token = b""
         try:
             token = path.read_bytes().strip()
@@ -106,12 +137,19 @@ class _Memory:
 
     def get(self, refresh: bool = False) -> int:
         with self._lock:
-            if refresh or self._bytes is None:
-                from .config import VENV_PY
-                from .models import local_working_set_of
+            cached = self._bytes
+        if cached is not None and not refresh:
+            return cached
+        # The probe carries a 60 s budget; it runs OUTSIDE the lock so a second
+        # `/memory` caller is answered from the old value immediately rather
+        # than waiting behind it.
+        from .config import VENV_PY
+        from .models import local_working_set_of
 
-                self._bytes = local_working_set_of(str(VENV_PY))
-            return self._bytes
+        value = local_working_set_of(str(VENV_PY))
+        with self._lock:
+            self._bytes = value
+        return value
 
 
 class AgentHandler(BaseHTTPRequestHandler):
@@ -126,7 +164,6 @@ class AgentHandler(BaseHTTPRequestHandler):
     timeout = 10
     server_version = f"mlxshard-agent/{_VERSION}"
     sys_version = ""
-    error_content_type = "application/json"
 
     # --- plumbing ---------------------------------------------------------
 
@@ -134,13 +171,30 @@ class AgentHandler(BaseHTTPRequestHandler):
         """One stderr line per request, from the stdlib's own format."""
         print(f"{self.address_string()} - {fmt % args}", file=sys.stderr, flush=True)
 
-    def handle_error(self, request, client_address):
-        """One line, not a traceback wall (`error_content_type` guards the body)."""
-        import sys as _sys
+    def send_error(self, code, message=None, explain=None):
+        """A JSON error body, not the stdlib's HTML page.
 
-        exc = _sys.exception()
-        msg = str(exc) if exc else "unknown handler error"
-        print(f"agent: {client_address[0]} raised {msg}", file=sys.stderr, flush=True)
+        `error_content_type` only relabels a header: `send_error` builds the BODY
+        from `error_message_format`/`responses`, so a class attribute left the
+        ~486 B HTML page intact. This agent is a JSON API, so the body is one
+        JSON object for every error the stdlib itself raises (a malformed request
+        line, an unsupported method, a too-long header line).
+        """
+        try:
+            short, _long = self.responses[code]
+        except KeyError:
+            short = "error"
+        text = str(message or short)
+        body = json.dumps({"error": text}).encode("utf-8")
+        self.log_error("code %d, message %s", code, text)
+        self.close_connection = True
+        self.send_response(code, message)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "command", None) != "HEAD" and code >= 200 and code not in (204, 304):
+            self.wfile.write(body)
 
     def _send(self, status: int, payload: dict) -> None:
         """One JSON body, always with Content-Length (HTTP/1.0 closes anyway)."""
@@ -196,7 +250,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         if address.is_loopback:
             return True
         return any(address == ipaddress.ip_address(local)
-                   for local in _local_ip_strings())
+                   for local in self.server.addresses)
 
     def _origin_ok(self) -> bool:
         """Reject a cross-origin request: this agent has no browser clients."""
@@ -236,28 +290,19 @@ class AgentHandler(BaseHTTPRequestHandler):
         if not self._admit():
             return
 
-        handlers = {
-            "/health": self._health,
-            "/state": self._state,
-            "/memory": self._memory,
-            "/models": self._models,
-            "/free": self._free,
-            "/addresses": self._addresses,
-            "/has": self._has,
-            "/processes": self._processes,
-        }
-        handler = handlers.get(kind)
-        if handler is None:
+        handler_name = GET_ENDPOINTS.get(kind)
+        if handler_name is None:
             self._fail(404, f"no such endpoint: {kind}")
             return
+        handler = getattr(self, handler_name)
         try:
             handler(params)
         except OSError as exc:
             self._fail(500, str(exc))
 
     def _health(self, _params: dict) -> None:
-        self._send(200, {"version": _version(),
-                         "uptime": round(time.time() - _START_TIME[0], 2)})
+        uptime = time.time() - self.server.started_at
+        self._send(200, {"version": _VERSION, "uptime": round(uptime, 2)})
 
     def _state(self, _params: dict) -> None:
         self._send(200, pair.local_state())
@@ -295,11 +340,47 @@ class AgentHandler(BaseHTTPRequestHandler):
 
     # --- POST -------------------------------------------------------------
 
+    #: Cap on a request body this agent will drain. A POST carries no payload
+    #: today (the verbs take query parameters or nothing), but `command(...,
+    #: body=...)` is public, and a body larger than the socket buffer would
+    #: otherwise leave the client blocked mid-send and read as "unreachable".
+    MAX_BODY = 64 * 1024
+
+    def _drain_body(self) -> bool:
+        """Consume the request body, or refuse one too large to be honest.
+
+        Unread, a body larger than the socket buffer resets the connection while
+        the client is still writing: the client sees a reset instead of the 200
+        we sent, which is worse than a refusal. Draining makes the request
+        complete regardless of what the client sent; an oversized one is refused
+        with 413 so the failure is named rather than inferred.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._fail(400, "Content-Length is not a number")
+            return False
+        if length < 0:
+            self._fail(400, "Content-Length is negative")
+            return False
+        if length > self.MAX_BODY:
+            self._fail(413, f"request body exceeds {self.MAX_BODY} bytes")
+            return False
+        remaining = length
+        while remaining:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+        return True
+
     def do_POST(self) -> None:  # noqa: N802 - stdlib API
         split = urlsplit(self.path)
         kind = split.path.rstrip("/")
 
         if not self._admit():
+            return
+        if not self._drain_body():
             return
 
         # Loopback-only. DEFENCE IN DEPTH, and deliberately so: the bearer token
@@ -320,32 +401,45 @@ class AgentHandler(BaseHTTPRequestHandler):
     def _reload(self) -> None:
         """Re-read token and peer config without exiting.
 
-        Re-invocable config resolution is the point: `config.peer_config()` reads
-        the file NOW, rather than re-importing import-time constants that were
-        frozen when the process started.
+        Re-invocable config resolution is the point: `_Token.load` resolves the
+        token path at CALL time and `config.peer_config()` reads the file NOW,
+        rather than re-importing import-time constants frozen when the process
+        started.
 
-        A token that fails validation leaves the OLD token in place. A `/reload`
-        that de-authenticates the service is worse than a reload that reports the
-        failure and keeps serving under the token that worked, which is why the
-        error is reported rather than swallowed.
+        The status follows the reload: 200 only when the token was re-read and
+        accepted. A failure answers 500 with the reason, because the one verb
+        whose job is reporting a bad reload must not look successful — a client
+        reading `Result.ok` would otherwise see a failed reload as a clean one.
+        The OLD token remains in force either way: a `/reload` that
+        de-authenticates the service is worse than one that reports the failure
+        and keeps serving under the token that worked.
         """
         holder: _Token = self.server.token
         ok = holder.load()
+        self.server.refresh_addresses()
         from .config import peer_config
-        self._send(200, {
+
+        payload = {
             "reloaded": ok,
             "error": holder.reason if not ok else "",
             "peer": peer_config(),
-        })
+        }
+        self._send(200 if ok else 500, payload)
 
     def _shutdown(self) -> None:
-        """Stop serving, exit non-zero.
+        """Stop serving; `main()` then exits 0.
 
         `server.shutdown()` deadlocks when called from the `serve_forever`
         thread, which the handler IS on: so the call goes through a worker
-        thread regardless of which thread is answering. The non-zero exit is
-        load-bearing — the plist's `KeepAlive: {SuccessfulExit: false}` relies on
-        a deliberate stop looking like a stop, and a crash looking like a crash.
+        thread regardless of which thread is answering.
+
+        The ZERO exit is load-bearing. The plist's `KeepAlive: {SuccessfulExit:
+        false}` restarts the job on a NON-ZERO exit and leaves a zero exit
+        stopped (`launchd.plist(5)`: "restarted in the inverse condition"), so a
+        deliberate stop must exit 0 or launchd relaunches it within
+        ThrottleInterval. A crash still exits 1 by the default
+        unhandled-exception path, and SIGINT/SIGTERM exit 1 in `_sigint`: a
+        signal is a crash.
         """
         self._send(200, {"shutting_down": True})
 
@@ -364,44 +458,90 @@ def _loopback(client_address) -> bool:
         return False
 
 
-def _local_ip_strings() -> list[str]:
-    """Every IPv4 address on this machine, as strings, for the Host allowlist."""
-    try:
-        return pair.local_addresses()
-    except OSError:
-        return []
-
-
 _MEMORY = _Memory()
-_START_TIME = [0.0]
 
 
 class AgentServer(ThreadingHTTPServer):
-    """The agent's HTTP server, carrying the token holder it authenticated with."""
+    """The agent's HTTP server, carrying the token holder it authenticated with.
+
+    `handle_error` lives HERE, not on the handler: socketserver dispatches it
+    through `BaseServer` (`BaseServer._handle_request_noblock` catches the
+    exception the handler raised), so an override on `AgentHandler` never runs.
+    The contract chosen deliberately: `process_request_thread` catches broadly
+    and this logs one line instead of the stdlib's traceback wall. The client
+    sees a FIN with no response, which is the honest answer for "the handler
+    broke" — every caller already treats an unparsed answer as no answer.
+
+    `addresses` is the Host allowlist, sampled once at start and refreshed by
+    `/reload`: `ifconfig` on the pre-auth path let a LAN client fork a process
+    per request with no token. The allowlist describes THIS machine and changes
+    at reboot speed, so a cached copy is as correct as a per-request one.
+    """
 
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, handler, token: _Token):
+    #: Ceiling on concurrent handler threads. `timeout` bounds how long one
+    #: socket may hold a thread; this bounds how many threads exist at once, so
+    #: an unauthenticated flood cannot exhaust the process's thread table.
+    MAX_WORKERS = 32
+
+    def __init__(self, address, handler, token: _Token,
+                 addresses: list[str] | None = None):
         self.token = token
+        self.started_at = time.time()
+        self.addresses = (list(addresses) if addresses is not None
+                          else pair.local_addresses())
+        self._workers = threading.BoundedSemaphore(self.MAX_WORKERS)
         super().__init__(address, handler)
+
+    def refresh_addresses(self) -> None:
+        """Re-sample this machine's addresses, for `/reload`."""
+        self.addresses = pair.local_addresses()
+
+    def process_request(self, request, client_address) -> None:
+        """Start one handler thread, refusing beyond `MAX_WORKERS`."""
+        if not self._workers.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._workers.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._workers.release()
+
+    def handle_error(self, request, client_address) -> None:
+        """One line, not a traceback wall: the handler broke, the client is gone."""
+        exc = sys.exception()
+        reason = f"{type(exc).__name__}: {exc}" if exc else "unknown handler error"
+        print(f"agent: {client_address[0]} raised {reason}", file=sys.stderr, flush=True)
 
 
 def _sigint(_sig, _frame) -> None:
     """A signal is a crash, not a stop: exit non-zero so launchd restarts.
 
-    KeepAlive `{SuccessfulExit: false}` restarts a CRASH and lets a clean
-    `/shutdown` stick; SIGINT/SIGTERM are treated as crashes here so an operator
+    KeepAlive `{SuccessfulExit: false}` restarts on a NON-ZERO exit and leaves a
+    zero exit stopped, so a `/shutdown` must exit 0; this handler covers the
+    other direction. SIGINT/SIGTERM are treated as crashes here so an operator
     `kill` cannot leave the node dark.
     """
     os._exit(1)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Serve the agent on 0.0.0.0:$AGENT_PORT; non-zero exit on shutdown.
+    """Serve the agent on 0.0.0.0:$AGENT_PORT.
 
-    Returns 1 on shutdown, and 2 when the token is unusable (which keeps the
-    exit distinct for a log reader: "refused to start" vs "asked to stop").
+    Returns 0 after a deliberate `/shutdown` (launchd's `SuccessfulExit: false`
+    leaves a zero exit stopped), 1 on an unhandled exception (a crash), and 2
+    when the token is unusable, which keeps "refused to start" distinct for a
+    log reader. Exit 2 relaunches under KeepAlive by design: it self-heals once
+    the token file is fixed.
     """
     from .config import AGENT_PORT
 
@@ -413,14 +553,13 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _sigint)
     signal.signal(signal.SIGTERM, _sigint)
 
-    _START_TIME[0] = time.time()
     server = AgentServer(("0.0.0.0", AGENT_PORT), AgentHandler, holder)
     print(f"agent: serving on 0.0.0.0:{AGENT_PORT}", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     finally:
         server.server_close()
-    return 1
+    return 0
 
 
 if __name__ == "__main__":

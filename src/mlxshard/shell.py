@@ -294,6 +294,11 @@ class Shell:
         attempting a TCP connect anyway would add a connect timeout to every
         probe on every install that has not adopted the agent yet — a slow
         regression in place of the ssh call it is meant to replace.
+
+        A peer the client cannot honestly dial (`MLX_PEER` an ssh alias, a
+        non-literal name, a URL) is reported on stderr before the None: the
+        alternative is a silently empty peer, which is how a misconfigured
+        `MLX_PEER` used to look like a healthy pair with no Thunderbolt address.
         """
         cluster = getattr(self, "cluster", None)
         if cluster is None or not cluster.peer_configured:
@@ -301,6 +306,10 @@ class Shell:
         if not agentclient.installed():
             return None
         host = cluster.peer.rsplit("@", 1)[-1].strip()
+        problem = agentclient.target_problem(host)
+        if problem:
+            log(f"agent: {problem}")
+            return None
         return agentclient.probe(kind, host=host, timeout=timeout, **params)
 
     def peer_running(self, pattern: str = SERVER_PATTERN) -> bool:

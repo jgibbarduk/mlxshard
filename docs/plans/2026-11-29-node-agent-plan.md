@@ -65,10 +65,10 @@ GET  /state           → the peer_state probe: running, pid, model, rank1 log t
 GET  /memory          → peer_working_set: Metal working set bytes
 GET  /models          → sync.peer_models: name → bytes on disk
 GET  /free            → sync.peer_free_bytes
-GET  /address         → _peer_address: link-local IP
+GET  /addresses       → _peer_address asks this; all local IPv4s, client filters
 GET  /has?name=X      → _peer_has_model
 POST /reload          → re-read token + peer config without exiting
-POST /shutdown        → loopback or Thunderbolt only; exits cleanly, launchd restarts it
+POST /shutdown        → loopback or Thunderbolt only; exits 0 so launchd leaves it stopped
 ```
 
 Every GET maps 1:1 onto an existing read-only probe from the call-site map, so
@@ -91,6 +91,20 @@ loop would reload a 12 GiB model every ten seconds. That reasoning does not
 transfer: the agent holds no model, starts in milliseconds, and is useless
 stopped. So `render_agent` sets `RunAtLoad + KeepAlive + ThrottleInterval`, and
 the existing supervisor plist is untouched. The docstrings say why they differ.
+
+**Row 6e, corrected (group-B review, verified against `launchd.plist(5)`).** The
+plist uses `KeepAlive: {SuccessfulExit: false}`, which restarts the job on a
+**NON-ZERO** exit and leaves a **zero** exit stopped — "restarted in the inverse
+condition". Therefore:
+
+| exit | meaning | launchd |
+|---|---|---|
+| 0 | `/shutdown` (deliberate stop) | stays stopped — the escape hatch works |
+| 1 | unhandled exception, or SIGINT/SIGTERM (`_sigint`) | relaunched; a signal is a crash |
+| 2 | refused start (unusable token) | relaunched every ThrottleInterval, deliberately: self-heals once the token is fixed |
+
+The earlier row said the agent "exits non-zero on shutdown", which is the exact
+reverse and made a deliberate stop a 10 s relaunch. `/shutdown` returns 0.
 
 ## Auth
 

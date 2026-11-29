@@ -243,7 +243,7 @@ class TestHostfile:
         like a missing Thunderbolt link. start() must discover live addresses."""
         hostfile = tmp_path / "hosts.json"
         hostfile.write_text('["169.254.182.63:5555", "169.254.221.61:5555"]')
-        cluster = Cluster(hostfile=hostfile, peer="peer@example.test")
+        cluster = Cluster(hostfile=hostfile, peer_override="peer@example.test")
 
         monkeypatch.setattr(pair, "_interface_address", lambda iface: "192.168.10.1")
         monkeypatch.setattr(pair, "_peer_address", lambda c: "192.168.10.2")
@@ -289,7 +289,7 @@ def test_rank1_launches_only_after_rank0_listens(monkeypatch, tmp_path):
     The old assertion was also vacuous -- it compared against a "wait_port" call
     that had been removed, so it evaluated to True unconditionally.
     """
-    cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
+    cluster = Cluster(hostfile=tmp_path / "hosts.json", peer_override="peer@example.test")
     calls: list[str] = []
 
     # Ordering is the subject; the architecture probe shells out to the serving
@@ -334,7 +334,7 @@ def test_rank1_launches_only_after_rank0_listens(monkeypatch, tmp_path):
 
 def test_start_fails_clearly_when_rank0_never_listens(monkeypatch, tmp_path):
     """A rank 0 that never binds must be reported, not waited on forever."""
-    cluster = Cluster(hostfile=tmp_path / "hosts.json", peer="peer@example.test")
+    cluster = Cluster(hostfile=tmp_path / "hosts.json", peer_override="peer@example.test")
     calls: list[str] = []
     monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
     monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)
@@ -1170,7 +1170,7 @@ class TestSupervisorStartsBothRanks:
                             raising=False)
         from mlxshard.config import Cluster
 
-        return sup.Supervisor(Cluster(peer=peer)), started, launched
+        return sup.Supervisor(Cluster(peer_override=peer)), started, launched
 
     def test_a_sharded_model_launches_rank_1(self, monkeypatch):
         sup, started, launched = self._supervisor(monkeypatch, "shard")

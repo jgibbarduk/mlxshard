@@ -80,7 +80,10 @@ VENV_PY = (HOME / "mlxshard" / ".venv" / "bin" / "python")
 #: tool that assumes a second machine fails on every single-Mac install with an
 #: ssh error that names a host the user never configured. Set it when the peer
 #: exists; `sync`, `pull`'s mirror step and shard launches then use it.
-PEER = os.environ.get("MLX_PEER", "").strip()
+#:
+#: No module-level constant holds it: `peer_config()` is the one reader and
+#: `Cluster.peer` its one caller, so an env change and a `config.json` edit are
+#: seen by a running process rather than frozen at import.
 
 #: Where the peer keeps its copy of the cluster directory. Only consulted when a
 #: peer is configured; the peer's own `MLX_CLUSTER` is the authority for paths
@@ -91,15 +94,15 @@ PEER_ROOT = os.environ.get("MLX_PEER_ROOT", "~/mlx-cluster")
 def peer_config() -> str:
     """The effective peer, re-read on every call: `MLX_PEER`, then config.json.
 
-    The module-level `PEER` above stays for the import-time callers; the agent
-    (and anything a `/reload` can re-trigger) must ask THIS function instead, so
-    an edit to `CLUSTER_CONFIG` takes effect without a process restart. Env wins
-    over the file so an operator can override a daemon's config without editing
-    it, and a test can pin either.
+    THE ONE source for "what is the peer". `Cluster.peer` calls this property
+    on every access, so an edit to `CLUSTER_CONFIG` (or a changed `MLX_PEER`)
+    reaches a running daemon and a `/reload` without a process restart. Env
+    wins over the file so an operator can override a daemon's config without
+    editing it, and a test can pin either.
 
     A missing or damaged file is an empty peer, not an error: one Mac is a
-    complete install (see `PEER`), and a command that needs a peer fails loudly
-    at the point it needs one.
+    complete install, and a command that needs a peer fails loudly at the point
+    it needs one.
     """
     from_env = os.environ.get("MLX_PEER", "").strip()
     if from_env:
@@ -129,9 +132,13 @@ AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.to
 #: services can be installed at once.
 AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "net.dingous.mlxshard-agent")
 
-#: Optional explicit URL for the peer's agent, e.g. MLX_AGENT_URL=10.99.0.2:8421.
-#: `MLX_PEER` is an ssh target, and an ssh alias will not resolve for a plain
-#: HTTP client; when the peer's name is not a literal, this names it.
+#: Optional explicit target for the peer's agent: `host[:port]`, NOT a URL, e.g.
+#: `MLX_AGENT_URL=10.99.0.2:8421`. `MLX_PEER` is an ssh target, and an ssh alias
+#: will not resolve for a plain HTTP client; when the peer's name is not a
+#: literal IP this names it. An `http://…` spelling breaks `HTTPConnection`
+#: (Errno 8) and a non-literal name is 403'd by the Host allowlist, so
+#: `agentclient._parse_target` refuses both with a diagnosis rather than letting
+#: them become a silent empty peer. See plan row 6h.
 AGENT_URL = os.environ.get("MLX_AGENT_URL", "").strip()
 
 #: The one cluster config file, read by `peer_config()`. A daemon reads this
@@ -344,7 +351,12 @@ def hostfile_ports(path: Path = HOSTFILE) -> list[int]:
 class Cluster:
     """Where the two halves live. Injected so tests need no real machines."""
 
-    peer: str = PEER
+    #: An explicit peer for tests and one-off commands. Real callers leave it
+    #: empty and read `peer`, which consults `peer_config()` — the ONE source
+    #: for "what is the peer", re-read on every access so an edit to
+    #: `CLUSTER_CONFIG` (or `MLX_AGENT_URL`'s companion `MLX_PEER`) reaches a
+    #: running daemon. A frozen field bound at import would be a second source.
+    peer_override: str = ""
     peer_root: str = PEER_ROOT
     venv_py: Path = VENV_PY
     hostfile: Path = HOSTFILE
@@ -353,6 +365,11 @@ class Cluster:
     #: The Thunderbolt interface carrying the ring, e.g. en4.
     local_iface: str = "en4"
     remote_path: str = REMOTE_PATH
+
+    @property
+    def peer(self) -> str:
+        """The effective peer: the override, else `MLX_PEER`, else config.json."""
+        return self.peer_override.strip() or peer_config()
 
     @property
     def peer_configured(self) -> bool:
