@@ -66,6 +66,11 @@ from .shell import (
 #: on a model that then passed every gate once the swap was reclaimed.
 SWAP_DANGER = 0.80
 
+#: How the idle-eviction supervisor appears in `ps`. Two spellings because it is
+#: started two ways: `python -m mlxshard.cli supervisor` by hand and
+#: `mlxshard.supervisor` by the LaunchAgent.
+SUPERVISOR_PATTERN = "mlxshard.supervisor|mlxshard.cli supervisor"
+
 #: KV-cache quantization, passed to the server shim. 8-bit roughly halves KV
 #: memory and leaves attention quality effectively unchanged in practice; 4-bit
 #: doubles it again but is not yet measured for quality on these models.
@@ -1355,9 +1360,17 @@ LEAK_AGE_SECONDS = 600.0
 
 
 def supervisor_running() -> bool:
-    """True when the idle-eviction supervisor owns the client port."""
+    """True when the idle-eviction supervisor owns the client port.
+
+    Matched on both spellings: the CLI entry (`python -m mlxshard.cli
+    supervisor`) and the module path used by the LaunchAgent, which is the form
+    the plist writes. Matching only `mlxshard.supervisor` missed every supervisor
+    started through the CLI -- measured here 2026-11-29, a supervisor running for
+    9+ minutes returned False, which made `find_leaks` treat a supervised pair as
+    unsupervised.
+    """
     out = subprocess.run(
-        ["pgrep", "-f", "mlxshard.supervisor"],
+        ["pgrep", "-f", SUPERVISOR_PATTERN],
         capture_output=True,
         text=True,
         check=False,
@@ -1365,8 +1378,43 @@ def supervisor_running() -> bool:
     return bool(out.strip())
 
 
+def _supervisor_children() -> set[int]:
+    """Server PIDs whose parent is the supervisor, i.e. the servers it owns.
+
+    Used to tell a healthy supervised rank 0 from a rank 0 orphaned by a restart:
+    both are serving processes, and only the parentage distinguishes them.
+    """
+    out = subprocess.run(
+        ["pgrep", "-f", SUPERVISOR_PATTERN],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    supervisors = {int(token) for token in out.split()}
+    if not supervisors:
+        return set()
+    parents = subprocess.run(
+        ["ps", "-Ao", "pid=,ppid="],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    owned: set[int] = set()
+    for line in parents.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and int(parts[1]) in supervisors:
+            owned.add(int(parts[0]))
+    return owned
+
+
 def _local_server_pids() -> list[tuple[int, float]]:
-    """PIDs and ages of local model-serving processes."""
+    """PIDs and ages of local model-serving processes.
+
+    `pgrep -f` matches any command line containing the pattern, and the peer
+    launcher's `ssh ... export PATH=... mlx_lm.server` matches it while being an
+    ssh client rather than a server. Measured here 2026-11-29: the list held two
+    ssh processes beside the real server. Only python processes count.
+    """
     out = subprocess.run(
         ["pgrep", "-f", SERVER_PATTERN],
         capture_output=True,
@@ -1376,6 +1424,14 @@ def _local_server_pids() -> list[tuple[int, float]]:
     pids: list[tuple[int, float]] = []
     for token in out.split():
         pid = int(token)
+        comm = subprocess.run(
+            ["ps", "-o", "comm=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if "python" not in comm.lower():
+            continue
         age = subprocess.run(
             ["ps", "-o", "etime=", "-p", str(pid)],
             capture_output=True,
@@ -1420,10 +1476,31 @@ def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None
     loaded, which is its entire purpose: an unloaded model cannot answer /health, so
     treating "listening but not healthy" as an orphan would report the idle state as
     a fault on every quiet morning.
+
+    A supervisor being up does NOT make its servers reachable, so the early return
+    this used to take is wrong: a restart leaves the previous rank 0 orphaned
+    (ppid=1) while the supervisor's own rank 0 answers /health, and every later
+    check saw "supervisor running" and stopped looking. Measured 2026-11-29: two
+    rank-0 rings established to the peer, 9.7 + 8.8 GiB resident on a 24 GiB Mac,
+    swap at 92% — which is what halved the advertised window to 24,000. The
+    supervisor's own child is not a leak; a second server is, and only the count
+    can tell them apart.
     """
     shell = shell or Shell(cluster)
     leaks: list[Leak] = []
     if supervisor_running():
+        # One server belongs to the supervisor; any beyond that lost their client.
+        # Matched by ppid rather than by position in `pgrep` output, which is not
+        # ordered by age.
+        if not api.healthy(cluster):
+            return leaks
+        own = _supervisor_children()
+        for pid, age in _local_server_pids():
+            if pid in own:
+                continue
+            leaks.append(
+                Leak(pid=pid, where="this Mac", age=age, detail="orphaned beside a live supervisor")
+            )
         return leaks
 
     serving = api.healthy(cluster)

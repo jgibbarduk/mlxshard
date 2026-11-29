@@ -240,6 +240,34 @@ flight.
 The supervisor also now launches BOTH ranks itself (it previously spawned rank 0
 only, so an autostarted sharded model could never form a ring at all).
 
+## Why the advertised window collapsed to 24,000
+
+Measured 2026-11-29 against a pair that reported `2 ranks up`. Two independent
+faults, both now fixed, and together they cost 40% of the window:
+
+**A restart orphaned the previous rank 0.** Killing the previous supervisor left
+its `mlx_lm.server` child running with `ppid=1` while the new supervisor started
+its own. Both ranks held a ring to the peer, so the Mac ran two full servers:
+9.7 GiB + 8.8 GiB on 24 GiB, and swap climbed to 92%. `find_leaks` could not see
+it — it returned early whenever `supervisor_running()` was true, and the
+supervised server made the pair look healthy. It now compares parentage: a
+server whose parent is not the supervisor is a leak, however healthy the pair is.
+
+**`supervisor_running()` matched the wrong command line.** It grepped for
+`mlxshard.supervisor`, the spelling the LaunchAgent uses, but a supervisor
+started by hand is `python -m mlxshard.cli supervisor`. A supervisor that had
+been up for nine minutes reported False. Both spellings are now
+`SUPERVISOR_PATTERN`.
+
+**`_local_server_pids` counted ssh.** `pgrep -f` matched the peer launcher's own
+`ssh … export PATH=… mlx_lm.server` command line, reporting two ssh clients as
+model servers. Only python processes count.
+
+The visible symptom was `context_budget` returning exactly `CONTEXT_TARGET_TOKENS
+// 2` = 24,000, because swap crossed `SWAP_DANGER` at 0.80. Reclaiming the orphan
+put swap at 0.774 and the same arithmetic returned 40,000 — the cap was never a
+model or Metal limit. `MLXS-23` tracks a page that would have shown this directly.
+
 ## Open items
 
 - Whether `--no-skills` increasing the prompt is intended or a bug — undocumented;
