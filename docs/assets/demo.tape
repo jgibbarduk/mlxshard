@@ -16,12 +16,12 @@ Output docs/assets/demo.gif
 
 Set Shell "zsh"
 Set FontSize 15
-Set Width 1100
+Set Width 960
 Set Height 640
 Set Padding 18
 Set Theme "Catppuccin Mocha"
 Set TypingSpeed 55ms
-Set Framerate 24
+Set Framerate 12
 
 Hide
 Type "cd ~/mlxshard && setopt interactive_comments && export PS1='$ ' && clear"
