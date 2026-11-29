@@ -266,6 +266,16 @@ SERVER_PATTERN = "mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq 
 #: a runtime that vanishes with an unmounted volume fails in a way that reads
 #: like a broken model.
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+#: The import root: what goes on `PYTHONPATH` so `import mlxshard` resolves.
+#:
+#: The ONE spelling of "where is the code". `parents[N]` was previously written
+#: out at three call sites, one of them misnamed `repo_root` while holding a
+#: src-root value; a fourth spelling is how the launch path and the installed
+#: plist drift apart without any test noticing, because each copy is separately
+#: plausible. Derived from `REPO_ROOT` so the two can never disagree.
+SRC_ROOT = REPO_ROOT / "src"
+
 LAMQ_PY = Path(os.environ.get(
     "MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
 

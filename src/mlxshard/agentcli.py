@@ -41,11 +41,9 @@ _SHARED_TOKEN_WARNING = (
 def _service_root() -> Path:
     """The import root the plists put on `PYTHONPATH`.
 
-    `repo/` is what `launchd` puts on `PYTHONPATH` and `mlxshard` lives one level
-    down in `src/`, so this is `REPO_ROOT / "src"` — `config.REPO_ROOT` is the one
-    derivation, not a second copy of `parents[N]`.
+    `config.SRC_ROOT` is the one derivation, not a second copy of `parents[N]`.
     """
-    return config.REPO_ROOT / "src"
+    return config.SRC_ROOT
 
 
 def supervisor_service(idle: int = launchd.DEFAULT_IDLE_SECONDS) -> launchd.Service:

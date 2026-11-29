@@ -38,7 +38,7 @@ from .config import (
     LAMQ_PY,
     ModePolicy,
     Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
-    TEMPLATE_ARGS, VENV_PY, capabilities, model_dir, model_type_of,
+    SRC_ROOT, TEMPLATE_ARGS, VENV_PY, capabilities, model_dir, model_type_of,
 )
 from .shell import (MLX_WORKING_SET_PROBE, PROBE_BUDGETS, Shell,
                     last_integer_line, local_running, log, run_shell_local,
@@ -965,10 +965,10 @@ def _server_env(cluster: Cluster, mode: str) -> dict[str, str]:
     form a ring, waits ~12s for a peer, then refuses to serve.
     """
     env = os.environ.copy()
-    repo_root = str(Path(__file__).resolve().parents[1])
+    src_root = str(SRC_ROOT)
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = (
-        repo_root if not existing else f"{repo_root}{os.pathsep}{existing}"
+        src_root if not existing else f"{src_root}{os.pathsep}{existing}"
     )
     if mode == "shard":
         env.update({

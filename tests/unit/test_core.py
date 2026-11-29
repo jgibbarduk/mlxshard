@@ -17,7 +17,7 @@ import pytest
 from types import SimpleNamespace
 
 from mlxshard import editors, pair  # noqa: E402
-from mlxshard.config import Cluster, GATES, hostfile_ports  # noqa: E402
+from mlxshard.config import Cluster, GATES, SRC_ROOT, hostfile_ports  # noqa: E402
 from mlxshard.formatting import human_age, human_size, list_table, ps_table  # noqa: E402
 from mlxshard.registry import (  # noqa: E402
     ModelEntry, load_registry, record_gates, save_registry,
@@ -571,21 +571,21 @@ class TestServerEnv:
 
     def test_the_repo_is_on_pythonpath_so_the_server_module_imports(self):
         """A launch from another cwd otherwise fails with ModuleNotFoundError."""
-        from pathlib import Path as _Path
 
-        repo_root = str(_Path(pair.__file__).resolve().parents[1])
+
+        src_root = str(SRC_ROOT)
         for mode in ("single", "shard"):
             env = pair._server_env(Cluster(), mode)
-            assert repo_root in env["PYTHONPATH"].split(":")
+            assert src_root in env["PYTHONPATH"].split(":")
 
     def test_an_existing_pythonpath_is_preserved_after_the_repo(self, monkeypatch):
         """The repo must win, but everything else the caller set must survive."""
-        from pathlib import Path as _Path
 
-        repo_root = str(_Path(pair.__file__).resolve().parents[1])
+
+        src_root = str(SRC_ROOT)
         monkeypatch.setenv("PYTHONPATH", "/somewhere/else")
         parts = pair._server_env(Cluster(), "single")["PYTHONPATH"].split(":")
-        assert parts == [repo_root, "/somewhere/else"]
+        assert parts == [src_root, "/somewhere/else"]
 
 
 class TestServingModeChoice:
@@ -1792,3 +1792,94 @@ class TestALowerPrefillStepBuysALargerWindow:
 
     def test_step_256_stays_at_thirty_two(self, monkeypatch):
         assert self._budget(monkeypatch, "256") == 32_000
+
+
+class TestAgentclientImportSet:
+    """`agentclient` is a leaf; these are the edges that would make it a cycle.
+
+    Every collaborator — `pair`, `sync`, `models` — answers through this client,
+    so an import back into any of them closes a loop. The module docstring says
+    so, but prose is not a gate: a single `from .models import ...` added for
+    convenience (a model-name lookup is the obvious temptation) inverts the
+    graph, and the failure it produces is a partly-initialised module that only
+    shows up on the code path that imports first. So assert the import set
+    itself, in a subprocess: importing inside pytest would inherit whatever the
+    rest of the suite already loaded and prove nothing.
+    """
+
+    FORBIDDEN = ("mlxshard.pair", "mlxshard.sync", "mlxshard.models")
+
+    def test_agentclient_never_imports_its_own_callers(self):
+        import sys
+
+        program = (
+            "import sys\n"
+            "import mlxshard.agentclient\n"
+            "print('\\n'.join(sorted(m for m in sys.modules"
+            " if m.startswith('mlxshard'))))\n"
+        )
+        out = subprocess.run([sys.executable, "-c", program],
+                             capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0, out.stderr[-500:]
+        loaded = set(out.stdout.split())
+        offenders = sorted(loaded & set(self.FORBIDDEN))
+        assert not offenders, (
+            f"agentclient now pulls in {offenders} — it must stay a leaf, or "
+            f"the module that answers through it imports it back"
+        )
+
+    def test_the_forbidden_list_names_real_modules(self):
+        """A typo in FORBIDDEN would make the guard silently vacuous."""
+        import importlib.util as _spec
+
+        for name in self.FORBIDDEN:
+            assert _spec.find_spec(name) is not None, (
+                f"{name} does not exist, so the import guard cannot catch a "
+                f"cycle through it"
+            )
+
+
+class TestOneSpellingOfWhereTheCodeIs:
+    """`parents[N]` is written once, in `config`, and derived from there.
+
+    Three spellings existed: `config.REPO_ROOT` (`parents[2]`),
+    `agentcli._service_root()` (`REPO_ROOT / "src"`), and `pair.py`'s local
+    `repo_root` (`parents[1]`, misnamed — it held a src-root value and was used
+    for the same PYTHONPATH purpose). Each copy is separately plausible, which is
+    why none looked wrong; they drift the day the package moves, and the two
+    consumers that must agree are the launch path and the installed plist.
+    """
+
+    def test_the_tree_has_no_second_derivation(self):
+        import ast
+        from pathlib import Path as _Path
+
+        # `parents[1]` of a test file is `tests/`, so resolve the package from
+        # the module it imports — the same directory the rule is about.
+        src = _Path(pair.__file__).resolve().parent
+        hits = []
+        for f in sorted(src.glob("*.py")):
+            if f.name == "config.py":
+                continue
+            # AST, not a substring scan: a docstring that NAMES the anti-pattern
+            # (`the one derivation, not a second copy of parents[N]`) is the
+            # documentation, not the defect, and a text match would forbid
+            # saying the rule out loud.
+            tree = ast.parse(f.read_text(), filename=str(f))
+            for node in ast.walk(tree):
+                if (isinstance(node, ast.Subscript)
+                        and isinstance(node.value, ast.Attribute)
+                        and node.value.attr == "parents"):
+                    hits.append(f"{f.name}:{node.lineno}")
+        assert not hits, (
+            "derive from config.REPO_ROOT / config.SRC_ROOT instead: "
+            + ", ".join(hits)
+        )
+
+    def test_the_services_and_the_server_launch_agree(self):
+        """The plist's PYTHONPATH and the server's must be the same directory."""
+        from mlxshard import agentcli
+
+        assert str(agentcli._service_root()) == str(SRC_ROOT)
+        env = pair._server_env(Cluster(), "single")
+        assert env["PYTHONPATH"].split(":")[0] == str(SRC_ROOT)
