@@ -247,7 +247,8 @@ only, so an autostarted sharded model could never form a ring at all).
 - `gpt-oss-20b` and `Nemotron-3-Nano` have not been pulled or gated on this pair.
   The window figures are computed from their configs, not measured.
 - A lean omp profile (`.omp/config.yml` per project, `personality: none`,
-  `skills.enabled: false`) against GLM's window is untested. The window is
-  advertised as 24,000 when swap is past `pair.SWAP_DANGER` and 48,000 when it is
-  not, so the profile has to be measured at both. The 48,000 case is itself
-  above the measured ~34k ceiling, so a long turn there will kill the pair.
+  `skills.enabled: false`) against GLM's window is untested. The advertised window
+  is now derived, not fixed: 40,000 at prefill step 128 and 32,000 at 256, halved
+  again past `pair.SWAP_DANGER`, so the profile has to be measured at several
+  points. All of those figures are inside the measured ceiling; the 48,000 this
+  used to promise was above it and is gone.
