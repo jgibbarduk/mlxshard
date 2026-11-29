@@ -145,7 +145,8 @@ class TestAgentPlist:
             label="x", plist=tmp_path / "x.plist", log=tmp_path / "x.log",
             keep_alive=False, program=["/p"], working_dir=tmp_path,
             env={"PYTHONPATH": "/r"})
-        launchd.install(service)
+        installed = launchd.install(service)
+        assert installed.plist == tmp_path / "x.plist"
         assert stat.S_IMODE((tmp_path / "x.plist").stat().st_mode) == 0o600
         assert plistlib.loads((tmp_path / "x.plist").read_bytes())["Label"] == "x"
         # bootout then bootstrap: the existing behaviour is preserved, not cloned.
@@ -324,15 +325,34 @@ class TestInstallAgent:
         monkeypatch.delenv("MLX_PEER", raising=False)
         monkeypatch.setenv("MLX_PEER", "peer@10.99.0.2")
 
-        plist = launchd.install_agent(Path("/repo"), Path("/python"))
+        installed = launchd.install_agent(Path("/repo"), Path("/python"))
 
         assert not legacy.exists()
         assert stat.S_IMODE((cluster / "agent.token").stat().st_mode) == 0o600
         assert json.loads((cluster / "config.json").read_text()) == {
             "peer": "peer@10.99.0.2"}
-        assert plist.name == f"{config.AGENT_LABEL}.plist"
-        assert plistlib.loads(plist.read_bytes())["KeepAlive"] == {
+        assert installed.plist.name == f"{config.AGENT_LABEL}.plist"
+        assert plistlib.loads(installed.plist.read_bytes())["KeepAlive"] == {
             "SuccessfulExit": False}
+
+    def test_a_failed_bootstrap_is_reported_not_swallowed(
+            self, tmp_path, monkeypatch):
+        """The plist is written either way; `loaded=False` is what stops
+        `agent install` from printing "installed" with nothing running."""
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "agent.token")
+        monkeypatch.setattr(config, "CLUSTER_CONFIG", tmp_path / "config.json")
+        monkeypatch.delenv("MLX_PEER", raising=False)
+
+        class Done:
+            returncode = 1
+            stdout = ""
+            stderr = "Bootstrap failed: 5: Input/output error"
+
+        monkeypatch.setattr(launchd, "_launchctl", lambda *a, **k: Done())
+        installed = launchd.install_agent(Path("/repo"), Path("/python"))
+        assert installed.loaded is False
+        assert "Input/output error" in installed.error
 
     def test_a_peerless_install_creates_no_config_file(self, tmp_path, monkeypatch,
                                                       no_launchctl):

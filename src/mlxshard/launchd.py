@@ -64,6 +64,20 @@ class TokenRefused(RuntimeError):
 
 
 @dataclass(frozen=True)
+class Installed:
+    """Where a plist was written, and whether launchd actually loaded it.
+
+    `install` used to return only the path and ignore `bootstrap`'s exit code,
+    so "installed" could print with nothing running. The success of the load is
+    part of the answer, not a side effect a caller has to re-check.
+    """
+
+    plist: Path
+    loaded: bool
+    error: str = ""
+
+
+@dataclass(frozen=True)
 class Service:
     """One LaunchAgent: what it runs, under which policy, and where it lives."""
 
@@ -147,15 +161,25 @@ def agent(repo: Path, python: Path) -> Service:
     )
 
 
-def install(service: Service) -> Path:
-    """Write the plist and load it. Reinstalling replaces the previous version."""
+def install(service: Service) -> Installed:
+    """Write the plist and load it. Reinstalling replaces the previous version.
+
+    The bootstrap exit code is REPORTED, not swallowed: a written plist with a
+    failed load is exactly the "installed but nothing runs" state `doctor` used
+    to have to guess at. `bootout` stays best-effort (a job that was never
+    loaded is the normal first-install case).
+    """
     service.log.parent.mkdir(parents=True, exist_ok=True)
     service.plist.parent.mkdir(parents=True, exist_ok=True)
     store.write_bytes_atomic(service.plist, render(service), PLIST_MODE)
     # bootout first: a loaded agent keeps running the old program otherwise.
     _bootout(service.label)
-    _launchctl("bootstrap", f"gui/{_uid()}", str(service.plist))
-    return service.plist
+    result = _launchctl("bootstrap", f"gui/{_uid()}", str(service.plist))
+    if result.returncode == 0:
+        return Installed(service.plist, True)
+    error = (getattr(result, "stderr", "") or "").strip()
+    return Installed(service.plist, False,
+                     error or f"launchctl bootstrap exited {result.returncode}")
 
 
 def uninstall(service: Service) -> None:
@@ -175,11 +199,8 @@ def status(service: Service) -> tuple[bool, str]:
     return True, "loaded"
 
 
-def install_agent(repo: Path, python: Path) -> Path:
+def install_agent(repo: Path, python: Path) -> Installed:
     """The installer behind `agent install`: sweep, token, peer, load.
-
-    A LIBRARY entry point with no CLI caller yet — the `agent` command group
-    lands with MLXS-17 — so nothing here is reachable from the shell today.
 
     The token is minted HERE, never at agent start: two agents booting together
     must not mint two tokens and de-authenticate each other. The peer is recorded

@@ -755,13 +755,17 @@ def pgrep_count(pattern: str) -> int:
 
 def cmd_autostart(action: str = "status", idle: int = 300) -> int:
     """Install, remove or report the boot-time supervisor."""
-    from . import launchd
+    from . import agentcli, launchd
 
-    repo = Path(__file__).resolve().parents[1]
-    service = launchd.supervisor(repo, CLUSTER_DEFAULT.venv_py, idle)
+    service = agentcli.supervisor_service(idle)
     if action == "install":
-        plist = launchd.install(service)
-        print(f"installed {plist}")
+        installed = launchd.install(service)
+        if not installed.loaded:
+            log(f"wrote {installed.plist} but launchd refused to load it: "
+                f"{installed.error}")
+            log("  the supervisor is NOT running; fix: mlxshard autostart install")
+            return EXIT_FAIL
+        print(f"installed {installed.plist}")
         print(f"supervisor starts at login, unloads the model after {idle}s idle")
         return EXIT_OK
     if action == "remove":
@@ -797,6 +801,7 @@ def cmd_doctor() -> int:
         _check_leaks()
         + _check_swap()
         + _check_autostart()
+        + _check_agent()
         + _report_serving_flags()
         + _check_duplicate_servers()
         + _report_ring_port()
@@ -831,17 +836,22 @@ def _check_swap() -> int:
 
 def _check_autostart() -> int:
     """Without the LaunchAgent the model is gone after a reboot."""
-    from . import launchd
+    from . import agentcli, launchd
 
-    repo = Path(__file__).resolve().parents[1]
-    loaded, state = launchd.status(
-        launchd.supervisor(repo, CLUSTER_DEFAULT.venv_py))
+    loaded, state = launchd.status(agentcli.supervisor_service())
     if loaded:
         print(f"autostart: loaded ({state})")
         return 0
     print(f"autostart: not loaded ({state}) — the model will not be up after "
           f"a reboot or crash; fix: mlxshard autostart install")
     return 1
+
+
+def _check_agent() -> int:
+    """Doctor's one line about the node agent; a problem count."""
+    from .agentcli import agent_check
+
+    return agent_check()
 
 
 def _report_serving_flags() -> int:
@@ -1196,6 +1206,29 @@ def _editors(action: Literal["status", "zed"] = "status") -> int:
 def _doctor() -> int:
     """Report leaked servers, swap pressure, port state and autostart."""
     return cmd_doctor()
+
+
+@app.command(name="agent")
+def _agent(
+    action: Literal["install", "uninstall", "status", "reload", "shutdown",
+                    "token"] = "status",
+) -> int:
+    """Install, inspect or control this Mac's node agent.
+
+    Parameters
+    ----------
+    action
+        install writes the LaunchAgent, mints the token and loads the job;
+        uninstall unloads it and keeps the token; status distinguishes not
+        installed from installed-but-not-loaded from loaded-and-answering;
+        reload re-reads the token and peer config; shutdown stops the agent
+        LOCALLY ONLY (the agent requires a loopback caller, so there is no
+        --peer target and cannot be); token reports the token file's path and
+        mode without printing the bytes.
+    """
+    from .agentcli import cmd_agent
+
+    return cmd_agent(action)
 
 
 @app.command(name="run")
