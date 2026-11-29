@@ -666,6 +666,41 @@ def kv_bits_for(model_path: str, *, mode: str = "single") -> int:
     return 0 if model_type in MLA_MODEL_TYPES else KV_BITS
 
 
+def rank1_flags(model_path: str, *, mode: str = "shard") -> list[str]:
+    """Rank 1's argv tail: model, caches, parallelism, KV, template args.
+
+    ONE source for both launch paths, which quote differently: `rank1_command`
+    joins this with `shlex.join` for an ssh shell, and the launchd daemon passes
+    the list straight to `ProgramArguments`. Duplicating the flags instead
+    would let the two ranks' `--pipeline` and `--kv-bits` drift, and a rank
+    running different collectives fails the whole pair rather than one process.
+    """
+    kv = kv_bits_for(model_path, mode=mode)
+    template_args = template_args_for(model_path)
+    flags = [
+        "--model",
+        model_path,
+        "--max-tokens",
+        str(MAX_TOKENS),
+        "--prompt-cache-size",
+        str(PROMPT_CACHE_ENTRIES),
+        "--prompt-cache-bytes",
+        str(PROMPT_CACHE_BYTES),
+        "--prefill-step-size",
+        str(PREFILL_STEP_SIZE),
+    ]
+    if mode == "shard" and supports_pipelining(model_path):
+        # Same parallelism strategy as rank 0, or the pair cannot split layers.
+        # Both ranks must agree: one with `--pipeline` and one without form
+        # different groups and the load fails.
+        flags.append("--pipeline")
+    if kv:
+        flags += ["--kv-bits", str(kv), "--quantized-kv-start", str(QUANTIZED_KV_START)]
+    if template_args:
+        flags += ["--chat-template-args", template_args]
+    return flags
+
+
 def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> str:
     """The rank 1 shell command. Same flags as rank 0, by contract.
 
@@ -674,8 +709,6 @@ def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> 
     attention issues. `kv_bits_for` already returns 0 for architectures that cannot
     be quantized, so one call keeps the two in step.
     """
-    kv = kv_bits_for(model_path, mode=mode)
-    template_args = template_args_for(model_path)
     # $HOME-relative, not absolute: the peer may have a different home path,
     # and rank 0 must not bake its own path into rank 1's command. Derived from
     # cluster.hostfile so a non-default hostfile is still honoured, rather than
@@ -689,27 +722,6 @@ def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> 
     # dies with "No such file or directory: $HOME/..." on every attempt. It also
     # cannot help: rank 1 must join before rank 0 binds, so a retry that starts
     # late fails the same way. This form is the one that served the pair.
-    flags = [
-        # Quoted: this string is executed by the peer's shell, and a model name is
-        # registry data (hand-editable, and `pull --name` takes it from the user).
-        # Unquoted, a name with a space splits the flag and one with `;` runs a
-        # second command on the peer.
-        f"--model {shlex.quote(model_path)}",
-        f"--max-tokens {MAX_TOKENS}",
-        f"--prompt-cache-size {PROMPT_CACHE_ENTRIES}",
-        f"--prompt-cache-bytes {PROMPT_CACHE_BYTES}",
-        f"--prefill-step-size {PREFILL_STEP_SIZE}",
-    ]
-    if mode == "shard" and supports_pipelining(model_path):
-        # Same parallelism strategy as rank 0, or the pair cannot split layers.
-        # Both ranks must agree: one with `--pipeline` and one without form
-        # different groups and the load fails.
-        flags.append("--pipeline")
-    if kv:
-        flags.append(f"--kv-bits {kv} --quantized-kv-start {QUANTIZED_KV_START}")
-    if template_args:
-        # Quoted: the value contains JSON braces and a space.
-        flags.append(f"--chat-template-args {shlex.quote(template_args)}")
     return (
         # PYTHONUNBUFFERED: rank 1's stdout is a pipe (ssh relays it into
         # rank1.log), and a block-buffered pipe loses whatever was still in the
@@ -720,7 +732,7 @@ def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> 
         f"env PYTHONUNBUFFERED=1 MLX_HOSTFILE={hostfile} MLX_RANK=1 "
         f"MLX_RING_SOURCE_IPS={_ring_source_ip(cluster, rank=1)} "
         f"{cluster.peer_python()} "
-        f"-m mlx_lm.server " + " ".join(flags)
+        f"-m mlx_lm.server " + shlex.join(rank1_flags(model_path, mode=mode))
     )
 
 

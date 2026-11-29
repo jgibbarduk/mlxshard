@@ -45,6 +45,11 @@ LABEL = "local.mlxshard.supervisor"
 #: process was started.
 LOG = config.SUPERVISOR_LOG
 
+#: The PEER's rank 1 service label. Lives in `/Library/LaunchDaemons` (system
+#: domain), which is what earns the TN3179 local-network exemption that a
+#: LaunchAgent does not get.
+RANK1_LABEL = "local.mlxshard.rank1"
+
 #: The label an earlier release used for the agent service. The installer
 #: (`install_agent`) sweeps it (bootout + unlink) so a renamed service cannot
 #: leave two agents fighting over the port. It is the only label in
@@ -232,6 +237,42 @@ def render(service: Service) -> bytes:
     return plistlib.dumps(payload)
 
 
+def rank1_daemon(
+    cluster_path: Path, python: Path, model_path: str, *, hostfile: Path, source_ip: str
+) -> Service:
+    """The PEER's rank 1, as a system LaunchDaemon rather than a held ssh child.
+
+    Deliberately NOT a LaunchAgent: Apple's TN3179 exempts launchd *daemons*
+    (system domain) and ssh children from Local Network Privacy, and explicitly
+    EXCLUDES launchd agents. A `gui/$UID` agent reproduces the NECP denial --
+    measured on this pair as TCP stuck in SYN_SENT until MLX gave up with
+    `[ring] Couldn't connect (error: 60)`.
+
+    `plist` points into `/Library/LaunchDaemons`, so installing it needs root.
+    `program` is `pair.rank1_flags`, the same argv the ssh path uses, so the two
+    launch paths cannot drift. `keep_alive` is False on purpose: rank 1 must join
+    AFTER rank 0 listens, and a crash-looping daemon racing a dead rank 0 is
+    worse than one that stays down until kickstarted.
+    """
+    from .pair import rank1_flags
+
+    label = RANK1_LABEL
+    return Service(
+        label=label,
+        plist=Path("/Library/LaunchDaemons") / f"{label}.plist",
+        log=cluster_path / "logs" / "rank1-daemon.log",
+        keep_alive=False,
+        program=[str(python), "-m", "mlx_lm.server", *rank1_flags(model_path)],
+        working_dir=cluster_path,
+        env={
+            "MLX_HOSTFILE": str(hostfile),
+            "MLX_RANK": "1",
+            "MLX_RING_SOURCE_IPS": source_ip,
+            "PYTHONUNBUFFERED": "1",
+        },
+    )
+
+
 def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECONDS) -> Service:
     """The supervisor's service: start at login, do not crash-loop a model load."""
     return Service(
@@ -268,35 +309,41 @@ def agent(repo: Path, python: Path) -> Service:
     )
 
 
-def install(service: Service) -> Installed:
+def install(service: Service, *, domain: str | None = None) -> Installed:
     """Write the plist and load it. Reinstalling replaces the previous version.
 
     The bootstrap exit code is REPORTED, not swallowed: a written plist with a
     failed load is exactly the "installed but nothing runs" state `doctor` used
     to have to guess at. `bootout` stays best-effort (a job that was never
     loaded is the normal first-install case).
+
+    `domain` defaults to the user's `gui/$UID`, which is where a LaunchAgent
+    lives. A system LaunchDaemon passes `"system"` -- it needs root, and the
+    domain has no uid. One parameter rather than a second installer, so the
+    write/bootout/bootstrap order cannot drift between the two kinds.
     """
+    domain = domain or f"gui/{_uid()}"
     service.log.parent.mkdir(parents=True, exist_ok=True)
     service.plist.parent.mkdir(parents=True, exist_ok=True)
     store.write_bytes_atomic(service.plist, render(service), PLIST_MODE)
     # bootout first: a loaded agent keeps running the old program otherwise.
-    _bootout(service.label)
-    result = _launchctl("bootstrap", f"gui/{_uid()}", str(service.plist))
+    _bootout(service.label, domain=domain)
+    result = _launchctl("bootstrap", domain, str(service.plist))
     if result.returncode == 0:
         return Installed(service.plist)
     error = (getattr(result, "stderr", "") or "").strip()
     return Installed(service.plist, error or f"launchctl bootstrap exited {result.returncode}")
 
 
-def uninstall(service: Service) -> None:
+def uninstall(service: Service, *, domain: str | None = None) -> None:
     """Unload and delete the plist. Idempotent."""
-    _bootout(service.label)
+    _bootout(service.label, domain=domain or f"gui/{_uid()}")
     service.plist.unlink(missing_ok=True)
 
 
-def status(service: Service) -> tuple[bool, str]:
+def status(service: Service, *, domain: str | None = None) -> tuple[bool, str]:
     """(loaded, description) for the service as launchd sees it."""
-    result = _launchctl("print", f"gui/{_uid()}/{service.label}")
+    result = _launchctl("print", f"{domain or f'gui/{_uid()}'}/{service.label}")
     if result.returncode != 0:
         # A missing `launchctl` (non-macOS) is reported in its own words rather
         # than as the normal "not loaded", so doctor does not blame the install.
@@ -394,9 +441,9 @@ def sweep_stale(label: str) -> bool:
     return existed
 
 
-def _bootout(label: str) -> None:
-    """Unload `label`, ignoring "not loaded" and a missing gui domain."""
-    _launchctl("bootout", f"gui/{_uid()}/{label}")
+def _bootout(label: str, *, domain: str | None = None) -> None:
+    """Unload `label`, ignoring "not loaded" and a missing domain."""
+    _launchctl("bootout", f"{domain or f'gui/{_uid()}'}/{label}")
 
 
 def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedProcess:

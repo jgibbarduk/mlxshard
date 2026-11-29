@@ -1417,6 +1417,35 @@ def _doctor() -> int:
     return cmd_doctor()
 
 
+@app.command(name="peer")
+def _peer(
+    action: Literal["install", "status"] = "status",
+    source: str = "",
+    model: str = "",
+    dry_run: bool = False,
+) -> int:
+    """Install or inspect THIS Mac as a rank-1 peer of another.
+
+    Run this ON the second Mac. It copies the tool from `source` over the
+    Thunderbolt link and installs rank 1 as a system LaunchDaemon, which is the
+    launchd kind macOS exempts from Local Network Privacy.
+
+    Parameters
+    ----------
+    action
+        install sets this Mac up as rank 1; status reports the daemon.
+    source
+        The other Mac, as an ssh target, e.g. ``jamesgibbard@10.99.0.1``.
+    model
+        Model name to serve; defaults to this cluster's default.
+    dry_run
+        Report what would be copied and installed without writing anything.
+    """
+    from .sync import cmd_peer
+
+    return cmd_peer(action, source=source, model=model, dry_run=dry_run)
+
+
 @app.command(name="install")
 def _install(
     dry_run: bool = False,
