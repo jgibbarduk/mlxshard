@@ -16,21 +16,27 @@ from __future__ import annotations
 
 import stat
 from pathlib import Path
+from typing import Literal
 
 from . import agentclient, config, launchd
 from .config import CLUSTER_DEFAULT
-from .exits import FAIL as EXIT_FAIL, OK as EXIT_OK
+from .exits import FAIL as EXIT_FAIL, OK as EXIT_OK, USAGE as EXIT_USAGE
 from .shell import log
+
+#: THE action list. `cli.py`'s `Literal` is built from this, so a new action is
+#: added once and cannot be offered by the parser but missing from the dispatch.
+ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token")
+Action = Literal[*ACTIONS]
 
 
 def _service_root() -> Path:
     """The import root the plists put on `PYTHONPATH`.
 
-    One derivation for every service this package installs. It is `src/`, not
-    the repo root: `launchd` puts this on `PYTHONPATH` and `mlxshard` lives one
-    level down.
+    `repo/` is what `launchd` puts on `PYTHONPATH` and `mlxshard` lives one level
+    down in `src/`, so this is `REPO_ROOT / "src"` — `config.REPO_ROOT` is the one
+    derivation, not a second copy of `parents[N]`.
     """
-    return Path(__file__).resolve().parents[1]
+    return config.REPO_ROOT / "src"
 
 
 def supervisor_service(idle: int = launchd.DEFAULT_IDLE_SECONDS) -> launchd.Service:
@@ -43,22 +49,34 @@ def agent_service() -> launchd.Service:
     return launchd.agent(_service_root(), CLUSTER_DEFAULT.venv_py)
 
 
-def cmd_agent(action: str = "status") -> int:
+def install_result(installed: launchd.Installed, subject: str, fix: str) -> int:
+    """Report a write-then-load outcome; the ONE policy for both install verbs.
+
+    `launchd.install` writes the plist whether or not `bootstrap` accepts it, so
+    a caller that printed success on the path alone could claim an install that
+    runs nothing. Both `agent install` and `autostart install` take their exit
+    code from here, so the two commands cannot drift on what "installed" means.
+    """
+    if installed.loaded:
+        return EXIT_OK
+    log(f"wrote {installed.plist} but launchd refused to load it: {installed.error}")
+    log(f"  the {subject} is NOT running; fix: {fix}")
+    return EXIT_FAIL
+
+
+def cmd_agent(action: Action = "status") -> int:
     """Install, remove, inspect, reload or stop this Mac's node agent.
 
     Parameters
     ----------
-    status
-        Three states kept distinct: not installed here, installed but not
-        loaded, and loaded and answering.
-    reload
-        Re-read the token and peer config without restarting the process.
-    shutdown
-        Stop the agent. LOOPBACK ONLY by design: the agent requires a loopback
-        caller for `/shutdown`, so a `--peer` target could never work and does
-        not exist. The agent stays stopped until the next login or a reinstall.
-    token
-        Report the token file's path and mode; the bytes are never printed.
+    action
+        install writes the LaunchAgent, mints the token and loads the job;
+        uninstall unloads it and keeps the token; status distinguishes not
+        installed from installed-but-not-loaded from loaded-and-answering;
+        reload re-reads the token and peer config; shutdown stops the agent
+        LOCALLY ONLY (the agent requires a loopback caller, so there is no
+        --peer target and cannot be); token reports the token file's path,
+        mode and the daemon's own verdict on its contents, never the bytes.
     """
     handlers = {
         "install": _install,
@@ -68,20 +86,22 @@ def cmd_agent(action: str = "status") -> int:
         "shutdown": _shutdown,
         "token": _token,
     }
-    return handlers[action]()
+    handler = handlers.get(action)
+    if handler is None:
+        log(f"unknown agent action {action!r}; expected one of: "
+            f"{', '.join(ACTIONS)}")
+        return EXIT_USAGE
+    return handler()
 
 
 def _install() -> int:
     """Run THE installer, then refuse to claim success if launchd did not load."""
     try:
         installed = launchd.install_agent(_service_root(), CLUSTER_DEFAULT.venv_py)
-    except (launchd.TokenRefused, ValueError) as exc:
+    except (launchd.TokenRefused, ValueError, OSError) as exc:
         log(f"agent not installed: {exc}")
         return EXIT_FAIL
-    if not installed.loaded:
-        log(f"wrote {installed.plist} but launchd refused to load it: "
-            f"{installed.error}")
-        log("  the agent is NOT running; fix: mlxshard agent install")
+    if install_result(installed, "agent", "mlxshard agent install") != EXIT_OK:
         return EXIT_FAIL
     print(f"installed {installed.plist}")
     print(f"token: {config.AGENT_TOKEN_FILE}")
@@ -93,10 +113,14 @@ def _install() -> int:
 def _uninstall() -> int:
     """Unload and delete the plist, and say plainly that the token stays."""
     service = agent_service()
+    was_installed = service.plist.exists()
     launchd.uninstall(service)
-    print(f"agent uninstalled ({service.label} removed from launchd)")
-    print(f"token KEPT at {config.AGENT_TOKEN_FILE} — the peer's copy stays "
-          f"valid; delete the file to revoke it")
+    print(f"agent uninstalled ({service.label} "
+          f"{'removed from' if was_installed else 'was already absent from'} "
+          f"launchd)")
+    print(f"token KEPT at {config.AGENT_TOKEN_FILE} — so a reinstall does not "
+          f"invalidate the token this Mac already uses; the peer does NOT yet "
+          f"have a copy (that lands with MLXS-20)")
     return EXIT_OK
 
 
@@ -116,9 +140,14 @@ def _status() -> int:
         print(f"agent: loaded but not answering — {result.error()}")
         return EXIT_FAIL
     payload = result.payload or {}
-    version = payload.get("version", "?")
-    uptime = payload.get("uptime", "?")
-    print(f"agent: loaded and answering (version {version}, up {uptime}s)")
+    version = str(payload.get("version") or "")
+    uptime = payload.get("uptime")
+    details = [part for part in (
+        f"version {version}" if version else "",
+        f"up {uptime}s" if uptime is not None else "",
+    ) if part]
+    suffix = f" ({', '.join(details)})" if details else ""
+    print(f"agent: loaded and answering{suffix}")
     return EXIT_OK
 
 
@@ -146,16 +175,21 @@ def _shutdown() -> int:
 
 
 def _token() -> int:
-    """Report the token file's path and mode. Never the bytes."""
+    """Report the token file's path, mode and the daemon's verdict. Never bytes."""
     path = config.AGENT_TOKEN_FILE
+    if not path.exists():
+        log(f"token: {path} — not created yet; fix: mlxshard agent install")
+        log("  `mlxshard agent status` is the authority on whether the agent "
+            "is actually installed")
+        return EXIT_FAIL
+    ok, reason = launchd.token_problem(path)
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
-    except OSError:
-        log(f"token: {path} — not created yet; fix: mlxshard agent install")
+    except OSError as exc:
+        log(f"token: {path} — cannot read: {exc}")
         return EXIT_FAIL
-    if mode & 0o077:
-        log(f"token: {path} — mode 0o{mode:o} is group/other-readable; "
-            f"fix: chmod 600 {path}")
+    if not ok:
+        log(f"token: {path} (0o{mode:o}) — the daemon would refuse it: {reason}")
         return EXIT_FAIL
     print(f"token: {path} (0o{mode:o})")
     return EXIT_OK
@@ -164,16 +198,25 @@ def _token() -> int:
 def agent_check() -> int:
     """Doctor's one line about the agent; the count of problems it found.
 
-    "No token file" is not a problem: one Mac is a complete install. Everything
-    past that is, because an installed agent that is not loaded, not reachable,
-    or refusing this caller looks exactly like a healthy idle node otherwise.
+    The token file is NOT the installation marker — it survives `uninstall` and
+    a failed `bootstrap`. So the single-Mac OK state is the absence of BOTH the
+    plist and the token; a plist with no token is a real fault (the daemon exits
+    2 and every request 401s), and a token with no plist is the leftover after
+    an uninstall or a refused load.
     """
-    if not config.AGENT_TOKEN_FILE.is_file():
+    service = agent_service()
+    plist_exists = service.plist.exists()
+    token_exists = config.AGENT_TOKEN_FILE.exists()
+    if not plist_exists and not token_exists:
         print("agent: not installed here")
         return 0
-    service = agent_service()
+    if not token_exists:
+        print(f"agent: installed but the token is missing "
+              f"({config.AGENT_TOKEN_FILE}) — the daemon refuses to start; "
+              f"fix: mlxshard agent install")
+        return 1
     loaded, state = launchd.status(service)
-    if not service.plist.exists() or not loaded:
+    if not plist_exists or not loaded:
         print(f"agent: installed but not loaded ({state}) — "
               f"fix: mlxshard agent install")
         return 1

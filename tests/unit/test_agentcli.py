@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import agentcli, agentclient, config, launchd
-from mlxshard.exits import FAIL, OK
+from mlxshard import agent, agentcli, agentclient, cli, config, launchd
+from mlxshard.exits import FAIL, OK, USAGE
 
 
 def _service(tmp_path: Path, *, exists: bool = True) -> launchd.Service:
@@ -32,6 +32,15 @@ def service(tmp_path, monkeypatch):
     built = _service(tmp_path)
     monkeypatch.setattr(agentcli, "agent_service", lambda: built)
     return built
+
+
+@pytest.fixture
+def token(tmp_path, monkeypatch):
+    path = tmp_path / "agent.token"
+    path.write_bytes(b"test-token\n")
+    os.chmod(path, 0o600)
+    monkeypatch.setattr(config, "AGENT_TOKEN_FILE", path)
+    return path
 
 
 def _answer(monkeypatch, result: agentclient.Result) -> list[tuple[str, str]]:
@@ -55,8 +64,7 @@ class TestStatusStates:
 
     def test_installed_but_not_loaded_is_not_answering(
             self, service, monkeypatch, capsys):
-        monkeypatch.setattr(agentcli.launchd, "status",
-                            lambda _s: (False, "not loaded"))
+        monkeypatch.setattr(launchd, "status", lambda _s: (False, "not loaded"))
         _answer(monkeypatch, agentclient.Result(None, None))
         assert agentcli.cmd_agent("status") == FAIL
         out = capsys.readouterr().out
@@ -64,7 +72,7 @@ class TestStatusStates:
         assert "answering" not in out
 
     def test_loaded_and_answering(self, service, monkeypatch, capsys):
-        monkeypatch.setattr(agentcli.launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         _answer(monkeypatch, agentclient.Result(
             200, {"version": "1.2.3", "uptime": 4.5}))
         assert agentcli.cmd_agent("status") == OK
@@ -72,11 +80,25 @@ class TestStatusStates:
         assert "loaded and answering" in out
         assert "1.2.3" in out
 
+    def test_a_version_less_agent_renders_cleanly(self, service, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
+        _answer(monkeypatch, agentclient.Result(200, {"uptime": 9}))
+        assert agentcli.cmd_agent("status") == OK
+        out = capsys.readouterr().out
+        assert "version ?" not in out and "up ?s" not in out
+        assert "loaded and answering (up 9s)" in out
+
     def test_loaded_but_unreachable_is_a_failure(self, service, monkeypatch, capsys):
-        monkeypatch.setattr(agentcli.launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         _answer(monkeypatch, agentclient.Result(None, None))
         assert agentcli.cmd_agent("status") == FAIL
         assert "not answering" in capsys.readouterr().out
+
+
+class TestActionSurface:
+    def test_unknown_action_is_a_usage_error(self, capsys):
+        assert agentcli.cmd_agent("explode") == USAGE
+        assert "unknown agent action" in capsys.readouterr().err
 
 
 class TestInstall:
@@ -84,7 +106,7 @@ class TestInstall:
             self, monkeypatch, capsys):
         plist = Path("/tmp/agent.plist")
         monkeypatch.setattr(agentcli.launchd, "install_agent",
-                            lambda _r, _p: launchd.Installed(plist, False, "boom"))
+                            lambda _r, _p: launchd.Installed(plist, "boom"))
         assert agentcli.cmd_agent("install") == FAIL
         captured = capsys.readouterr()
         assert "NOT running" in captured.err
@@ -94,7 +116,7 @@ class TestInstall:
             self, monkeypatch, capsys, tmp_path):
         plist = tmp_path / "agent.plist"
         monkeypatch.setattr(agentcli.launchd, "install_agent",
-                            lambda _r, _p: launchd.Installed(plist, True))
+                            lambda _r, _p: launchd.Installed(plist))
         monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "agent.token")
         monkeypatch.setattr(config, "peer_config", lambda: "")
         assert agentcli.cmd_agent("install") == OK
@@ -111,15 +133,33 @@ class TestInstall:
         assert agentcli.cmd_agent("install") == FAIL
         assert "chmod 600" in capsys.readouterr().err
 
+    def test_an_unwritable_plist_is_reported_not_raised(
+            self, monkeypatch, capsys):
+        def unwritable(_r, _p):
+            raise PermissionError("denied")
+
+        monkeypatch.setattr(agentcli.launchd, "install_agent", unwritable)
+        assert agentcli.cmd_agent("install") == FAIL
+        assert "denied" in capsys.readouterr().err
+
 
 class TestUninstall:
-    def test_it_says_plainly_that_the_token_is_kept(
+    def test_it_says_the_token_is_kept_and_does_not_promise_a_peer_copy(
             self, service, monkeypatch, capsys):
-        monkeypatch.setattr(agentcli.launchd, "uninstall", lambda _s: None)
+        monkeypatch.setattr(launchd, "uninstall", lambda _s: None)
         assert agentcli.cmd_agent("uninstall") == OK
         out = capsys.readouterr().out
         assert "token KEPT" in out
-        assert "revoke" in out
+        assert "does NOT yet have a copy" in out
+        assert "peer's copy stays valid" not in out
+
+    def test_an_absent_plist_is_described_as_already_absent(
+            self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(agentcli, "agent_service",
+                            lambda: _service(tmp_path, exists=False))
+        monkeypatch.setattr(launchd, "uninstall", lambda _s: None)
+        assert agentcli.cmd_agent("uninstall") == OK
+        assert "already absent" in capsys.readouterr().out
 
 
 class TestReload:
@@ -127,8 +167,7 @@ class TestReload:
         _answer(monkeypatch, agentclient.Result(
             500, {"reloaded": False, "error": "token unreadable"}))
         assert agentcli.cmd_agent("reload") == FAIL
-        err = capsys.readouterr().err
-        assert "500 token unreadable" in err
+        assert "500 token unreadable" in capsys.readouterr().err
 
     def test_success_reports_the_resolved_peer(self, monkeypatch, capsys):
         _answer(monkeypatch, agentclient.Result(
@@ -156,87 +195,108 @@ class TestShutdown:
 
 
 class TestToken:
-    def test_never_prints_the_bytes(self, tmp_path, monkeypatch, capsys):
-        path = tmp_path / "agent.token"
-        path.write_bytes(b"SECRET-TOKEN-BYTES")
-        os.chmod(path, 0o600)
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", path)
+    def test_never_prints_the_bytes(self, token, capsys):
         assert agentcli.cmd_agent("token") == OK
         captured = capsys.readouterr()
-        assert "SECRET-TOKEN-BYTES" not in captured.out + captured.err
-        assert str(path) in captured.out
+        assert "test-token" not in captured.out + captured.err
+        assert str(token) in captured.out
         assert "0o600" in captured.out
 
-    def test_a_permissive_token_is_a_failure(self, tmp_path, monkeypatch, capsys):
-        path = tmp_path / "agent.token"
-        path.write_bytes(b"x")
-        os.chmod(path, 0o644)
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", path)
+    def test_an_empty_0600_token_is_refused_just_as_the_daemon_does(
+            self, token, capsys):
+        """The controller's reproduction: a diagnostic verb must not certify a
+        token `_Token.load` refuses."""
+        token.write_bytes(b"\n")
+        assert agent._Token().load(token) is False
+        assert agentcli.cmd_agent("token") == FAIL
+        assert "is empty" in capsys.readouterr().err
+
+    def test_a_permissive_token_is_a_failure(self, token, capsys):
+        os.chmod(token, 0o644)
         assert agentcli.cmd_agent("token") == FAIL
         assert "chmod 600" in capsys.readouterr().err
 
-    def test_a_missing_token_points_at_install(self, tmp_path, monkeypatch, capsys):
+    def test_a_missing_token_points_at_install_and_status(
+            self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "missing")
         assert agentcli.cmd_agent("token") == FAIL
-        assert "agent install" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "agent install" in err
+        assert "agent status" in err
 
 
 class TestDoctorAgentCheck:
-    """Six branches: no token, not loaded, unreachable, 401, 403, 200."""
+    """No plist and no token is the single-Mac OK; everything else is a problem."""
 
-    def test_no_token_is_not_a_problem(self, tmp_path, monkeypatch, capsys):
+    def test_no_plist_no_token_is_not_a_problem(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(agentcli, "agent_service",
+                            lambda: _service(tmp_path, exists=False))
         monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "absent")
         assert agentcli.agent_check() == 0
         assert "not installed here" in capsys.readouterr().out
 
-    def test_installed_but_not_loaded_names_the_fix(
+    def test_a_plist_without_a_token_is_a_problem(
             self, tmp_path, monkeypatch, capsys):
-        token = tmp_path / "agent.token"
-        token.write_bytes(b"x")
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", token)
+        """The daemon exits 2 and every request 401s; doctor must not shrug."""
+        monkeypatch.setattr(agentcli, "agent_service",
+                            lambda: _service(tmp_path, exists=True))
+        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "absent")
+        assert agentcli.agent_check() == 1
+        out = capsys.readouterr().out
+        assert "token is missing" in out
+        assert "mlxshard agent install" in out
+
+    def test_installed_but_not_loaded_names_the_fix(
+            self, token, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(agentcli, "agent_service",
                             lambda: _service(tmp_path, exists=False))
         assert agentcli.agent_check() == 1
         assert "mlxshard agent install" in capsys.readouterr().out
 
     def test_loaded_unreachable_names_the_port(
-            self, service, tmp_path, monkeypatch, capsys):
-        token = tmp_path / "agent.token"
-        token.write_bytes(b"x")
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", token)
-        monkeypatch.setattr(agentcli.launchd, "status", lambda _s: (True, "running"))
+            self, service, token, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         _answer(monkeypatch, agentclient.Result(None, None))
         assert agentcli.agent_check() == 1
         assert f"port {config.AGENT_PORT}" in capsys.readouterr().out
 
-    def test_401_names_the_token_file(self, service, tmp_path, monkeypatch, capsys):
-        token = tmp_path / "agent.token"
-        token.write_bytes(b"x")
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", token)
-        monkeypatch.setattr(agentcli.launchd, "status", lambda _s: (True, "running"))
+    def test_401_names_the_token_file(self, service, token, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         _answer(monkeypatch, agentclient.Result(401, {"error": "wrong token"}))
         assert agentcli.agent_check() == 1
         out = capsys.readouterr().out
         assert "401" in out and str(token) in out
 
     def test_403_carries_the_agents_message(
-            self, service, tmp_path, monkeypatch, capsys):
-        token = tmp_path / "agent.token"
-        token.write_bytes(b"x")
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", token)
-        monkeypatch.setattr(agentcli.launchd, "status", lambda _s: (True, "running"))
+            self, service, token, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         _answer(monkeypatch, agentclient.Result(
             403, {"error": "host 'evil.example' is not served"}))
         assert agentcli.agent_check() == 1
         assert "is not served" in capsys.readouterr().out
 
     def test_200_with_no_peer_says_single_mac_mode(
-            self, service, tmp_path, monkeypatch, capsys):
-        token = tmp_path / "agent.token"
-        token.write_bytes(b"x")
-        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", token)
+            self, service, token, monkeypatch, capsys):
         monkeypatch.setattr(config, "peer_config", lambda: "")
-        monkeypatch.setattr(agentcli.launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         _answer(monkeypatch, agentclient.Result(200, {"version": "1", "uptime": 1}))
         assert agentcli.agent_check() == 0
         assert "single-Mac mode" in capsys.readouterr().out
+
+
+class TestAutostartSharesTheInstallPolicy:
+    def test_a_refused_bootstrap_is_not_reported_as_success(
+            self, monkeypatch, capsys):
+        """The branch `cmd_autostart` gained had no test: deleting it passed."""
+        monkeypatch.setattr(launchd, "install",
+                            lambda _s: launchd.Installed(Path("/tmp/a.plist"), "no"))
+        assert cli.cmd_autostart("install") == FAIL
+        captured = capsys.readouterr()
+        assert "NOT running" in captured.err
+        assert "installed" not in captured.out
+
+    def test_a_loaded_install_prints_the_path(self, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "install",
+                            lambda _s: launchd.Installed(Path("/tmp/a.plist")))
+        assert cli.cmd_autostart("install") == OK
+        assert "/tmp/a.plist" in capsys.readouterr().out

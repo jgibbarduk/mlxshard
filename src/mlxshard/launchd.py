@@ -63,18 +63,53 @@ class TokenRefused(RuntimeError):
     """An existing token is too permissive to keep and too precious to replace."""
 
 
+def token_state(path: Path) -> tuple[str, str]:
+    """`(code, reason)`: the ONE token-validity policy, in one place.
+
+    `code` is `"ok"` or one of `"missing"`, `"unreadable"`, `"empty"`,
+    `"permissive"`; `reason` is the human sentence (empty when ok). Every
+    caller — `_Token.load`, `ensure_token`, `agent token` — answers from here,
+    so a diagnostic verb cannot certify a token the daemon refuses (an empty
+    0600 file was exactly that divergence). `ensure_token` needs the CODE, not
+    a substring of the message, to decide between "mint" and "refuse".
+    """
+    try:
+        token = path.read_bytes().strip()
+    except FileNotFoundError:
+        return "missing", f"{path} does not exist"
+    except OSError as exc:
+        return "unreadable", f"cannot read {path}: {exc}"
+    if not token:
+        return "empty", f"{path} is empty"
+    if path.stat().st_mode & 0o077:
+        return "permissive", (f"{path} is group- or other-readable "
+                              f"(mode 0o077 set); fix: chmod 600 {path}")
+    return "ok", ""
+
+
+def token_problem(path: Path) -> tuple[bool, str]:
+    """`(usable, reason)`, the boolean face of `token_state` for reporters."""
+    code, reason = token_state(path)
+    return code == "ok", reason
+
+
 @dataclass(frozen=True)
 class Installed:
-    """Where a plist was written, and whether launchd actually loaded it.
+    """Where a plist was written, and why launchd did not load it.
 
     `install` used to return only the path and ignore `bootstrap`'s exit code,
-    so "installed" could print with nothing running. The success of the load is
-    part of the answer, not a side effect a caller has to re-check.
+    so "installed" could print with nothing running. One fact is stored — the
+    failure (None when the load succeeded) — so the contradictory
+    `Installed(plist, False, "")` cannot be constructed and printed as a
+    dangling "refused to load it: ".
     """
 
     plist: Path
-    loaded: bool
-    error: str = ""
+    error: str | None = None
+
+    @property
+    def loaded(self) -> bool:
+        return self.error is None
 
 
 @dataclass(frozen=True)
@@ -176,9 +211,9 @@ def install(service: Service) -> Installed:
     _bootout(service.label)
     result = _launchctl("bootstrap", f"gui/{_uid()}", str(service.plist))
     if result.returncode == 0:
-        return Installed(service.plist, True)
+        return Installed(service.plist)
     error = (getattr(result, "stderr", "") or "").strip()
-    return Installed(service.plist, False,
+    return Installed(service.plist,
                      error or f"launchctl bootstrap exited {result.returncode}")
 
 
@@ -192,7 +227,10 @@ def status(service: Service) -> tuple[bool, str]:
     """(loaded, description) for the service as launchd sees it."""
     result = _launchctl("print", f"gui/{_uid()}/{service.label}")
     if result.returncode != 0:
-        return False, "not loaded"
+        # A missing `launchctl` (non-macOS) is reported in its own words rather
+        # than as the normal "not loaded", so doctor does not blame the install.
+        detail = getattr(result, "stderr", "") or ""
+        return False, detail.strip() or "not loaded"
     for line in result.stdout.splitlines():
         if line.strip().startswith("state ="):
             return True, line.split("=", 1)[1].strip()
@@ -225,12 +263,13 @@ def ensure_token(path: Path | None = None) -> Path:
     bound as a default argument (a frozen default survives a config change and
     breaks `/reload`'s re-read).
 
-    Reinstalling must not rotate the token: `sync` mirrors it to the peer, and a
-    new one would lock the peer out. So a usable file is left byte-for-byte
-    alone. A MISSING or EMPTY file is minted from 32 bytes of OS entropy. A file
-    that is group/other-readable is REFUSED rather than silently repaired: it
-    may have been copied somewhere already, and the operator must decide whether
-    to rotate it or accept it.
+    Reinstalling must not rotate the token: a reinstall that minted a new one
+    would invalidate whatever this Mac's token is already configured against,
+    and the peer does NOT yet hold a copy (mirroring lands with MLXS-20). So a
+    usable file is left byte-for-byte alone. A MISSING or EMPTY file is minted
+    from 32 bytes of OS entropy. A file that is group/other-readable is REFUSED
+    rather than silently repaired: it may have been copied somewhere already,
+    and the operator must decide whether to rotate it or accept it.
 
     The read-check-write runs under `store._locked`; the write itself is
     `store.write_bytes_atomic`, which re-enters that same lock as a no-op in
@@ -241,23 +280,22 @@ def ensure_token(path: Path | None = None) -> Path:
 
     target = path if path is not None else config.AGENT_TOKEN_FILE
     with store._locked(target):
-        try:
-            mode = target.stat().st_mode
-            existing = target.read_bytes()
-        except FileNotFoundError:
-            mode, existing = None, b""
-        if mode is not None and existing.strip():
-            if mode & 0o077:
-                raise TokenRefused(
-                    f"refusing to overwrite {target}: mode 0o{mode & 0o777:o} is "
-                    f"group- or other-readable; run `chmod 600 {target}` to keep it, "
-                    f"or delete it to mint a new one")
+        code, _reason = token_state(target)
+        if code == "ok":
             return target
-        # Missing, or present but empty: no secret exists yet, so minting at
-        # 0600 both creates the token and tightens a permissive placeholder.
-        store.write_bytes_atomic(
-            target, secrets.token_urlsafe(TOKEN_BYTES).encode("utf-8"), TOKEN_MODE)
-    return target
+        if code == "permissive":
+            raise TokenRefused(
+                f"refusing to overwrite {target}: mode is group- or "
+                f"other-readable; run `chmod 600 {target}` to keep it, "
+                f"or delete it to mint a new one")
+        if code in ("missing", "empty"):
+            # No secret exists yet, so minting at 0600 both creates the token
+            # and tightens a permissive placeholder.
+            store.write_bytes_atomic(
+                target, secrets.token_urlsafe(TOKEN_BYTES).encode("utf-8"),
+                TOKEN_MODE)
+            return target
+        raise TokenRefused(f"refusing to replace {target}: {_reason}")
 
 
 #: The ONLY labels `sweep_stale` will ever remove. An allowlist, not "everything
@@ -289,14 +327,23 @@ def _bootout(label: str) -> None:
 
 
 def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedProcess:
-    """One launchctl call, never fatal: every caller decides what a failure means.
+    """One launchctl call; a missing binary is a returncode, not a traceback.
 
     Output is captured by DEFAULT, because `bootstrap` prints a job summary that
     used to be swallowed and would otherwise be dumped into `mlxshard autostart
     install`'s stdout. `status` reads its output; nothing needs a live stream.
+
+    `launchctl` does not exist off macOS, and `subprocess.run` raises
+    `FileNotFoundError` for it. Synthesising a non-zero result keeps `doctor`
+    and `agent status` from tracebacking on a Linux box — the caller's
+    "not loaded / refused" path then says so in its own words.
     """
-    return subprocess.run(["launchctl", *args], capture_output=capture_text,
-                          text=capture_text, check=False)
+    try:
+        return subprocess.run(["launchctl", *args], capture_output=capture_text,
+                              text=capture_text, check=False)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(
+            ["launchctl", *args], 127, "", "launchctl: command not found")
 
 
 def _launch_agents() -> Path:

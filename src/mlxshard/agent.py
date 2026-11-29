@@ -101,24 +101,17 @@ class _Token:
 
     def load(self, path: Path | None = None) -> bool:
         """Read and validate `path` (default: config's now); False when unusable."""
+        from . import launchd
+
         if path is None:
             from . import config
 
             path = config.AGENT_TOKEN_FILE
-        token = b""
-        try:
-            token = path.read_bytes().strip()
-            too_open = bool(path.stat().st_mode & 0o077)
-        except OSError as exc:
-            self.reason = f"cannot read {path}: {exc}"
+        code, reason = launchd.token_state(path)
+        if code != "ok":
+            self.reason = reason
             return False
-        if not token:
-            self.reason = f"{path} is empty"
-            return False
-        if too_open:
-            self.reason = f"{path} is group- or other-readable (mode 0o077 set)"
-            return False
-        self.bytes = token
+        self.bytes = path.read_bytes().strip()
         self.reason = ""
         return True
 

@@ -20,7 +20,8 @@ from typing import Annotated, Literal
 
 from cyclopts import App, Parameter
 
-from . import api, kinds, media, models as models_ops, pair
+from . import api, kinds, launchd, media, models as models_ops, pair
+from .agentcli import ACTIONS as AGENT_ACTIONS
 from .config import (
     SERVER_PATTERN,
     AGENT_PROMPT_FLOOR_TOKENS, CLUSTER_DEFAULT, DEFAULT_MODEL_ID, PROVIDER,
@@ -753,17 +754,15 @@ def pgrep_count(pattern: str) -> int:
     return len([line for line in out.splitlines() if line.strip()])
 
 
-def cmd_autostart(action: str = "status", idle: int = 300) -> int:
+def cmd_autostart(action: str = "status", idle: int = launchd.DEFAULT_IDLE_SECONDS) -> int:
     """Install, remove or report the boot-time supervisor."""
     from . import agentcli, launchd
 
     service = agentcli.supervisor_service(idle)
     if action == "install":
         installed = launchd.install(service)
-        if not installed.loaded:
-            log(f"wrote {installed.plist} but launchd refused to load it: "
-                f"{installed.error}")
-            log("  the supervisor is NOT running; fix: mlxshard autostart install")
+        if agentcli.install_result(
+                installed, "supervisor", "mlxshard autostart install") != EXIT_OK:
             return EXIT_FAIL
         print(f"installed {installed.plist}")
         print(f"supervisor starts at login, unloads the model after {idle}s idle")
@@ -1185,7 +1184,7 @@ def _stop() -> int:
 
 @app.command(name="autostart")
 def _autostart(action: Literal["install", "remove", "status"] = "status",
-               idle: int = 300) -> int:
+               idle: int = launchd.DEFAULT_IDLE_SECONDS) -> int:
     """Start the supervisor at login, unload the model when idle.
 
     Parameters
@@ -1209,10 +1208,7 @@ def _doctor() -> int:
 
 
 @app.command(name="agent")
-def _agent(
-    action: Literal["install", "uninstall", "status", "reload", "shutdown",
-                    "token"] = "status",
-) -> int:
+def _agent(action: Literal[*AGENT_ACTIONS] = "status") -> int:
     """Install, inspect or control this Mac's node agent.
 
     Parameters
@@ -1223,8 +1219,8 @@ def _agent(
         installed from installed-but-not-loaded from loaded-and-answering;
         reload re-reads the token and peer config; shutdown stops the agent
         LOCALLY ONLY (the agent requires a loopback caller, so there is no
-        --peer target and cannot be); token reports the token file's path and
-        mode without printing the bytes.
+        --peer target and cannot be); token reports the token file's path,
+        mode and the daemon's verdict, never the bytes.
     """
     from .agentcli import cmd_agent
 

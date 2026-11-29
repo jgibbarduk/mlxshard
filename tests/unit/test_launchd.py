@@ -88,6 +88,7 @@ def no_launchctl(monkeypatch):
         class Done:
             returncode = 1
             stdout = ""
+            stderr = ""
 
         return Done()
 
@@ -454,3 +455,46 @@ class TestLockReentrancy:
             worker.join(5)
         grabber.join(5)
         assert got_b.is_set()      # released once the other thread let go
+
+
+class TestTokenState:
+    """The ONE predicate: `agent token`, `_Token.load` and `ensure_token` agree."""
+
+    def test_state_codes(self, tmp_path):
+        missing = tmp_path / "absent"
+        assert launchd.token_state(missing)[0] == "missing"
+
+        empty = tmp_path / "empty"
+        empty.write_bytes(b"\n")
+        empty.chmod(0o600)
+        assert launchd.token_state(empty)[0] == "empty"
+
+        open_file = tmp_path / "open"
+        open_file.write_bytes(b"secret")
+        open_file.chmod(0o644)
+        assert launchd.token_state(open_file)[0] == "permissive"
+
+        good = tmp_path / "good"
+        good.write_bytes(b"secret")
+        good.chmod(0o600)
+        assert launchd.token_state(good) == ("ok", "")
+
+    def test_an_empty_0600_file_is_not_ok(self, tmp_path):
+        """The controller's reproduction: agentcli certified exactly this file
+        while `_Token.load` refused it."""
+        path = tmp_path / "agent.token"
+        path.write_bytes(b"")
+        path.chmod(0o600)
+        assert launchd.token_state(path)[0] == "empty"
+        assert launchd.token_problem(path)[0] is False
+
+
+class TestLaunchctlAbsence:
+    def test_a_missing_launchctl_is_a_returncode_not_a_traceback(self, monkeypatch):
+        def absent(*a, **k):
+            raise FileNotFoundError(2, "No such file or directory", "launchctl")
+
+        monkeypatch.setattr(launchd.subprocess, "run", absent)
+        result = launchd._launchctl("print", "x")
+        assert result.returncode != 0
+        assert "not found" in result.stderr
