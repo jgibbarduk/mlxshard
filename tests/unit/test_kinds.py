@@ -20,11 +20,18 @@ import pytest
 from mlxshard import cli, image, kinds, media, models as models_ops, pair, tts, video
 from mlxshard.config import GATES
 from mlxshard.formatting import (
-    column_start, kind_label, kind_table, list_table, list_widths,
+    column_start,
+    kind_label,
+    kind_table,
+    list_table,
+    list_widths,
 )
 from mlxshard import registry
 from mlxshard.registry import (
-    ModelEntry, load_registry, record_gates, save_registry,
+    ModelEntry,
+    load_registry,
+    record_gates,
+    save_registry,
 )
 
 
@@ -80,17 +87,19 @@ class TestGatesByKind:
         assert kinds.gates_for("image") == ("512", "1024")
         assert kinds.gates_for("image") == tuple(str(s) for s in image.SIZES)
 
-    @pytest.mark.parametrize("kind,expected", [
-        ("tts", ("load", "speech")),
-        ("video", ("load", "clip")),
-        ("nonsense", GATES),
-    ])
+    @pytest.mark.parametrize(
+        "kind,expected",
+        [
+            ("tts", ("load", "speech")),
+            ("video", ("load", "clip")),
+            ("nonsense", GATES),
+        ],
+    )
     def test_other_kinds_have_their_own_gates(self, kind, expected):
         assert kinds.gates_for(kind) == expected
 
     def test_an_image_entry_verifies_when_both_resolutions_pass(self):
-        entry = record_gates(ModelEntry("img", kind="image"),
-                             {"512": True, "1024": True})
+        entry = record_gates(ModelEntry("img", kind="image"), {"512": True, "1024": True})
         assert entry.verified
         assert entry.verified_at > 0
 
@@ -102,14 +111,14 @@ class TestGatesByKind:
     def test_an_llm_gate_is_not_folded_into_an_image_entry(self):
         """Folding the wrong kind's gates is what made an image model read as
         unverified: `load` was recorded and `512`/`1024` never were."""
-        entry = record_gates(ModelEntry("img", kind="image"),
-                             {"load": True, "512": True, "1024": True})
+        entry = record_gates(
+            ModelEntry("img", kind="image"), {"load": True, "512": True, "1024": True}
+        )
         assert "load" not in entry.gates
         assert entry.verified
 
     def test_a_tts_entry_verifies_on_load_and_speech(self):
-        entry = record_gates(ModelEntry("v", kind="tts"),
-                             {"load": True, "speech": True})
+        entry = record_gates(ModelEntry("v", kind="tts"), {"load": True, "speech": True})
         assert entry.verified
 
 
@@ -153,7 +162,13 @@ class TestKindTables:
     def test_the_header_is_the_locked_one(self):
         out = kind_table([("img", "9.3 GB", "mflux", "512, 1024", "yes", "1 hour ago")])
         assert out.splitlines()[0].split() == [
-            "NAME", "SIZE", "RUNTIME", "RESOLUTIONS", "VERIFIED", "MODIFIED"]
+            "NAME",
+            "SIZE",
+            "RUNTIME",
+            "RESOLUTIONS",
+            "VERIFIED",
+            "MODIFIED",
+        ]
 
     def test_column_start_agrees_with_the_rendered_table(self):
         """`column_start` must describe where the renderer actually puts a column.
@@ -164,13 +179,14 @@ class TestKindTables:
         aligned column landed a character or two off. So compare the arithmetic
         against `table`'s real output rather than against itself.
         """
-        rows = [("name", "9.3 GB", "qwen3_5_text", "dense", "64", "pipeline",
-                 "48000", "yes", "3h ago")]
+        rows = [
+            ("name", "9.3 GB", "qwen3_5_text", "dense", "64", "pipeline", "48000", "yes", "3h ago")
+        ]
         widths = list_widths(rows)
         rendered = list_table(rows).splitlines()[0]
         for index, header in enumerate(
-                ("NAME", "SIZE", "ARCH", "KIND", "LAYERS", "PLAN", "CONTEXT",
-                 "VERIFIED", "MODIFIED")):
+            ("NAME", "SIZE", "ARCH", "KIND", "LAYERS", "PLAN", "CONTEXT", "VERIFIED", "MODIFIED")
+        ):
             assert rendered.index(header) == column_start(widths, index), header
 
     def test_a_kind_table_puts_verified_where_the_llm_table_does(self):
@@ -181,8 +197,17 @@ class TestKindTables:
         report never lined up.
         """
         llm_rows = [
-            ("long-model-name-here", "16.9 GB", "qwen3_5_text", "dense", "64",
-             "pipeline", "48000", "yes", "3 hours ago"),
+            (
+                "long-model-name-here",
+                "16.9 GB",
+                "qwen3_5_text",
+                "dense",
+                "64",
+                "pipeline",
+                "48000",
+                "yes",
+                "3 hours ago",
+            ),
         ]
         want = list_table(llm_rows).splitlines()[0].index("VERIFIED")
 
@@ -193,8 +218,9 @@ class TestKindTables:
         assert kind_out.splitlines()[0].index("VERIFIED") == want
         assert kind_out.splitlines()[1].index("yes") == want
 
-    @pytest.mark.parametrize("kind,label", [
-        ("image", "Image"), ("tts", "Speech"), ("video", "Video")])
+    @pytest.mark.parametrize(
+        "kind,label", [("image", "Image"), ("tts", "Speech"), ("video", "Video")]
+    )
     def test_each_kind_has_a_readable_heading(self, kind, label):
         assert kind_label(kind) == label
 
@@ -202,17 +228,15 @@ class TestKindTables:
 def test_list_prints_a_text_table_and_an_image_table(monkeypatch, capsys):
     """The locked decision: separate tables, image below the text one."""
     entries = {
-        "Qwen3-8B": ModelEntry("Qwen3-8B",
-                               gates={g: "pass" for g in GATES}, verified_at=1.0),
-        "qwen-image": ModelEntry("qwen-image", kind="image",
-                                 gates={"512": "pass", "1024": "pass"},
-                                 verified_at=1.0),
+        "Qwen3-8B": ModelEntry("Qwen3-8B", gates={g: "pass" for g in GATES}, verified_at=1.0),
+        "qwen-image": ModelEntry(
+            "qwen-image", kind="image", gates={"512": "pass", "1024": "pass"}, verified_at=1.0
+        ),
     }
     monkeypatch.setattr(cli, "load_registry", lambda: dict(entries))
     monkeypatch.setattr(registry, "discover", lambda *a, **k: [], raising=False)
     monkeypatch.setattr(cli, "save_registry", lambda *a, **k: None)
-    monkeypatch.setattr("mlxshard.config.model_dir",
-                        lambda name: Path("/nonexistent") / name)
+    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: Path("/nonexistent") / name)
     monkeypatch.setattr(cli, "with_disk", lambda: dict(entries))
     monkeypatch.setattr(models_ops, "model_facts", lambda path: None)
 
@@ -247,8 +271,7 @@ class TestImageGate:
         the transformer stays resident between generations."""
         calls = []
 
-        def fake_generate(python, model_path, *, prompt, out, width, height,
-                          steps, seed):
+        def fake_generate(python, model_path, *, prompt, out, width, height, steps, seed):
             calls.append((width, height))
             _write_png(Path(out))
             return {"path": str(out), "width": width, "height": height}
@@ -260,8 +283,7 @@ class TestImageGate:
         assert results == {"512": True, "1024": True}
 
     def test_a_failed_resolution_is_recorded_not_raised(self, monkeypatch, tmp_path):
-        def fake_generate(python, model_path, *, prompt, out, width, height,
-                          steps, seed):
+        def fake_generate(python, model_path, *, prompt, out, width, height, steps, seed):
             if width == 1024:
                 raise image.GenerationFailed(1, "RuntimeError: boom")
             _write_png(Path(out))
@@ -273,8 +295,7 @@ class TestImageGate:
 
     def test_a_child_that_writes_no_png_fails_its_gate(self, monkeypatch, tmp_path):
         """The parent checks the signature because PIL exists only in the child."""
-        monkeypatch.setattr(image, "generate",
-                            lambda *a, **k: {"path": "x", "width": 512})
+        monkeypatch.setattr(image, "generate", lambda *a, **k: {"path": "x", "width": 512})
         results = image.test_gates(tmp_path / "p", "/py", directory=tmp_path)
         assert results == {"512": False, "1024": False}
 
@@ -304,8 +325,7 @@ class TestTTSSGate:
 
 class TestVideoGate:
     def test_one_clip_proves_load_and_render(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(video, "clip",
-                            lambda *a, **k: _write_mp4(Path(k["out"])) or {})
+        monkeypatch.setattr(video, "clip", lambda *a, **k: _write_mp4(Path(k["out"])) or {})
         results = video.test_gates(tmp_path / "m", "/py", directory=tmp_path)
         assert results == {"load": True, "clip": True}
 
@@ -319,10 +339,8 @@ def test_test_on_an_image_model_records_both_resolutions(monkeypatch, capsys):
     entry = ModelEntry("img", kind="image")
     saved: dict = {}
     monkeypatch.setattr(cli, "with_disk", lambda: {"img": entry})
-    monkeypatch.setattr(cli, "save_registry",
-                        lambda models, **kwargs: saved.update(models))
-    monkeypatch.setattr(models_ops, "test_model",
-                        lambda *a, **k: {"512": True, "1024": True})
+    monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: saved.update(models))
+    monkeypatch.setattr(models_ops, "test_model", lambda *a, **k: {"512": True, "1024": True})
 
     assert cli.cmd_test("img") == 0
     assert saved["img"].gates == {"512": "pass", "1024": "pass"}
@@ -332,16 +350,14 @@ def test_test_on_an_image_model_records_both_resolutions(monkeypatch, capsys):
 
 def test_test_refuses_a_serving_mode_for_a_one_shot_kind(monkeypatch):
     """`--mode` describes the two-rank ring an image model has no part in."""
-    monkeypatch.setattr(cli, "with_disk",
-                        lambda: {"img": ModelEntry("img", kind="image")})
+    monkeypatch.setattr(cli, "with_disk", lambda: {"img": ModelEntry("img", kind="image")})
     assert cli.cmd_test("img", mode="shard") == cli.EXIT_USAGE
 
 
 def test_use_on_an_image_model_never_starts_the_llm_pair(monkeypatch, capsys):
     """`pair.start` has no path that loads mflux; falling through would launch
     `mlx_lm.server` over a diffusion checkpoint."""
-    entry = ModelEntry("img", kind="image",
-                       gates={"512": "pass", "1024": "pass"}, verified_at=1.0)
+    entry = ModelEntry("img", kind="image", gates={"512": "pass", "1024": "pass"}, verified_at=1.0)
     stopped, default = [], {}
 
     monkeypatch.setattr(cli, "with_disk", lambda: {"img": entry})
@@ -349,10 +365,10 @@ def test_use_on_an_image_model_never_starts_the_llm_pair(monkeypatch, capsys):
     # health probe miss a resident model holding 12 GiB.
     monkeypatch.setattr(pair, "live_ranks", lambda *a, **k: (True, False))
     monkeypatch.setattr(cli.pair, "stop", lambda *a, **k: stopped.append(True))
-    monkeypatch.setattr(kinds, "set_default",
-                        lambda kind, name: default.update({kind: name}) or True)
-    monkeypatch.setattr(cli.pair, "start",
-                        lambda *a, **k: pytest.fail("no rank may be launched"))
+    monkeypatch.setattr(
+        kinds, "set_default", lambda kind, name: default.update({kind: name}) or True
+    )
+    monkeypatch.setattr(cli.pair, "start", lambda *a, **k: pytest.fail("no rank may be launched"))
 
     assert cli.cmd_use("img") == 0
     assert stopped, "the resident LLM must be stopped: the two do not co-fit"
@@ -375,8 +391,7 @@ def test_refuse_while_serving_sees_a_live_but_unhealthy_server(monkeypatch):
 
 def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
     """The kind branch must not swallow the path that already works."""
-    entry = ModelEntry("Qwen3-8B", gates={g: "pass" for g in GATES},
-                       verified_at=1.0)
+    entry = ModelEntry("Qwen3-8B", gates={g: "pass" for g in GATES}, verified_at=1.0)
     started: list = []
 
     class Ok:
@@ -385,8 +400,7 @@ def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
 
     monkeypatch.setattr(cli, "with_disk", lambda: {"Qwen3-8B": entry})
     monkeypatch.setattr(cli, "_repo_kind", lambda *a, **k: "")
-    monkeypatch.setattr(cli.pair, "start",
-                        lambda *a, **k: started.append(k) or Ok())
+    monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(k) or Ok())
     monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
     monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
 
@@ -417,8 +431,12 @@ def test_the_allowlist_matches_a_nested_mflux_pack():
 
     from mlxshard.config import MLX_ALLOW_PATTERNS
 
-    for path in ("transformer/0.safetensors", "transformer/1.safetensors",
-                 "text_encoder/0.safetensors", "vae/0.safetensors"):
+    for path in (
+        "transformer/0.safetensors",
+        "transformer/1.safetensors",
+        "text_encoder/0.safetensors",
+        "vae/0.safetensors",
+    ):
         assert any(fnmatchcase(path, p) for p in MLX_ALLOW_PATTERNS), path
 
 
@@ -428,13 +446,16 @@ def test_a_voice_pack_keeps_its_frontend_lexicon():
 
     from mlxshard.config import MLX_ALLOW_PATTERNS
 
-    assert any(fnmatchcase("frontend/en_lexicon.tsv", p)
-               for p in MLX_ALLOW_PATTERNS)
+    assert any(fnmatchcase("frontend/en_lexicon.tsv", p) for p in MLX_ALLOW_PATTERNS)
 
 
 class TestRepoKind:
-    PACK = ["model_index.json", "transformer/0.safetensors",
-            "text_encoder/0.safetensors", "vae/0.safetensors"]
+    PACK = [
+        "model_index.json",
+        "transformer/0.safetensors",
+        "text_encoder/0.safetensors",
+        "vae/0.safetensors",
+    ]
 
     def test_an_mflux_pack_is_recognised_from_its_tree(self):
         assert cli._repo_kind("x/y", "sha", self.PACK) == "image"
@@ -457,17 +478,20 @@ class TestRepoKind:
 def test_pull_skips_the_peer_for_a_one_shot_pack(tmp_path, monkeypatch, capsys):
     """An image pack has no `mx.distributed`; the peer would hold 9 GB it can
     never load."""
-    plan = models_ops.PullPlan(repo="mflux-community/qwen", name="qwen",
-                               revision="abc", total_bytes=1000,
-                               free_bytes=100 * 1000**3)
+    plan = models_ops.PullPlan(
+        repo="mflux-community/qwen",
+        name="qwen",
+        revision="abc",
+        total_bytes=1000,
+        free_bytes=100 * 1000**3,
+    )
     monkeypatch.setattr(models_ops, "plan_pull", lambda *a, **k: plan)
     monkeypatch.setattr(models_ops, "download", lambda *a, **k: "abc123")
     # `pull` now runs the offline completeness check after the download; this test
     # is about the peer decision, not about bytes that were never fetched.
     monkeypatch.setattr(models_ops, "verify_complete", lambda *a, **k: None)
     monkeypatch.setattr(cli, "_repo_kind", lambda *a, **k: "image")
-    monkeypatch.setattr(cli, "_pull_peer",
-                        lambda *a, **k: pytest.fail("no peer copy"))
+    monkeypatch.setattr(cli, "_pull_peer", lambda *a, **k: pytest.fail("no peer copy"))
     monkeypatch.setattr(cli, "load_registry", lambda: {})
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
     monkeypatch.setattr("mlxshard.config.model_dir", lambda name: tmp_path / name)
@@ -483,8 +507,7 @@ def test_pull_skips_the_peer_for_a_one_shot_pack(tmp_path, monkeypatch, capsys):
 
 def _write_image_pack(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    (path / "model_index.json").write_text(json.dumps({
-        "_class_name": "QwenImage21Pipeline"}))
+    (path / "model_index.json").write_text(json.dumps({"_class_name": "QwenImage21Pipeline"}))
     for part in ("transformer", "text_encoder", "vae"):
         (path / part).mkdir(exist_ok=True)
         (path / part / "0.safetensors").write_bytes(b"x" * 10)
@@ -536,17 +559,22 @@ class TestTTSRuntime:
         assert tts.is_tts(tmp_path / "nope") is False
 
     def test_the_payload_carries_the_text_and_the_voice(self):
-        argv = tts.synthesize_argv("/py", "/v", text='He said "hi" — twice',
-                                   voice="nina", out="/a.wav", seed=3)
+        argv = tts.synthesize_argv(
+            "/py", "/v", text='He said "hi" — twice', voice="nina", out="/a.wav", seed=3
+        )
         assert argv[:2] == ["/py", "-c"]
         payload = json.loads(argv[3])
-        assert payload == {"model_path": "/v", "text": 'He said "hi" — twice',
-                           "voice": "nina", "out": "/a.wav", "seed": 3}
+        assert payload == {
+            "model_path": "/v",
+            "text": 'He said "hi" — twice',
+            "voice": "nina",
+            "out": "/a.wav",
+            "seed": 3,
+        }
 
     def test_the_text_never_appears_in_the_child_source(self):
         """An apostrophe in an f-string raises SyntaxError before the pack loads."""
-        argv = tts.synthesize_argv("/py", "/v", text="it's", voice="nina",
-                                   out="/a.wav", seed=0)
+        argv = tts.synthesize_argv("/py", "/v", text="it's", voice="nina", out="/a.wav", seed=0)
         assert "it's" not in argv[2]
 
     def test_the_output_is_a_wav_named_for_the_text(self, tmp_path):
@@ -579,10 +607,18 @@ class TestVideoRuntime:
         assert video.is_video(model) is False
 
     def test_the_payload_names_the_mode_and_the_text_encoder(self, tmp_path):
-        argv = video.clip_argv("/py", _write_video_pack(tmp_path / "m") and tmp_path / "m",
-                               prompt="a door creaks", out="/a.mp4", width=768,
-                               height=448, frames=0, frame_rate=24, seed=5,
-                               low_ram=False)
+        argv = video.clip_argv(
+            "/py",
+            _write_video_pack(tmp_path / "m") and tmp_path / "m",
+            prompt="a door creaks",
+            out="/a.mp4",
+            width=768,
+            height=448,
+            frames=0,
+            frame_rate=24,
+            seed=5,
+            low_ram=False,
+        )
         payload = json.loads(argv[3])
         assert payload["mode"] == "distilled"
         assert payload["frames"] == 0, "0 means the DurationHead picks the length"
@@ -597,9 +633,18 @@ class TestVideoRuntime:
     def test_frames_of_zero_is_auto_duration_not_a_one_frame_clip(self):
         """`-f` omitted auto-predicts on a 2.5 pack; passing 0 as a frame count
         would render a single-frame video instead."""
-        argv = video.clip_argv("/py", "/m", prompt="p", out="/a.mp4", width=768,
-                               height=448, frames=0, frame_rate=24, seed=1,
-                               low_ram=False)
+        argv = video.clip_argv(
+            "/py",
+            "/m",
+            prompt="p",
+            out="/a.mp4",
+            width=768,
+            height=448,
+            frames=0,
+            frame_rate=24,
+            seed=1,
+            low_ram=False,
+        )
         assert json.loads(argv[3])["frames"] == 0
         assert "AutoDuration()" in video._CHILD
 
@@ -626,8 +671,7 @@ class TestVideoRuntime:
         the two filenames that decide it, because moving the encoder back out of
         the pack silently re-enters the broken branch.
         """
-        assert video._TEXT_ENCODER_FILES == (
-            "text_encoder.safetensors", "text_encoder_config.json")
+        assert video._TEXT_ENCODER_FILES == ("text_encoder.safetensors", "text_encoder_config.json")
         # The child receives the resolved encoder path in its payload; the
         # resolver itself runs in the parent, so the filenames live on the module
         # and not in the child source.
@@ -691,26 +735,28 @@ class TestArtifactChecks:
 
 
 class TestSlugIsShared:
-    @pytest.mark.parametrize("text,expected", [
-        ("A Red Ceramic Cup!", "a-red-ceramic-cup"),
-        ("cup --- of   tea", "cup-of-tea"),
-        ("!!!", "image"),
-        ("", "image"),
-    ])
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("A Red Ceramic Cup!", "a-red-ceramic-cup"),
+            ("cup --- of   tea", "cup-of-tea"),
+            ("!!!", "image"),
+            ("", "image"),
+        ],
+    )
     def test_runs_of_punctuation_collapse(self, text, expected):
         assert kinds.slug(text, fallback="image") == expected
 
     def test_the_image_and_speech_names_agree_on_the_stem(self, tmp_path):
-        assert (image.default_output("Hello There", 1, directory=tmp_path).name
-                == "hello-there-1.png")
-        assert (tts.default_output("Hello There", directory=tmp_path).name
-                == "hello-there.wav")
+        assert (
+            image.default_output("Hello There", 1, directory=tmp_path).name == "hello-there-1.png"
+        )
+        assert tts.default_output("Hello There", directory=tmp_path).name == "hello-there.wav"
 
 
 class TestPick:
     def test_a_named_model_wins(self):
-        models = {"a": ModelEntry("a", kind="image"),
-                  "b": ModelEntry("b", kind="image")}
+        models = {"a": ModelEntry("a", kind="image"), "b": ModelEntry("b", kind="image")}
         assert kinds.pick(models, "image", "b").name == "b"
 
     def test_a_named_model_of_the_wrong_kind_is_not_returned(self):
@@ -722,19 +768,21 @@ class TestPick:
         assert kinds.pick(models, "image").name == "a"
 
     def test_two_unqualified_models_refuse_to_guess(self):
-        models = {"a": ModelEntry("a", kind="image"),
-                  "b": ModelEntry("b", kind="image")}
+        models = {"a": ModelEntry("a", kind="image"), "b": ModelEntry("b", kind="image")}
         assert kinds.pick(models, "image") is None
 
 
 class TestSizeParsing:
-    @pytest.mark.parametrize("size,expected", [
-        ("512x512", (512, 512)),
-        ("768X448", (768, 448)),
-        (" 1024 x 1024 ", (1024, 1024)),
-        ("", (1024, 1024)),
-        ("huge", (1024, 1024)),
-    ])
+    @pytest.mark.parametrize(
+        "size,expected",
+        [
+            ("512x512", (512, 512)),
+            ("768X448", (768, 448)),
+            (" 1024 x 1024 ", (1024, 1024)),
+            ("", (1024, 1024)),
+            ("huge", (1024, 1024)),
+        ],
+    )
     def test_whx_parses_and_a_malformed_value_falls_back(self, size, expected):
         assert media.parse_size(size, default=(1024, 1024)) == expected
 
@@ -745,11 +793,12 @@ def test_the_tool_env_still_imports_none_of_the_runtimes():
     import subprocess
     import sys
 
-    code = ("import sys; import mlxshard.cli, mlxshard.kinds, mlxshard.tts, "
-            "mlxshard.video; "
-            "bad = [m for m in ('mflux', 'mlx', 'PIL', 'libra_tts', "
-            "'ltx_pipelines_mlx', 'numpy') if m in sys.modules]; "
-            "print(bad); sys.exit(1 if bad else 0)")
-    completed = subprocess.run([sys.executable, "-c", code],
-                               capture_output=True, text=True)
+    code = (
+        "import sys; import mlxshard.cli, mlxshard.kinds, mlxshard.tts, "
+        "mlxshard.video; "
+        "bad = [m for m in ('mflux', 'mlx', 'PIL', 'libra_tts', "
+        "'ltx_pipelines_mlx', 'numpy') if m in sys.modules]; "
+        "print(bad); sys.exit(1 if bad else 0)"
+    )
+    completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert completed.returncode == 0, completed.stdout + completed.stderr

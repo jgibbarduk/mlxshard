@@ -54,9 +54,9 @@ PROMPTS = {
     "short": ("Count from 1 to 40, one number per line.", 64),
     "code": ("Write a Python function that reverses a string.", 120),
     "long": (
-        "Module:\n\n" + "\n".join(
-            f"def fn{i}(a, b):\n    return a * {i} + b\n" for i in range(300)
-        ) + "\n\nIn one short sentence, how many functions are defined?",
+        "Module:\n\n"
+        + "\n".join(f"def fn{i}(a, b):\n    return a * {i} + b\n" for i in range(300))
+        + "\n\nIn one short sentence, how many functions are defined?",
         40,
     ),
 }
@@ -64,11 +64,13 @@ PROMPTS = {
 
 def ask(prompt: str, max_tokens: int, timeout: float = 300.0) -> dict:
     """One completion. Returns timings, or an error record; never raises."""
-    payload = json.dumps({
-        "model": MODEL_ID,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-    }).encode()
+    payload = json.dumps(
+        {
+            "model": MODEL_ID,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+        }
+    ).encode()
     request = urllib.request.Request(
         API, data=payload, headers={"Content-Type": "application/json"}
     )
@@ -110,8 +112,7 @@ def measure(repeat: int) -> dict[str, list[dict]]:
     results: dict[str, list[dict]] = {}
     for name, (prompt, max_tokens) in PROMPTS.items():
         warm_up(name, prompt, max_tokens)
-        runs = [ask(f"# run {time.time_ns()}\n\n{prompt}", max_tokens)
-                for _ in range(repeat)]
+        runs = [ask(f"# run {time.time_ns()}\n\n{prompt}", max_tokens) for _ in range(repeat)]
         results[name] = runs
         spreads = ", ".join(f"{r['seconds']:.1f}s" for r in runs)
         if any("error" in r for r in runs):
@@ -156,15 +157,23 @@ def serve(model: str, mode: str, *, pipeline: bool | None = None) -> bool:
     `pipeline` overrides the capability check, which exists only to compare
     pipelined sharding against tensor-parallel on the same model.
     """
-    subprocess.run([sys.executable, "-m", "mlxshard.cli", "stop"], cwd=ROOT,
-                   capture_output=True, text=True, check=False)
+    subprocess.run(
+        [sys.executable, "-m", "mlxshard.cli", "stop"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     env = None
     if pipeline is not None:
         env = {**_os.environ, "MLX_FORCE_PIPELINE": "1" if pipeline else "0"}
     subprocess.Popen(
         [sys.executable, "-m", "mlxshard.cli", "serve", model, "--mode", mode],
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=env, start_new_session=True,
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
     )
     return wait_ready()
 
@@ -195,8 +204,11 @@ def pipeline_ab(model: str, repeat: int, path: Path) -> int:
     if serve(model, "shard", pipeline=True):
         piped = measure(repeat)
     else:
-        print("pipelined arm did not become healthy: this architecture has no "
-              "pipeline(), so --pipeline cannot be used with it", file=sys.stderr)
+        print(
+            "pipelined arm did not become healthy: this architecture has no "
+            "pipeline(), so --pipeline cannot be used with it",
+            file=sys.stderr,
+        )
 
     lines = [
         f"# Pipeline vs tensor-parallel sharding: {model}",
@@ -208,17 +220,18 @@ def pipeline_ab(model: str, repeat: int, path: Path) -> int:
         "|---|---|---|---|",
     ]
     for name in PROMPTS:
+
         def rate(arm: dict | None, key: str = name) -> float | None:
             if not arm:
                 return None
-            runs = (arm.get(key) or [])
+            runs = arm.get(key) or []
             if not runs or "error" in runs[0]:
                 return None
             return median_rate(key, runs)
 
         t, p = rate(tensor), rate(piped)
         fmt = lambda v: f"{v:.2f} tok/s" if v else "unsupported"
-        ratio = f"{p/t:.2f}x" if t and p else "—"
+        ratio = f"{p / t:.2f}x" if t and p else "—"
         lines.append(f"| {name} | {fmt(t)} | {fmt(p)} | {ratio} |")
     if piped is None:
         lines += [
@@ -258,24 +271,29 @@ def machine_state() -> dict:
     try:
         state["chip"] = subprocess.run(
             ["sysctl", "-n", "machdep.cpu.brand_string"],
-            capture_output=True, text=True, check=False, timeout=5).stdout.strip()
-        size = subprocess.run(["sysctl", "-n", "hw.memsize"],
-                              capture_output=True, text=True, check=False,
-                              timeout=5).stdout.strip()
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        ).stdout.strip()
+        size = subprocess.run(
+            ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, check=False, timeout=5
+        ).stdout.strip()
         if size.isdigit():
             state["memory_gib"] = int(size) / 2**30
     except OSError:
         pass
     if shutil.which("memory_pressure"):
-        out = subprocess.run(["memory_pressure"], capture_output=True, text=True,
-                             check=False, timeout=10).stdout
+        out = subprocess.run(
+            ["memory_pressure"], capture_output=True, text=True, check=False, timeout=10
+        ).stdout
         for line in out.splitlines():
             if "free percentage" in line:
                 state["free_percent"] = line.rsplit(":", 1)[-1].strip()
     try:
-        swap = subprocess.run(["sysctl", "-n", "vm.swapusage"],
-                              capture_output=True, text=True, check=False,
-                              timeout=5).stdout
+        swap = subprocess.run(
+            ["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, check=False, timeout=5
+        ).stdout
         if "used =" in swap:
             used = swap.split("used =", 1)[1].split("M", 1)[0].strip()
             state["swap_used_gib"] = float(used) / 1024
@@ -284,8 +302,7 @@ def machine_state() -> dict:
     return state
 
 
-def write_report(model: str, collected: dict, repeat: int,
-                 path: Path) -> Path:
+def write_report(model: str, collected: dict, repeat: int, path: Path) -> Path:
     """Write the comparison as markdown, with the numbers and their caveats.
 
     A benchmark that lives only in a terminal scrollback cannot be cited later,
@@ -296,8 +313,7 @@ def write_report(model: str, collected: dict, repeat: int,
     lines = [
         f"# Serving-mode benchmark: {model}",
         "",
-        f"Generated {time.strftime('%Y-%m-%d %H:%M:%S')} by "
-        f"`task bench:compare MODEL={model}`.",
+        f"Generated {time.strftime('%Y-%m-%d %H:%M:%S')} by `task bench:compare MODEL={model}`.",
         "",
         "## Machine",
         "",
@@ -305,12 +321,12 @@ def write_report(model: str, collected: dict, repeat: int,
         "|---|---|",
         f"| Host | `{state['host']}` |",
         f"| Chip | {state['chip'] or 'unknown'} |",
-        f"| Memory | {state['memory_gib']:.0f} GiB |" if state['memory_gib']
+        f"| Memory | {state['memory_gib']:.0f} GiB |"
+        if state["memory_gib"]
         else "| Memory | unknown |",
         f"| Free at start | {state['free_percent'] or 'unknown'} |",
         "| Swap used | "
-        + (f"{state['swap_used_gib']:.1f} GiB"
-           if state["swap_used_gib"] is not None else "unknown")
+        + (f"{state['swap_used_gib']:.1f} GiB" if state["swap_used_gib"] is not None else "unknown")
         + " |",
         f"| Runs per prompt | {repeat} |",
         "",
@@ -332,7 +348,7 @@ def write_report(model: str, collected: dict, repeat: int,
         if len(cells) == 2 and all("tok/s" in c for c in cells):
             a, b = (float(c.split()[0]) for c in cells)
             if a > 0:
-                ratio = f"{b/a:.2f}x"
+                ratio = f"{b / a:.2f}x"
         lines.append(f"| {name} | {cells[0]} | {cells[1]} | {ratio} |")
 
     lines += [
@@ -372,18 +388,27 @@ def write_report(model: str, collected: dict, repeat: int,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="registered model name")
-    parser.add_argument("--mode", choices=("single", "shard"),
-                        help="measure the pair as it is already serving")
-    parser.add_argument("--compare", action="store_true",
-                        help="restart in each mode and print a comparison")
-    parser.add_argument("--pipeline-ab", action="store_true",
-                        help="compare pipelined vs tensor-parallel sharding on "
-                             "this model (both arms forced, same prompts)")
-    parser.add_argument("--repeat", type=int, default=1,
-                        help="runs per prompt; >1 reports the spread")
-    parser.add_argument("--report", type=Path, default=None,
-                        help="write a markdown report here "
-                             "(default: docs/benchmarks/<model>-<date>.md)")
+    parser.add_argument(
+        "--mode", choices=("single", "shard"), help="measure the pair as it is already serving"
+    )
+    parser.add_argument(
+        "--compare", action="store_true", help="restart in each mode and print a comparison"
+    )
+    parser.add_argument(
+        "--pipeline-ab",
+        action="store_true",
+        help="compare pipelined vs tensor-parallel sharding on "
+        "this model (both arms forced, same prompts)",
+    )
+    parser.add_argument(
+        "--repeat", type=int, default=1, help="runs per prompt; >1 reports the spread"
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=None,
+        help="write a markdown report here (default: docs/benchmarks/<model>-<date>.md)",
+    )
     args = parser.parse_args()
 
     if not importlib.util.find_spec("mlxshard"):
@@ -395,8 +420,11 @@ def main() -> int:
 
     if args.pipeline_ab:
         destination = args.report or (
-            ROOT / "docs" / "benchmarks"
-            / f"pipeline-ab-{args.model}-{time.strftime('%Y-%m-%d')}.md")
+            ROOT
+            / "docs"
+            / "benchmarks"
+            / f"pipeline-ab-{args.model}-{time.strftime('%Y-%m-%d')}.md"
+        )
         return pipeline_ab(args.model, args.repeat, destination)
 
     if args.compare:
@@ -410,8 +438,8 @@ def main() -> int:
             collected[mode] = measure(args.repeat)
         print_comparison(collected)
         destination = args.report or (
-            ROOT / "docs" / "benchmarks"
-            / f"{args.model}-{time.strftime('%Y-%m-%d')}.md")
+            ROOT / "docs" / "benchmarks" / f"{args.model}-{time.strftime('%Y-%m-%d')}.md"
+        )
         written = write_report(args.model, collected, args.repeat, destination)
         print(f"\n== report: {written.relative_to(ROOT)}")
         return 0
@@ -441,7 +469,7 @@ def print_comparison(collected: dict[str, dict[str, list[dict]] | None]) -> None
             a = float(cells[0].split()[0])
             b = float(cells[1].split()[0])
             if a > 0 and b > 0:
-                note = f"shard {b/a:.2f}x"
+                note = f"shard {b / a:.2f}x"
         print(f"  {name:<6} {cells[0]:>18} {cells[1]:>18}   {note}")
 
 

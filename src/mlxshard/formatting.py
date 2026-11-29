@@ -119,12 +119,12 @@ def fill_growth(widths: list[int], target: int, columns: int = 2) -> list[int]:
 
 def _apply_growth(widths: list[int], growth: list[int]) -> list[int]:
     """`widths` widened by the shared growth vector (lead columns only)."""
-    return [width + (growth[i] if i < len(growth) else 0)
-            for i, width in enumerate(widths)]
+    return [width + (growth[i] if i < len(growth) else 0) for i, width in enumerate(widths)]
 
 
-def table(rows: list[tuple[str, ...]], widths: list[int] | None = None, *,
-          growth: list[int] | None = None) -> str:
+def table(
+    rows: list[tuple[str, ...]], widths: list[int] | None = None, *, growth: list[int] | None = None
+) -> str:
     """Left-align columns, `GAP` apart, trailing space trimmed.
 
     `widths` lets a caller align several tables to the same columns. Without it
@@ -150,13 +150,11 @@ def table(rows: list[tuple[str, ...]], widths: list[int] | None = None, *,
     )
 
 
-LIST_HEADER = ("NAME", "SIZE", "ARCH", "KIND", "LAYERS", "PLAN", "CONTEXT",
-               "VERIFIED", "MODIFIED")
+LIST_HEADER = ("NAME", "SIZE", "ARCH", "KIND", "LAYERS", "PLAN", "CONTEXT", "VERIFIED", "MODIFIED")
 KIND_HEADER = ("NAME", "SIZE", "RUNTIME", "RESOLUTIONS", "VERIFIED", "MODIFIED")
 
 
-def list_table(rows: list[tuple[str, ...]], *,
-               growth: list[int] | None = None) -> str:
+def list_table(rows: list[tuple[str, ...]], *, growth: list[int] | None = None) -> str:
     """NAME / SIZE / ARCH / KIND / LAYERS / PLAN / CONTEXT / VERIFIED / MODIFIED.
 
     ARCH and KIND answer "will this shard well?" before a download or a serve:
@@ -227,8 +225,9 @@ def model_report(
     # VERIFIED is column 7 in the LLM table, 4 in a kind table. Anchor on the LLM
     # table; with no LLMs, on the widest kind table so the kinds still agree.
     anchor = next((w for h, _, w in blocks if not h), None)
-    verified_x = (column_start(anchor, 7) if anchor
-                  else max(column_start(w, 4) for _, _, w in blocks))
+    verified_x = (
+        column_start(anchor, 7) if anchor else max(column_start(w, 4) for _, _, w in blocks)
+    )
 
     # One growth vector for the whole page, from the widest block. It only spans
     # NAME and SIZE -- the columns every section has -- so all four tables stay
@@ -240,8 +239,7 @@ def model_report(
     for heading, rows, widths in blocks:
         if heading:
             widths[3] += max(0, verified_x - column_start(widths, 4))
-            out.extend(["", heading,
-                        table([KIND_HEADER, *sorted(rows)], widths, growth=growth)])
+            out.extend(["", heading, table([KIND_HEADER, *sorted(rows)], widths, growth=growth)])
         else:
             out.append(table([LIST_HEADER, *sorted(rows)], widths, growth=growth))
     return "\n".join(out)
@@ -289,8 +287,9 @@ def kind_label(kind: str) -> str:
     return {"image": "Image", "tts": "Speech", "video": "Video"}.get(kind, kind.upper())
 
 
-def ps_table(rows: list[tuple[str, str, str, str, str, str]], *,
-             growth: list[int] | None = None) -> str:
+def ps_table(
+    rows: list[tuple[str, str, str, str, str, str]], *, growth: list[int] | None = None
+) -> str:
     """NAME / SIZE / CONTEXT / SERVING / PLAN / STATUS for the running pair.
 
     SERVING is what the process was actually started as; PLAN is what `use` would

@@ -30,9 +30,9 @@ from mlxshard.config import CLUSTER_DEFAULT  # noqa: E402
 TASKS = [
     (
         "parse_duration",
-        '''Write a Python function `parse_duration(text)` that converts strings like
+        """Write a Python function `parse_duration(text)` that converts strings like
 "1h30m", "45s", "2d4h" into total seconds. Support d, h, m, s. Raise ValueError
-on garbage. Reply with code only.''',
+on garbage. Reply with code only.""",
         [
             ("1h30m", 5400),
             ("45s", 45),
@@ -78,8 +78,12 @@ def extract(reply: str) -> str:
 def grade(name: str, prompt: str, cases: list, timeout: float = 1200) -> dict:
     """Ask, then execute the answer against every case."""
     started = time.time()
-    reply = api.chat(CLUSTER_DEFAULT, messages=[{"role": "user", "content": prompt}],
-                     max_tokens=2000, timeout=timeout)
+    reply = api.chat(
+        CLUSTER_DEFAULT,
+        messages=[{"role": "user", "content": prompt}],
+        max_tokens=2000,
+        timeout=timeout,
+    )
     elapsed = time.time() - started
     source = extract(reply.text)
     result = {
@@ -100,13 +104,13 @@ def grade(name: str, prompt: str, cases: list, timeout: float = 1200) -> dict:
         source
         + "\n\n"
         + "\n".join(
-            f"assert {name}({args!r}) == {want!r}, "
-            f"f'{{{name}({args!r})!r}} != {want!r}'"
+            f"assert {name}({args!r}) == {want!r}, f'{{{name}({args!r})!r}} != {want!r}'"
             for args, want in cases
         )
     )
-    proc = subprocess.run([sys.executable, "-c", harness],
-                          capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(
+        [sys.executable, "-c", harness], capture_output=True, text=True, timeout=120
+    )
     result["ok"] = proc.returncode == 0
     result["detail"] = (proc.stdout + proc.stderr).strip()[-200:]
     return result
@@ -137,18 +141,23 @@ def main() -> int:
             row["model"] = model
             row["task"] = func
             rows.append(row)
-            print(f"  {model:<34} {func:<16} "
-                  f"{'PASS' if row['ok'] else 'FAIL':<5} {row['secs']:>6.1f}s "
-                  f"{row['words']:>5} words"
-                  f"{'  DEGENERATE' if row['degenerate'] else ''}", flush=True)
+            print(
+                f"  {model:<34} {func:<16} "
+                f"{'PASS' if row['ok'] else 'FAIL':<5} {row['secs']:>6.1f}s "
+                f"{row['words']:>5} words"
+                f"{'  DEGENERATE' if row['degenerate'] else ''}",
+                flush=True,
+            )
 
     print()
     for model in (args.a, args.b):
         mine = [r for r in rows if r["model"] == model]
         passed = sum(1 for r in mine if r["ok"])
         total = sum(r["secs"] for r in mine)
-        print(f"{model}: {passed}/{len(mine)} tasks passed, {total:.0f}s total"
-              f"{', looping' if any(r['degenerate'] for r in mine) else ''}")
+        print(
+            f"{model}: {passed}/{len(mine)} tasks passed, {total:.0f}s total"
+            f"{', looping' if any(r['degenerate'] for r in mine) else ''}"
+        )
     pair.stop()
     return 0
 

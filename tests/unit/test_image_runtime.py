@@ -24,16 +24,20 @@ from mlxshard.config import VENV_PY
 CHECKPOINT = Path.home() / "mlx-cluster" / "models" / "qwen-image-2.1-turbo-q4"
 
 
-def write_pack(path: Path, *, transformer: int = 700, encoder: int = 200,
-               vae: int = 100, nested: bool = True) -> Path:
+def write_pack(
+    path: Path, *, transformer: int = 700, encoder: int = 200, vae: int = 100, nested: bool = True
+) -> Path:
     """An mflux-save layout: model_index.json plus three component directories."""
     path.mkdir(parents=True, exist_ok=True)
-    (path / "model_index.json").write_text(json.dumps({
-        "_class_name": "QwenImage21Pipeline",
-        "transformer": ["diffusers", "QwenImage21Transformer2DModel"],
-    }))
-    for part, size in (("transformer", transformer),
-                       ("text_encoder", encoder), ("vae", vae)):
+    (path / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "QwenImage21Pipeline",
+                "transformer": ["diffusers", "QwenImage21Transformer2DModel"],
+            }
+        )
+    )
+    for part, size in (("transformer", transformer), ("text_encoder", encoder), ("vae", vae)):
         target = path / part if nested else path
         target.mkdir(parents=True, exist_ok=True)
         (target / f"{part}.safetensors").write_bytes(b"x" * size)
@@ -90,8 +94,14 @@ class TestGenerateArgv:
 
     @staticmethod
     def _argv(**overrides):
-        kwargs = {"prompt": "a red ceramic cup", "out": "/tmp/out.png",
-                  "width": 512, "height": 512, "steps": 8, "seed": 7}
+        kwargs = {
+            "prompt": "a red ceramic cup",
+            "out": "/tmp/out.png",
+            "width": 512,
+            "height": 512,
+            "steps": 8,
+            "seed": 7,
+        }
         kwargs.update(overrides)
         return image.generate_argv("/py", "/model", **kwargs)
 
@@ -106,13 +116,16 @@ class TestGenerateArgv:
         assert all(isinstance(arg, str) for arg in argv)
         assert json.loads(argv[3])["out"] == "/tmp/out.png"
 
-    @pytest.mark.parametrize("prompt", [
-        'she said "hi" and it\'s over',
-        "an em—dash, a tab\there, and a line\nbreak",
-        "日本語のプロンプト 🎨",
-        r"a back\slash and a C:\path",
-        '"""triple""" \\"""',
-    ])
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            'she said "hi" and it\'s over',
+            "an em—dash, a tab\there, and a line\nbreak",
+            "日本語のプロンプト 🎨",
+            r"a back\slash and a C:\path",
+            '"""triple""" \\"""',
+        ],
+    )
     def test_awkward_prompts_survive_the_round_trip(self, prompt):
         """Interpolating the prompt into the source raises SyntaxError for the
         first of these; the payload form handles every one."""
@@ -127,9 +140,13 @@ class TestGenerateArgv:
     def test_the_payload_carries_every_generation_parameter(self):
         payload = json.loads(self._argv(width=1024, height=768, steps=4, seed=42)[3])
         assert payload == {
-            "model_path": "/model", "prompt": "a red ceramic cup",
-            "out": "/tmp/out.png", "width": 1024, "height": 768,
-            "steps": 4, "seed": 42,
+            "model_path": "/model",
+            "prompt": "a red ceramic cup",
+            "out": "/tmp/out.png",
+            "width": 1024,
+            "height": 768,
+            "steps": 4,
+            "seed": 42,
         }
 
 
@@ -137,16 +154,19 @@ class TestDefaultOutput:
     """The seed in the filename is what makes `overwrite=True` safe."""
 
     def test_a_prompt_becomes_a_dashed_slug_with_the_seed(self, tmp_path):
-        assert image.default_output("A Red Ceramic Cup!", 42,
-                                    directory=tmp_path) == tmp_path / "a-red-ceramic-cup-42.png"
+        assert (
+            image.default_output("A Red Ceramic Cup!", 42, directory=tmp_path)
+            == tmp_path / "a-red-ceramic-cup-42.png"
+        )
 
     def test_runs_of_punctuation_collapse_to_one_dash(self, tmp_path):
-        assert image.default_output("cup --- of   tea", 1,
-                                    directory=tmp_path).name == "cup-of-tea-1.png"
+        assert (
+            image.default_output("cup --- of   tea", 1, directory=tmp_path).name
+            == "cup-of-tea-1.png"
+        )
 
     def test_a_punctuation_only_prompt_falls_back_to_image(self, tmp_path):
-        assert image.default_output("!!! ???", 5,
-                                    directory=tmp_path).name == "image-5.png"
+        assert image.default_output("!!! ???", 5, directory=tmp_path).name == "image-5.png"
 
     def test_an_empty_prompt_falls_back_to_image(self, tmp_path):
         assert image.default_output("", 5, directory=tmp_path).name == "image-5.png"
@@ -175,22 +195,28 @@ class TestGenerateSurfacesTheRealCause:
             assert kwargs["capture_output"] is True
             assert kwargs["text"] is True
             return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
         monkeypatch.setattr(image.subprocess, "run", fake_run)
 
     def test_a_good_run_returns_the_payload(self, monkeypatch):
-        payload = {"path": "/a.png", "width": 512, "height": 512,
-                   "seconds": 1.0, "peak_gib": 1.0}
-        self._stub(monkeypatch, returncode=0,
-                   stdout=proc.RESULT_PREFIX + json.dumps(payload) + "\n")
-        assert image.generate("/py", "/m", prompt="p", out="/a.png", width=512,
-                              height=512, steps=8, seed=1) == payload
+        payload = {"path": "/a.png", "width": 512, "height": 512, "seconds": 1.0, "peak_gib": 1.0}
+        self._stub(
+            monkeypatch, returncode=0, stdout=proc.RESULT_PREFIX + json.dumps(payload) + "\n"
+        )
+        assert (
+            image.generate(
+                "/py", "/m", prompt="p", out="/a.png", width=512, height=512, steps=8, seed=1
+            )
+            == payload
+        )
 
     def test_a_failed_run_raises_with_the_last_lines_of_stderr(self, monkeypatch):
         stderr = "\n".join(f"line {i}" for i in range(100))
         self._stub(monkeypatch, returncode=1, stderr=stderr)
         with pytest.raises(image.GenerationFailed) as excinfo:
-            image.generate("/py", "/m", prompt="p", out="/a.png", width=512,
-                           height=512, steps=8, seed=1)
+            image.generate(
+                "/py", "/m", prompt="p", out="/a.png", width=512, height=512, steps=8, seed=1
+            )
         assert excinfo.value.returncode == 1
         assert "line 99" in str(excinfo.value)
         assert "line 50" not in str(excinfo.value), "only the tail is kept"
@@ -198,17 +224,22 @@ class TestGenerateSurfacesTheRealCause:
     def test_a_turbo_schedule_assertion_is_reported_not_swallowed(self, monkeypatch):
         """The is_turbo assert is the guard against a silently wrong image; if it
         fires, the caller must see the assertion, not a bare exit code."""
-        self._stub(monkeypatch, returncode=1,
-                   stderr="AssertionError: refusing to run turbo weights on a base schedule")
+        self._stub(
+            monkeypatch,
+            returncode=1,
+            stderr="AssertionError: refusing to run turbo weights on a base schedule",
+        )
         with pytest.raises(image.GenerationFailed, match="refusing to run turbo"):
-            image.generate("/py", "/m", prompt="p", out="/a.png", width=512,
-                           height=512, steps=8, seed=1)
+            image.generate(
+                "/py", "/m", prompt="p", out="/a.png", width=512, height=512, steps=8, seed=1
+            )
 
     def test_exit_zero_without_a_result_line_is_still_a_failure(self, monkeypatch):
         self._stub(monkeypatch, returncode=0, stdout="done\n", stderr="")
         with pytest.raises(image.GenerationFailed, match="no MLXSHARD_RESULT line"):
-            image.generate("/py", "/m", prompt="p", out="/a.png", width=512,
-                           height=512, steps=8, seed=1)
+            image.generate(
+                "/py", "/m", prompt="p", out="/a.png", width=512, height=512, steps=8, seed=1
+            )
 
 
 class TestTheChildScriptIsWellFormed:
@@ -228,7 +259,7 @@ class TestTheChildScriptIsWellFormed:
         assert "overwrite=True" in image._CHILD
 
     def test_it_prints_the_result_to_stderr_free_stdout(self):
-        assert 'print(RESULT_PREFIX + json.dumps' in image._CHILD
+        assert "print(RESULT_PREFIX + json.dumps" in image._CHILD
         assert "sys.stderr" not in image._CHILD, "tqdm owns stderr; stdout carries the payload"
 
 
@@ -245,8 +276,14 @@ class TestTheRealRuntimeProducesAnImage:
     def test_a_512_generation_writes_a_512_png(self, tmp_path):
         out = tmp_path / "cup.png"
         result = image.generate(
-            VENV_PY, CHECKPOINT, prompt='a red ceramic cup, "studio" — lit',
-            out=out, width=512, height=512, steps=8, seed=7,
+            VENV_PY,
+            CHECKPOINT,
+            prompt='a red ceramic cup, "studio" — lit',
+            out=out,
+            width=512,
+            height=512,
+            steps=8,
+            seed=7,
         )
         assert result["path"] == str(out.resolve())
         assert (result["width"], result["height"]) == (512, 512)
@@ -265,7 +302,9 @@ def test_the_child_source_compiles_in_the_serving_interpreter(tmp_path):
     discovered 26 seconds into a load, as a traceback about a missing name."""
     completed = subprocess.run(
         [str(VENV_PY), "-c", "import sys; compile(sys.stdin.read(), '<c>', 'exec')"],
-        input=image._CHILD, capture_output=True, text=True,
+        input=image._CHILD,
+        capture_output=True,
+        text=True,
     )
     assert completed.returncode == 0, completed.stderr
 
@@ -273,9 +312,10 @@ def test_the_child_source_compiles_in_the_serving_interpreter(tmp_path):
 def test_the_tool_env_still_does_not_import_mflux():
     """The module-level import list is the reason `mlxshard --help` works in a
     tool env that has no mflux, no PIL and no mlx."""
-    code = ("import sys; import mlxshard.image; "
-            "bad = [m for m in ('mflux', 'mlx', 'PIL') if m in sys.modules]; "
-            "print(bad); sys.exit(1 if bad else 0)")
-    completed = subprocess.run([sys.executable, "-c", code],
-                               capture_output=True, text=True)
+    code = (
+        "import sys; import mlxshard.image; "
+        "bad = [m for m in ('mflux', 'mlx', 'PIL') if m in sys.modules]; "
+        "print(bad); sys.exit(1 if bad else 0)"
+    )
+    completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert completed.returncode == 0, completed.stdout + completed.stderr

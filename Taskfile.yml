@@ -112,19 +112,21 @@ tasks:
   # Config lives in pyproject.toml [tool.ruff].
 
   lint:
-    desc: Lint src/ and tests/ (ruff, pinned)
+    desc: Lint src/ and tests/ (ruff, pinned) and verify formatting
     cmds:
-      - 'uvx ruff@{{.RUFF_VERSION}} check src/ tests/'
+      - 'uvx ruff@{{.RUFF_VERSION}} check src/ tests/ scripts/'
+      - 'uvx ruff@{{.RUFF_VERSION}} format --check src/ tests/ scripts/'
 
   lint:fix:
     desc: Lint and autofix what is safe to fix
     cmds:
-      - 'uvx ruff@{{.RUFF_VERSION}} check src/ tests/ --fix'
+      - 'uvx ruff@{{.RUFF_VERSION}} check src/ tests/ scripts/ --fix'
+      - 'uvx ruff@{{.RUFF_VERSION}} format src/ tests/ scripts/'
 
   fmt:
     desc: Format with ruff
     cmds:
-      - 'uvx ruff@{{.RUFF_VERSION}} format src/ tests/'
+      - 'uvx ruff@{{.RUFF_VERSION}} format src/ tests/ scripts/'
 
   check:
     desc: Everything CI would run — lint, then tests

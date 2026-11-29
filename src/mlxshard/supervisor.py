@@ -27,6 +27,7 @@ Design constraints, each of which shaped the code:
 from __future__ import annotations
 
 import http.client
+import json
 import socket
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import control
 from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
 from .shell import Shell
 
@@ -45,6 +47,28 @@ CHUNK = 64 * 1024
 #: How long to wait for a cold server to answer /health before giving up. A cold
 #: load measured 5-18s here; the margin covers a large model on a busy machine.
 STARTUP_TIMEOUT = 300.0
+
+#: Worst-case wall clock for one lifecycle verb, derived from the waits it can
+#: sit behind — the budgets `agent._supervisor_verb` hands `agentclient.command`.
+#: A control caller that gives up sooner misdiagnoses a LIVE supervisor as down
+#: while a sharded start is still forming a ring.
+#:
+#: start: `_await_listener` (STARTUP_TIMEOUT) + `remote_detached(timeout=60)` +
+#:        `_await_health` (STARTUP_TIMEOUT).
+#: stop:  `pair.stop` -> `Shell.local` pkill (default 120) + `peer_kill`
+#:        (30) + `time.sleep(1)` + `terminate/wait(20)` + possible `kill/wait(10)`.
+START_BUDGET = 2 * STARTUP_TIMEOUT + 60.0
+STOP_BUDGET = 120.0 + 30.0 + 1.0 + 20.0 + 10.0
+
+#: How long one liveness probe may take before the pair is called hung.
+#:
+#: A healthy pair answers a one-token completion in well under a second (measured
+#: 0.55-0.83 s TTFT through omp). This is deliberately short: a hung pair is
+#: unservable for the whole timeout, and the probe runs on the idle loop, so the
+#: cost of a false "hung" is a needless restart of a pair that was merely slow.
+#: 10 s is ~12x the measured fast case and still well under any real agent turn,
+#: which the `in_flight` check already excludes.
+REPAIR_PROBE_TIMEOUT = 10.0
 
 
 @dataclass
@@ -86,9 +110,13 @@ class Idle:
 class Supervisor:
     """Owns the client-facing port; starts and evicts the model on demand."""
 
-    def __init__(self, cluster: Cluster = CLUSTER_DEFAULT, *,
-                 idle_seconds: float = 300.0,
-                 upstream_port: int | None = None) -> None:
+    def __init__(
+        self,
+        cluster: Cluster = CLUSTER_DEFAULT,
+        *,
+        idle_seconds: float = 300.0,
+        upstream_port: int | None = None,
+    ) -> None:
         self.cluster = cluster
         self.idle = Idle(idle_seconds)
         self.upstream = upstream_port or (cluster.api_port + 1)
@@ -146,10 +174,10 @@ class Supervisor:
             self._shell = shell
             log_path = SUPERVISED_LOG
 
-            argv = _supervised_argv(self.cluster, path, self.upstream,
-                                    mode=mode)
-            self._process = shell.spawn(argv, log_path=log_path,
-                                        env=_server_env(self.cluster, mode))
+            argv = _supervised_argv(self.cluster, path, self.upstream, mode=mode)
+            self._process = shell.spawn(
+                argv, log_path=log_path, env=_server_env(self.cluster, mode)
+            )
             self._starts += 1
 
         if mode == "shard":
@@ -159,20 +187,18 @@ class Supervisor:
             # ready, so ranking on /health alone would launch rank 1 too late.
             # The ring listener is the right signal — and it must never be
             # probed with a connect (see pair.start).
-            if not _await_listener(self.cluster.ring_port, deadline=time.time()
-                                   + STARTUP_TIMEOUT):
+            if not _await_listener(self.cluster.ring_port, deadline=time.time() + STARTUP_TIMEOUT):
                 self._kill()
                 raise RuntimeError(
                     f"rank 0 never listened on {self.cluster.ring_port}; "
-                    f"rank 1 was not launched — see {log_path}")
-            shell.remote_detached(rank1_command(self.cluster, path, mode=mode),
-                                  timeout=60)
+                    f"rank 1 was not launched — see {log_path}"
+                )
+            shell.remote_detached(rank1_command(self.cluster, path, mode=mode), timeout=60)
 
         if not _await_health(self.upstream, STARTUP_TIMEOUT, self._stopping):
             self._kill()
             raise RuntimeError(
-                f"model did not become healthy within {STARTUP_TIMEOUT:.0f}s; "
-                f"see {log_path}"
+                f"model did not become healthy within {STARTUP_TIMEOUT:.0f}s; see {log_path}"
             )
         return True
 
@@ -234,14 +260,38 @@ class Supervisor:
             self._repair_if_collapsed()
 
     def _repair_if_collapsed(self) -> None:
-        """Restart a live-but-unhealthy sharded pair. Never raises."""
+        """Restart a live-but-unusable sharded pair. Never raises.
+
+        Two failure shapes, and only the second is visible to `/health`:
+
+        * **Collapsed** — rank 0 down or unhealthy. `_healthy_once` is False.
+        * **Hung** — `/health` still answers 200 but no token can be produced,
+          because rank 1 died or froze inside the generation collective. Rank 0
+          is fine; it simply never returns. Measured on this pair: rank 1
+          SIGSTOPped leaves `/health` at 200 while every completion hangs 30 s
+          and returns nothing, and **nothing in the supervisor noticed** — the
+          old check asked only `/health`, saw 200, and left the pair wedged
+          until something else happened to restart it.
+
+        The liveness probe is a one-token completion, which is the only honest
+        question to ask a generation server. `expect_idle` is what makes it
+        conclusive: `in_flight` is already checked below, so a probe that times
+        out with no request in flight is hung, not queued.
+        """
         if not self.running() or self._mode != "shard":
             return
-        if _healthy_once(self.upstream):
+        # A request may be in flight and a probe would queue behind it. The idle
+        # bookkeeping already knows, so ask it once, here, and pass the answer
+        # down rather than probing and guessing.
+        with self.idle.lock:
+            busy = bool(self.idle.in_flight)
+        if busy:
             return
-        # A request may be in flight, which makes the probe fail for a healthy
-        # pair. The idle bookkeeping already knows.
-        if self.idle.in_flight:
+        from .pair import is_wedged
+
+        if _healthy_once(self.upstream) and not is_wedged(
+            self.cluster, probe_timeout=REPAIR_PROBE_TIMEOUT, expect_idle=True
+        ):
             return
         try:
             self._kill()
@@ -274,38 +324,49 @@ def _resident_path() -> str:
         return str(weights_dir(models[chosen].path or chosen))
 
     verified = [
-        m for m in models.values()
-        if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND
+        m for m in models.values() if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND
     ]
     if len(verified) == 1:
         return str(weights_dir(verified[0].path or verified[0].name))
     if not verified:
         raise RuntimeError("no verified model — run: mlxshard test <name>")
-    raise RuntimeError(
-        "several verified models and no default recorded — run: mlxshard use <name>"
-    )
+    raise RuntimeError("several verified models and no default recorded — run: mlxshard use <name>")
 
 
-def _supervised_argv(cluster: Cluster, model_path: str, port: int,
-                     *, mode: str = "single") -> list[str]:
+def _supervised_argv(
+    cluster: Cluster, model_path: str, port: int, *, mode: str = "single"
+) -> list[str]:
     """The server argv, re-pointed at the private port the supervisor forwards to.
 
     Built from `pair.rank0_command` so every serving decision — KV bits, prefill
-    step, cache cap, template args, model path — stays in one place. Only the port
-    differs.
+    step, cache cap, template args, model path — stays in one place. Only the
+    port differs... and the bind address, which is ALWAYS loopback here.
+
+    `--host` is pinned rather than inherited for a security reason: the argv it
+    is built from emits `config.API_HOST`, which an operator can export as
+    `0.0.0.0` for a non-supervised LAN launch. The supervisor only ever forwards
+    to `127.0.0.1:<port>` — it is the authenticated-in-nothing client port, not
+    the model — so a supervised upstream has no reason to be reachable off this
+    Mac. Without the pin, `MLX_API_HOST=0.0.0.0` left over from an old setup would
+    silently publish the unauthenticated `mlx_lm.server` on every interface.
+    A non-supervised `mlxshard use` still honours `MLX_API_HOST`; that is the
+    user's explicit choice and is documented in `config.API_HOST`.
 
     A packed LookAtMyQuant checkpoint is not `mlx_lm.server` at all: it decodes in
     its own interpreter, so `pair.start`'s dispatch is mirrored here. Without this
     the proxy started `mlx_lm.server` over `.npz` weights, which survives as a
-    hundred 503s with the real error buried in the supervised log.
+    hundred 503s with the real error buried in the supervised log. `serve_argv`
+    takes the port directly, but not the host, so both are rewritten below.
     """
     from . import packed
     from .pair import rank0_command
 
     if packed.is_packed(model_path):
-        return packed.serve_argv(cluster, model_path, port=port)
-    argv = list(rank0_command(cluster, model_path, mode=mode))
+        argv = packed.serve_argv(cluster, model_path, port=port)
+    else:
+        argv = list(rank0_command(cluster, model_path, mode=mode))
     argv[argv.index("--port") + 1] = str(port)
+    argv[argv.index("--host") + 1] = "127.0.0.1"
     return argv
 
 
@@ -324,9 +385,7 @@ def _resident_mode(path: str) -> str:
 def _healthy_once(port: int, timeout: float = 5.0) -> bool:
     """One health probe, for the repair check (not the startup wait)."""
     try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/health", timeout=timeout
-        ) as response:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as response:
             return response.status == 200
     except (urllib.error.URLError, OSError):
         return False
@@ -339,9 +398,7 @@ def _await_health(port: int, timeout: float, stop: threading.Event) -> bool:
         if stop.is_set():
             return False
         try:
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{port}/health", timeout=5
-            ) as response:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as response:
                 if response.status == 200:
                     return True
         except (urllib.error.URLError, OSError):
@@ -351,14 +408,25 @@ def _await_health(port: int, timeout: float, stop: threading.Event) -> bool:
 
 
 #: Hop-by-hop headers that must not be forwarded either way.
-HOP_HEADERS = frozenset({
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
-})
+HOP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+        "content-length",
+    }
+)
 
 
-def forward(method: str, path: str, headers: dict[str, str], body: bytes,
-            port: int, timeout: float = 3600.0) -> tuple[int, list[tuple[str, str]], bytes]:
+def forward(
+    method: str, path: str, headers: dict[str, str], body: bytes, port: int, timeout: float = 3600.0
+) -> tuple[int, list[tuple[str, str]], bytes]:
     """One request to the real server, read fully.
 
     Reading the response fully rather than streaming keeps this small and correct
@@ -372,8 +440,7 @@ def forward(method: str, path: str, headers: dict[str, str], body: bytes,
         response = connection.getresponse()
         payload = response.read()
         response_headers = [
-            (k, v) for k, v in response.getheaders()
-            if k.lower() not in HOP_HEADERS
+            (k, v) for k, v in response.getheaders() if k.lower() not in HOP_HEADERS
         ]
         return response.status, response_headers, payload
     finally:
@@ -386,6 +453,12 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     The body is read in full before the server is started, because the client has
     already sent it: a cold start would otherwise drop the first request after
     every idle period, which is precisely the request a user is waiting for.
+
+    The control path is checked FIRST, on the path alone, and returns — so no
+    `/control` request of any method falls through to the proxy branch and is
+    forwarded to the model; a non-POST answers 405. The control verb itself lives
+    in `control.py`, which keeps this file's seam at proxy-vs-control rather than
+    growing it with a second concern.
     """
     try:
         request = _read_request(conn)
@@ -394,6 +467,19 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     if request is None:
         return
     method, path, headers, body = request
+
+    if control.is_control_request(path):
+        try:
+            status, payload = control.answer(supervisor, method, headers, body)
+        except Exception as exc:  # noqa: BLE001 - a request must always get bytes
+            status, payload = 503, {"error": str(exc)}
+        _write_response(
+            conn,
+            status,
+            [("Content-Type", "application/json")],
+            json.dumps(payload).encode("utf-8"),
+        )
+        return
 
     supervisor.idle.begin()
     try:
@@ -452,11 +538,19 @@ def _read_request(conn: socket.socket):
     return method, path, headers, body[:length]
 
 
-def _write_response(conn: socket.socket, status: int,
-                    headers: list[tuple[str, str]], payload: bytes) -> None:
-    reason = {200: "OK", 400: "Bad Request", 404: "Not Found",
-              500: "Internal Server Error", 503: "Service Unavailable"}.get(
-                  status, "OK")
+def _write_response(
+    conn: socket.socket, status: int, headers: list[tuple[str, str]], payload: bytes
+) -> None:
+    reason = {
+        200: "OK",
+        400: "Bad Request",
+        401: "Unauthorized",
+        403: "Forbidden",
+        404: "Not Found",
+        405: "Method Not Allowed",
+        500: "Internal Server Error",
+        503: "Service Unavailable",
+    }.get(status, "OK")
     lines = [f"HTTP/1.1 {status} {reason}"]
     for key, value in headers:
         lines.append(f"{key}: {value}")
@@ -500,9 +594,7 @@ def serve_forever(supervisor: Supervisor, *, idle_seconds: float | None = None) 
                 continue
             except OSError:
                 break
-            threading.Thread(
-                target=handle_connection, args=(conn, supervisor), daemon=True
-            ).start()
+            threading.Thread(target=handle_connection, args=(conn, supervisor), daemon=True).start()
     except KeyboardInterrupt:
         pass
     finally:

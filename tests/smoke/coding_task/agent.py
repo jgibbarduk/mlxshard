@@ -1,4 +1,5 @@
 """A real tool-use loop: the model must read, edit and verify on its own."""
+
 import json
 import os
 import shutil
@@ -17,21 +18,38 @@ ROOT = Path(os.environ.get("CODING_TASK_DIR", "/tmp/mlx-coding-task"))
 VENV = sys.executable
 
 TOOLS = [
-    {"type": "function", "function": {
-        "name": "read_file",
-        "description": "Read a file in the project.",
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"}}, "required": ["path"]}}},
-    {"type": "function", "function": {
-        "name": "write_file",
-        "description": "Overwrite a file with new content.",
-        "parameters": {"type": "object", "properties": {
-            "path": {"type": "string"},
-            "content": {"type": "string"}}, "required": ["path", "content"]}}},
-    {"type": "function", "function": {
-        "name": "run_tests",
-        "description": "Run the project's pytest suite and return the output.",
-        "parameters": {"type": "object", "properties": {}}}},
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file in the project.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Overwrite a file with new content.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_tests",
+            "description": "Run the project's pytest suite and return the output.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 
@@ -42,8 +60,9 @@ def call(name: str, args: dict) -> str:
         (ROOT / args["path"]).write_text(args["content"])
         return f"wrote {args['path']}"
     if name == "run_tests":
-        out = subprocess.run([VENV, "-m", "pytest", "test_stats.py", "-q"],
-                             cwd=ROOT, capture_output=True, text=True)
+        out = subprocess.run(
+            [VENV, "-m", "pytest", "test_stats.py", "-q"], cwd=ROOT, capture_output=True, text=True
+        )
         return (out.stdout + out.stderr)[-4000:]
     return f"unknown tool {name}"
 
@@ -58,24 +77,32 @@ def prepare() -> None:
 
 def main() -> int:
     prepare()
-    messages = [{"role": "user", "content": (
-        "The pytest suite in this project has failures. Investigate with "
-        "run_tests, read stats.py, then write a corrected stats.py.\n"
-        "Known required behaviour:\n"
-        "- mean([]) must raise ValueError\n"
-        "- variance is the SAMPLE variance: divide by (n - 1), not n\n"
-        "- median of an even-length list is the average of the two middle values\n"
-        "Do not modify test_stats.py. Run run_tests after writing, confirm all "
-        "tests pass, then reply DONE.")}]
+    messages = [
+        {
+            "role": "user",
+            "content": (
+                "The pytest suite in this project has failures. Investigate with "
+                "run_tests, read stats.py, then write a corrected stats.py.\n"
+                "Known required behaviour:\n"
+                "- mean([]) must raise ValueError\n"
+                "- variance is the SAMPLE variance: divide by (n - 1), not n\n"
+                "- median of an even-length list is the average of the two middle values\n"
+                "Do not modify test_stats.py. Run run_tests after writing, confirm all "
+                "tests pass, then reply DONE."
+            ),
+        }
+    ]
 
     for turn in range(1, 9):
-        reply = api.chat(CLUSTER_DEFAULT, messages=messages, tools=TOOLS,
-                         max_tokens=2048, timeout=600)
+        reply = api.chat(
+            CLUSTER_DEFAULT, messages=messages, tools=TOOLS, max_tokens=2048, timeout=600
+        )
         if not reply.ok:
             print(f"[turn {turn}] request failed: {reply.error}")
             return 1
-        messages.append({"role": "assistant", "content": reply.text or "",
-                         "tool_calls": reply.tool_calls or []})
+        messages.append(
+            {"role": "assistant", "content": reply.text or "", "tool_calls": reply.tool_calls or []}
+        )
         if not reply.tool_calls:
             print(f"[turn {turn}] FINAL: {reply.text.strip()[:300]}")
             break
@@ -87,9 +114,17 @@ def main() -> int:
             except json.JSONDecodeError:
                 args = {}
             result = call(name, args)
-            print(f"[turn {turn}] {name}({', '.join(args)[:40]}) -> {result.splitlines()[0][:70] if result.strip() else '(empty)'}")
-            messages.append({"role": "tool", "tool_call_id": call_spec.get("id", ""),
-                             "name": name, "content": result})
+            print(
+                f"[turn {turn}] {name}({', '.join(args)[:40]}) -> {result.splitlines()[0][:70] if result.strip() else '(empty)'}"
+            )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call_spec.get("id", ""),
+                    "name": name,
+                    "content": result,
+                }
+            )
     return 0
 
 

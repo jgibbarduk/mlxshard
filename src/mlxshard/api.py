@@ -45,9 +45,14 @@ def _post(cluster: Cluster, path: str, body: dict, timeout: float) -> dict:
         return json.loads(response.read())
 
 
-def chat(cluster: Cluster = CLUSTER_DEFAULT, *, messages: list[dict],
-         max_tokens: int = 64, tools: list[dict] | None = None,
-         timeout: float = 300.0) -> Reply:
+def chat(
+    cluster: Cluster = CLUSTER_DEFAULT,
+    *,
+    messages: list[dict],
+    max_tokens: int = 64,
+    tools: list[dict] | None = None,
+    timeout: float = 300.0,
+) -> Reply:
     """One non-streaming completion. Never raises; failures return `ok=False`."""
     body: dict = {
         "model": DEFAULT_MODEL_ID,
@@ -63,16 +68,15 @@ def chat(cluster: Cluster = CLUSTER_DEFAULT, *, messages: list[dict],
         payload = _post(cluster, "/v1/chat/completions", body, timeout)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:400]
-        return Reply(False, error=f"HTTP {exc.code}: {detail}",
-                     seconds=time.time() - started)
+        return Reply(False, error=f"HTTP {exc.code}: {detail}", seconds=time.time() - started)
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return Reply(False, error=f"{type(exc).__name__}: {exc}",
-                     seconds=time.time() - started)
+        return Reply(False, error=f"{type(exc).__name__}: {exc}", seconds=time.time() - started)
 
     choices = payload.get("choices") or []
     if not choices:
-        return Reply(False, error=f"no choices: {json.dumps(payload)[:300]}",
-                     seconds=time.time() - started)
+        return Reply(
+            False, error=f"no choices: {json.dumps(payload)[:300]}", seconds=time.time() - started
+        )
     choice = choices[0]
     message = choice.get("message") or {}
     content = (message.get("content") or "").strip()
@@ -94,9 +98,7 @@ def chat(cluster: Cluster = CLUSTER_DEFAULT, *, messages: list[dict],
 def healthy(cluster: Cluster = CLUSTER_DEFAULT, *, timeout: float = 2.0) -> bool:
     """Is rank 0 answering HTTP? Not a readiness signal; see module docstring."""
     try:
-        with urllib.request.urlopen(
-            f"{cluster.api_base}/health", timeout=timeout
-        ) as response:
+        with urllib.request.urlopen(f"{cluster.api_base}/health", timeout=timeout) as response:
             return response.status == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False

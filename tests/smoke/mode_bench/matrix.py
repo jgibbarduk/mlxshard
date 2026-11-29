@@ -52,7 +52,11 @@ MODELS_DIR = Path.home() / "mlx-cluster" / "models"
 #: agent request arrived mid-run, the client disconnected inside a generation
 #: collective, and the server wedged while still answering /health -- the next
 #: ladder step then hung forever and the remaining rows measured nothing.
-BENCH_PORT = int(os.environ.get("MLX_BENCH_PORT", "8422"))
+#:
+#: 8423, not 8422: 8420 is the client port, 8421 the model upstream the
+#: supervisor supervises, and 8422 the node agent. A bench server on any of
+#: those collides with an installed service the same way AGENT_PORT once did.
+BENCH_PORT = int(os.environ.get("MLX_BENCH_PORT", "8423"))
 API = f"http://127.0.0.1:{BENCH_PORT}"
 SERVED_ID = "default_model"
 
@@ -73,7 +77,7 @@ class ModelFacts:
     name: str
     path: Path
     arch: str
-    kind: str          # "MoE" or "dense"
+    kind: str  # "MoE" or "dense"
     layers: int
     gib: float
 
@@ -94,7 +98,7 @@ class Sample:
 class ModelResult:
     facts: ModelFacts
     samples: dict[str, list[Sample]] = field(default_factory=dict)  # mode -> samples
-    failed: dict[str, str] = field(default_factory=dict)            # mode -> reason
+    failed: dict[str, str] = field(default_factory=dict)  # mode -> reason
 
 
 def sh(*cmd, **kw):
@@ -114,10 +118,14 @@ def model_facts(name: str) -> ModelFacts | None:
     # nests every fact the table needs one level down.
     text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
     arch = text.get("model_type") or config.get("model_type", "?")
-    layers = (config.get("num_hidden_layers") or config.get("n_layers")
-              or text.get("num_hidden_layers") or text.get("n_layers") or 0)
-    moe_keys = ("num_experts", "n_routed_experts", "num_local_experts",
-                "moe_intermediate_size")
+    layers = (
+        config.get("num_hidden_layers")
+        or config.get("n_layers")
+        or text.get("num_hidden_layers")
+        or text.get("n_layers")
+        or 0
+    )
+    moe_keys = ("num_experts", "n_routed_experts", "num_local_experts", "moe_intermediate_size")
     kind = "MoE" if any(k in config or k in text for k in moe_keys) else "dense"
 
     # Packed LookAtMyQuant checkpoints keep nothing in *.safetensors but the
@@ -148,7 +156,10 @@ def serve(name: str, mode: str) -> str:
     env = {**os.environ, "MLX_API_PORT": str(BENCH_PORT)}
     proc = subprocess.Popen(
         [sys.executable, "-m", "mlxshard.cli", "serve", name, "--mode", mode],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        cwd=str(ROOT),
         env=env,
     )
     deadline = time.time() + 240
@@ -165,12 +176,17 @@ def serve(name: str, mode: str) -> str:
 
 
 def post(messages: list[dict], max_tokens: int, timeout: float = 1800) -> dict:
-    body = json.dumps({
-        "model": SERVED_ID, "messages": messages,
-        "max_tokens": max_tokens, "temperature": 0,
-    }).encode()
+    body = json.dumps(
+        {
+            "model": SERVED_ID,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+        }
+    ).encode()
     req = urllib.request.Request(
-        API + "/v1/chat/completions", data=body,
+        API + "/v1/chat/completions",
+        data=body,
         headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -215,20 +231,25 @@ def measure(mode: str) -> list[Sample]:
         # ~12 s on this pair; 300 s is two orders of margin over that and still
         # short enough that a wedge is reported rather than waited out.
         t0 = time.time()
-        d = post_checked([{"role": "user", "content": prefill_prompt(target)}], 1,
-                         timeout=300)
+        d = post_checked([{"role": "user", "content": prefill_prompt(target)}], 1, timeout=300)
         prefill_s = time.time() - t0
         ctx = (d.get("usage") or {}).get("prompt_tokens", 0)
         # Decode: short prompt, fixed output. 64 tokens at the slowest measured
         # rate (~20 tok/s) is ~3 s.
         t1 = time.time()
-        d2 = post_checked([{"role": "user", "content": f"[{nonce()}] {DECODE_PROMPT}"}],
-                          DECODE_TOKENS, timeout=300)
+        d2 = post_checked(
+            [{"role": "user", "content": f"[{nonce()}] {DECODE_PROMPT}"}],
+            DECODE_TOKENS,
+            timeout=300,
+        )
         decode_s = time.time() - t1
         got = (d2.get("usage") or {}).get("completion_tokens", 0)
         samples.append(Sample(ctx, prefill_s, decode_s, got))
-        print(f"    ctx={ctx:>6}  prefill {prefill_s:6.2f}s  "
-              f"decode {got / decode_s if decode_s else 0:5.1f} tok/s", flush=True)
+        print(
+            f"    ctx={ctx:>6}  prefill {prefill_s:6.2f}s  "
+            f"decode {got / decode_s if decode_s else 0:5.1f} tok/s",
+            flush=True,
+        )
     return samples
 
 
@@ -238,7 +259,8 @@ def run(args) -> int:
     from mlxshard.registry import _is_drafter
 
     names = args.models or sorted(
-        d.name for d in MODELS_DIR.iterdir()
+        d.name
+        for d in MODELS_DIR.iterdir()
         if d.is_dir() and any(d.glob("*.safetensors")) and not _is_drafter(d)
     )
     results: list[ModelResult] = []
@@ -248,8 +270,11 @@ def run(args) -> int:
         if facts is None:
             print(f"!! {name}: no config.json, skipping", flush=True)
             continue
-        print(f"\n=== {name}  [{facts.kind}, {facts.arch}, "
-              f"{facts.layers} layers, {facts.gib:.1f} GiB]", flush=True)
+        print(
+            f"\n=== {name}  [{facts.kind}, {facts.arch}, "
+            f"{facts.layers} layers, {facts.gib:.1f} GiB]",
+            flush=True,
+        )
         result = ModelResult(facts)
         # A packed checkpoint has no shard() at all; running the shard column
         # would only record a refusal as if it were a failed measurement.
@@ -278,12 +303,15 @@ def run(args) -> int:
                             raise
                         # Partial evidence from a broken pass is not comparable to
                         # a full pass, so say so rather than blending it in.
-                        print(f"    repeat {attempt + 1}/{args.repeat} failed after "
-                              f"{len(samples)} samples: {type(exc).__name__}: {exc}",
-                              flush=True)
+                        print(
+                            f"    repeat {attempt + 1}/{args.repeat} failed after "
+                            f"{len(samples)} samples: {type(exc).__name__}: {exc}",
+                            flush=True,
+                        )
                         result.failed[mode] = (
                             f"partial: repeat {attempt + 1} of {args.repeat} — "
-                            f"{type(exc).__name__}: {exc}")
+                            f"{type(exc).__name__}: {exc}"
+                        )
                         break
                 result.samples[mode] = samples
             except Exception as exc:
@@ -294,7 +322,6 @@ def run(args) -> int:
     stop_all()
     report(results, args)
     return 0
-
 
 
 def _record_history(results: list[ModelResult], args) -> int:
@@ -315,13 +342,21 @@ def _record_history(results: list[ModelResult], args) -> int:
             for s in samples:
                 by_ctx.setdefault(round(s.ctx / 100) * 100, []).append(s)
             for ctx, group in sorted(by_ctx.items()):
-                bench_history.record(args.history, {
-                    "model": f.name, "arch": f.arch, "kind": f.kind,
-                    "layers": f.layers, "gib": f.gib, "mode": mode, "ctx": ctx,
-                    "prefill_s": _stats.median([g.prefill_s for g in group]),
-                    "decode_tps": _stats.median([g.decode_tps for g in group]),
-                    "repeat": args.repeat,
-                })
+                bench_history.record(
+                    args.history,
+                    {
+                        "model": f.name,
+                        "arch": f.arch,
+                        "kind": f.kind,
+                        "layers": f.layers,
+                        "gib": f.gib,
+                        "mode": mode,
+                        "ctx": ctx,
+                        "prefill_s": _stats.median([g.prefill_s for g in group]),
+                        "decode_tps": _stats.median([g.decode_tps for g in group]),
+                        "repeat": args.repeat,
+                    },
+                )
                 written += 1
     return written
 
@@ -341,20 +376,42 @@ def report(results: list[ModelResult], args) -> None:
                 # Bucket by rounded context so the two modes line up.
                 by_ctx.setdefault(round(s.ctx / 100) * 100, {}).setdefault(mode, []).append(s)
 
-        print(f"  {'ctx':>6} {'s prefill':>10} {'h prefill':>10} {'ratio':>7} "
-              f"{'s decode':>9} {'h decode':>9} {'ratio':>7}")
+        print(
+            f"  {'ctx':>6} {'s prefill':>10} {'h prefill':>10} {'ratio':>7} "
+            f"{'s decode':>9} {'h decode':>9} {'ratio':>7}"
+        )
         for ctx in sorted(by_ctx):
             row = by_ctx[ctx]
-            sp = statistics.median([s.prefill_s for s in row.get("single", [])]) if row.get("single") else None
-            hp = statistics.median([s.prefill_s for s in row.get("shard", [])]) if row.get("shard") else None
-            sd = statistics.median([s.decode_tps for s in row.get("single", [])]) if row.get("single") else None
-            hd = statistics.median([s.decode_tps for s in row.get("shard", [])]) if row.get("shard") else None
+            sp = (
+                statistics.median([s.prefill_s for s in row.get("single", [])])
+                if row.get("single")
+                else None
+            )
+            hp = (
+                statistics.median([s.prefill_s for s in row.get("shard", [])])
+                if row.get("shard")
+                else None
+            )
+            sd = (
+                statistics.median([s.decode_tps for s in row.get("single", [])])
+                if row.get("single")
+                else None
+            )
+            hd = (
+                statistics.median([s.decode_tps for s in row.get("shard", [])])
+                if row.get("shard")
+                else None
+            )
+
             def fmt(v, unit=""):
                 return f"{v:.2f}{unit}" if v is not None else "—"
+
             pr = f"{sp / hp:.2f}x" if sp and hp else "—"
             dr = f"{hd / sd:.2f}x" if sd and hd else "—"
-            print(f"  {ctx:>6} {fmt(sp, 's'):>10} {fmt(hp, 's'):>10} {pr:>7} "
-                  f"{fmt(sd):>9} {fmt(hd):>9} {dr:>7}")
+            print(
+                f"  {ctx:>6} {fmt(sp, 's'):>10} {fmt(hp, 's'):>10} {pr:>7} "
+                f"{fmt(sd):>9} {fmt(hd):>9} {dr:>7}"
+            )
         for mode, why in r.failed.items():
             if mode not in r.samples:
                 print(f"  {mode}: cannot serve — {why}")
@@ -363,9 +420,13 @@ def report(results: list[ModelResult], args) -> None:
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
-        lines = ["# Benchmark: every model, both modes, by context", "",
-                 f"Generated {time.strftime('%Y-%m-%d %H:%M')} with "
-                 f"`task bench:matrix --repeat {args.repeat}`", ""]
+        lines = [
+            "# Benchmark: every model, both modes, by context",
+            "",
+            f"Generated {time.strftime('%Y-%m-%d %H:%M')} with "
+            f"`task bench:matrix --repeat {args.repeat}`",
+            "",
+        ]
         for r in results:
             f = r.facts
             lines.append(f"## {f.name}")
@@ -376,7 +437,9 @@ def report(results: list[ModelResult], args) -> None:
                     lines.append(f"- {mode}: cannot serve — {why}")
                 lines.append("")
                 continue
-            lines.append("| ctx | single prefill | shard prefill | ratio | single decode | shard decode | ratio |")
+            lines.append(
+                "| ctx | single prefill | shard prefill | ratio | single decode | shard decode | ratio |"
+            )
             lines.append("|---|---|---|---|---|---|---|")
             by_ctx: dict[int, dict[str, list[Sample]]] = {}
             for mode, samples in r.samples.items():
@@ -384,19 +447,23 @@ def report(results: list[ModelResult], args) -> None:
                     by_ctx.setdefault(round(s.ctx / 100) * 100, {}).setdefault(mode, []).append(s)
             for ctx in sorted(by_ctx):
                 row = by_ctx[ctx]
+
                 # `row` is bound as a default, not closed over: a closure over
                 # the loop variable sees the LAST iteration's row for every
                 # context (ruff B023).
                 def med(mode, attr, _row=row):
                     vals = [getattr(s, attr) for s in _row.get(mode, [])]
                     return statistics.median(vals) if vals else None
+
                 sp, hp = med("single", "prefill_s"), med("shard", "prefill_s")
                 sd, hd = med("single", "decode_tps"), med("shard", "decode_tps")
                 fmt = lambda v, u="": f"{v:.2f}{u}" if v is not None else "—"
-                pr = f"{sp/hp:.2f}x" if sp and hp else "—"
-                dr = f"{hd/sd:.2f}x" if sd and hd else "—"
-                lines.append(f"| {ctx} | {fmt(sp,'s')} | {fmt(hp,'s')} | {pr} | "
-                             f"{fmt(sd)} | {fmt(hd)} | {dr} |")
+                pr = f"{sp / hp:.2f}x" if sp and hp else "—"
+                dr = f"{hd / sd:.2f}x" if sd and hd else "—"
+                lines.append(
+                    f"| {ctx} | {fmt(sp, 's')} | {fmt(hp, 's')} | {pr} | "
+                    f"{fmt(sd)} | {fmt(hd)} | {dr} |"
+                )
             lines.append("")
         args.report.write_text("\n".join(lines) + "\n")
         print(f"\nreport: {args.report}")
@@ -410,14 +477,19 @@ def report(results: list[ModelResult], args) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--models", nargs="*", help="model names; default every cached model")
-    p.add_argument("--mode", choices=("single", "shard"), default=None,
-                   help="restrict to one mode")
+    p.add_argument("--mode", choices=("single", "shard"), default=None, help="restrict to one mode")
     p.add_argument("--repeat", type=int, default=2, help="passes over the ladder")
-    p.add_argument("--report", type=Path, default=ROOT / "docs" / "benchmarks"
-                   / f"matrix-{time.strftime('%Y-%m-%d')}.md")
-    p.add_argument("--history", type=Path,
-                   default=ROOT / "docs" / "benchmarks" / "history.db",
-                   help="SQLite file to append measurements to")
+    p.add_argument(
+        "--report",
+        type=Path,
+        default=ROOT / "docs" / "benchmarks" / f"matrix-{time.strftime('%Y-%m-%d')}.md",
+    )
+    p.add_argument(
+        "--history",
+        type=Path,
+        default=ROOT / "docs" / "benchmarks" / "history.db",
+        help="SQLite file to append measurements to",
+    )
     return run(p.parse_args())
 
 

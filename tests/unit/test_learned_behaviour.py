@@ -57,7 +57,8 @@ class TestGateShortCircuit:
     def test_a_failed_load_never_reaches_generation(self, monkeypatch):
         monkeypatch.setattr(model_ops, "_gate_memory", lambda *a, **k: True)
         monkeypatch.setattr(
-            model_ops.pair, "start",
+            model_ops.pair,
+            "start",
             lambda *a, **k: pair.StartResult(ok=False, detail="rank 1 never joined"),
         )
 
@@ -118,8 +119,9 @@ def test_generate_gate_allows_for_a_think_block(monkeypatch):
         return api.Reply(ok=True, completed=True, text="OK")
 
     monkeypatch.setattr(model_ops, "_gate_memory", lambda *a, **k: True)
-    monkeypatch.setattr(model_ops.pair, "start",
-                        lambda *a, **k: pair.StartResult(ok=True, detail=""))
+    monkeypatch.setattr(
+        model_ops.pair, "start", lambda *a, **k: pair.StartResult(ok=True, detail="")
+    )
     monkeypatch.setattr(model_ops.api, "chat", fake_chat)
     monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
     monkeypatch.setattr(model_ops, "_gate_context", lambda cluster, name: True)
@@ -166,8 +168,10 @@ class TestOmpEntry:
 
     def test_entry_uses_default_model_id_only(self, monkeypatch, tmp_path):
         target = tmp_path / "models.yml"
-        target.write_text("providers:\n    other:\n        baseUrl: http://x\n    "
-                          "mlx-shard:\n        baseUrl: http://old\n")
+        target.write_text(
+            "providers:\n    other:\n        baseUrl: http://x\n    "
+            "mlx-shard:\n        baseUrl: http://old\n"
+        )
         monkeypatch.setattr(omp, "OMP_MODELS", target)
         monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
 
@@ -190,9 +194,7 @@ class TestOmpEntry:
         omp.write_omp_entry(ModelEntry(name="m"))
         assert "name: m (this Mac)" in target.read_text()
 
-    def test_missing_provider_block_is_reported_not_silently_appended(
-        self, monkeypatch, tmp_path
-    ):
+    def test_missing_provider_block_is_reported_not_silently_appended(self, monkeypatch, tmp_path):
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    other:\n        baseUrl: http://x\n")
         monkeypatch.setattr(omp, "OMP_MODELS", target)
@@ -235,16 +237,23 @@ class TestSwapPressure:
 
     def test_parses_used_over_total(self, monkeypatch):
         monkeypatch.setattr(
-            pair.subprocess, "run",
-            lambda *a, **k: type("R", (), {
-                "stdout": "vm.swapusage: total = 15360.00M  used = 14310.56M  "
-                          "free = 1049.44M  (encrypted)"})(),
+            pair.subprocess,
+            "run",
+            lambda *a, **k: type(
+                "R",
+                (),
+                {
+                    "stdout": "vm.swapusage: total = 15360.00M  used = 14310.56M  "
+                    "free = 1049.44M  (encrypted)"
+                },
+            )(),
         )
         assert pair.swap_used_fraction() == pytest.approx(0.9316, abs=0.001)
 
     def test_unmeasurable_swap_is_zero_not_a_false_alarm(self, monkeypatch):
         monkeypatch.setattr(
-            pair.subprocess, "run",
+            pair.subprocess,
+            "run",
             lambda *a, **k: type("R", (), {"stdout": ""})(),
         )
         assert pair.swap_used_fraction() == 0.0
@@ -267,18 +276,21 @@ class TestSwapPressure:
 
         model = tmp_path / "m"
         model.mkdir()
-        shell = type("S", (), {
-            "local": lambda self, *a: type("P", (), {"returncode": 1, "stdout": ""})(),
-            "peer": lambda self, *a: type("P", (), {"returncode": 1, "stdout": ""})(),
-            "peer_kill": lambda self: None,
-            "spawn": stop_here,
-        })()
+        shell = type(
+            "S",
+            (),
+            {
+                "local": lambda self, *a: type("P", (), {"returncode": 1, "stdout": ""})(),
+                "peer": lambda self, *a: type("P", (), {"returncode": 1, "stdout": ""})(),
+                "peer_kill": lambda self: None,
+                "spawn": stop_here,
+            },
+        )()
 
         with pytest.raises(Abort):
             pair.start(Cluster(), str(model), shell=shell)
 
         assert any("swap" in message for message in logged), logged
-
 
 
 # --------------------------------------------------------------------------
@@ -437,10 +449,14 @@ def _unsharded_model_type() -> str:
 
     from mlxshard.config import VENV_PY
 
-    out = subprocess.run([str(VENV_PY), "-c", _FIND_UNSHARDED],
-                         capture_output=True, text=True, timeout=300, check=False)
+    out = subprocess.run(
+        [str(VENV_PY), "-c", _FIND_UNSHARDED],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
     return out.stdout.strip().splitlines()[0] if out.stdout.strip() else ""
-
 
 
 class TestShardCapability:
@@ -480,9 +496,7 @@ class TestShardCapability:
         # and the text check this replaced reported such models as unshardable.
         unsupported = _unsharded_model_type()
         assert unsupported, "no known-unshardable module to test against"
-        (model / "config.json").write_text(
-            json.dumps({"model_type": unsupported})
-        )
+        (model / "config.json").write_text(json.dumps({"model_type": unsupported}))
 
         ok, reason = model_ops.supports_sharding(str(model))
         assert ok is False
@@ -514,9 +528,7 @@ class TestShardCapability:
         assert ok is False
         assert "config" in reason
 
-    def test_start_refuses_a_doomed_shard_before_launching_ranks(
-        self, monkeypatch, tmp_path
-    ):
+    def test_start_refuses_a_doomed_shard_before_launching_ranks(self, monkeypatch, tmp_path):
         """The refusal must happen before any process starts.
 
         qwen3_moe became shardable in 0.32.2, so this uses an architecture that is
@@ -534,8 +546,12 @@ class TestShardCapability:
         monkeypatch.setattr(pair, "spawn", boom, raising=False)
         monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
 
-        result = pair.start(Cluster(peer="peer@example.test"), str(model), mode="shard",
-                            shell=_RefusingShell())
+        result = pair.start(
+            Cluster(peer_override="peer@example.test"),
+            str(model),
+            mode="shard",
+            shell=_RefusingShell(),
+        )
         assert result.ok is False
         assert "cannot shard" in result.detail
 
@@ -551,22 +567,25 @@ def test_a_failed_shard_probe_does_not_erase_serving_gates(monkeypatch, tmp_path
 
     serving = ModelEntry(
         name="m",
-        gates={"load": "pass", "generate": "pass", "tools": "pass",
-               "context": "pass", "memory": "pass"},
+        gates={
+            "load": "pass",
+            "generate": "pass",
+            "tools": "pass",
+            "context": "pass",
+            "memory": "pass",
+        },
     )
     saved: dict = {}
 
     monkeypatch.setattr(cli, "with_disk", lambda: {"m": serving})
-    monkeypatch.setattr(cli, "save_registry",
-                        lambda models, **kwargs: saved.update(models))
+    monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: saved.update(models))
     # `cmd_test` now resolves through `_registry_including_disk`, which also
     # persisting newly-found disk models is by design. Stub it so this test is
     # about the gate contract, not about what happens to be in ~/mlx-cluster.
     monkeypatch.setattr(cli, "with_disk", lambda: {"m": serving})
     from mlxshard import models as model_ops
 
-    monkeypatch.setattr(model_ops, "test_model",
-                        lambda *a, **k: {"memory": True, "load": False})
+    monkeypatch.setattr(model_ops, "test_model", lambda *a, **k: {"memory": True, "load": False})
 
     code = cli.cmd_test("m", mode="shard")
 
@@ -574,8 +593,9 @@ def test_a_failed_shard_probe_does_not_erase_serving_gates(monkeypatch, tmp_path
     # The contract: a failed FORCED probe must not record gates. Asserting on
     # what was written to `m` specifically, not on the whole registry being
     # untouched -- discovery legitimately adds other entries.
-    assert not (saved.get("m") and saved["m"].gates), \
+    assert not (saved.get("m") and saved["m"].gates), (
         "a failed probe must not be written to the registry"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -608,14 +628,29 @@ class TestKvQuantization:
         import subprocess
 
         out = subprocess.run(
-            [str(pair.CLUSTER_DEFAULT.venv_py) if hasattr(pair, "CLUSTER_DEFAULT")
-             else sys.executable, "-m", "mlx_lm.server", "--help"],
-            capture_output=True, text=True, timeout=120, check=False,
+            [
+                str(pair.CLUSTER_DEFAULT.venv_py)
+                if hasattr(pair, "CLUSTER_DEFAULT")
+                else sys.executable,
+                "-m",
+                "mlx_lm.server",
+                "--help",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
         )
         help_text = out.stdout + out.stderr
-        for flag in ("--kv-bits", "--quantized-kv-start", "--prefill-step-size",
-                     "--prompt-cache-bytes"):
-            assert flag in help_text, f"{flag} missing from mlx_lm.server --help: {help_text[-300:]}"
+        for flag in (
+            "--kv-bits",
+            "--quantized-kv-start",
+            "--prefill-step-size",
+            "--prompt-cache-bytes",
+        ):
+            assert flag in help_text, (
+                f"{flag} missing from mlx_lm.server --help: {help_text[-300:]}"
+            )
 
 
 def test_the_server_is_launched_with_kv_quantization():
@@ -646,9 +681,7 @@ def test_the_process_pattern_matches_both_launch_modules():
     from mlxshard.config import SERVER_PATTERN
 
     pattern = re.compile(SERVER_PATTERN)
-    assert pattern.search(
-        "/venv/bin/python -m mlxshard.server_shim --model /models/x"
-    )
+    assert pattern.search("/venv/bin/python -m mlxshard.server_shim --model /models/x")
     assert pattern.search("/venv/bin/python -m mlx_lm.server --model /models/x")
     # and must not match this test runner or an editor buffer mentioning it
     assert not pattern.search("/venv/bin/python -m pytest tests/unit")
@@ -684,8 +717,9 @@ def test_a_plausible_but_incomplete_repair_scores_zero(tmp_path):
     An answer-counting grader would have called that a success. Grading writes the
     reply back and runs the real tests, so it does not.
     """
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]
-                            / "tests" / "smoke" / "long_context"))
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parents[2] / "tests" / "smoke" / "long_context")
+    )
     import plant_bugs
     from generate import build
 
@@ -729,16 +763,17 @@ def test_rm_handles_symlinked_weights_and_reports_real_bytes(tmp_path, monkeypat
     link.symlink_to(real)
 
     monkeypatch.setattr(cli, "model_dir", lambda name: link)
-    monkeypatch.setattr(cli, "load_registry",
-                        lambda: {"m": ModelEntry(name="m")})
+    monkeypatch.setattr(cli, "load_registry", lambda: {"m": ModelEntry(name="m")})
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
     monkeypatch.setattr(cli.Shell, "peer_running", lambda self, *a, **k: False)
     monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: False)
     # A real Shell.remote returns a completed result; returning None made the
     # peer-delete check crash instead of being exercised.
     monkeypatch.setattr(
-        cli.Shell, "remote",
-        lambda self, *a, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+        cli.Shell,
+        "remote",
+        lambda self, *a, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+    )
 
     assert cli.cmd_rm("m") == 0
     assert not real.exists(), "the real bytes must be gone, not just the link"
@@ -835,9 +870,7 @@ def test_mla_models_get_an_fp16_cache():
     # passed the context gate; the architecture is identical, so this assertion
     # is about `glm4_moe_lite`, not about which quantization is on disk.
     assert pair.kv_bits_for(str(model_dir("GLM-4.7-Flash-MLX-4bit"))) == 0
-    assert pair.kv_bits_for(
-        str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
-    ) == pair.KV_BITS
+    assert pair.kv_bits_for(str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))) == pair.KV_BITS
 
 
 def test_an_unreadable_config_keeps_the_default_rather_than_disabling(tmp_path):
@@ -930,12 +963,13 @@ class TestIdleEviction:
         assert idle.should_evict() is True
 
 
-def test_supervised_argv_only_moves_the_port():
+def test_supervised_argv_only_moves_the_port_and_pins_the_host():
     """Every serving decision must stay in pair.rank0_command.
 
     The supervisor re-points the server at a private port; if it also rewrote KV
     bits or prefill steps, the two would drift and `mlx doctor` would report one
-    thing while the model ran with another.
+    thing while the model ran with another. `--host` is the one other rewrite,
+    and it is a security invariant (see the next test), not a serving choice.
     """
     from mlxshard import pair
     from mlxshard.config import API_PORT, Cluster, model_dir
@@ -946,8 +980,61 @@ def test_supervised_argv_only_moves_the_port():
     moved = _supervised_argv(Cluster(), path, 9999)
 
     assert moved != original
-    other = [(k, v) for k, v in zip(original, moved) if k != v]
-    assert other == [(str(API_PORT), "9999")], other
+    other = [(i, orig, new) for i, (orig, new) in enumerate(zip(original, moved)) if orig != new]
+    # The port moves to the private upstream, and --host is pinned loopback. With
+    # API_HOST at its default these collide on 127.0.0.1 and only the port differs.
+    assert [(orig, new) for _, orig, new in other] == [(str(API_PORT), "9999")], other
+    assert moved[moved.index("--host") + 1] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("mode", ["single", "shard"])
+def test_the_supervised_server_never_inherits_a_lan_bind(monkeypatch, mode):
+    """MLX_API_HOST governs an UNSERVED launch; the supervisor must not inherit it.
+
+    An operator who exported `MLX_API_HOST=0.0.0.0` for the old LAN setup and
+    then installs autostart would otherwise publish the UNAUTHENTICATED model
+    server (prompts and completions) on every interface at the upstream port.
+    The supervisor forwards only to 127.0.0.1, so nothing it starts needs a
+    wider bind. This is the assertion the port test could not make.
+
+    The argv SOURCES are pinned to 0.0.0.0 here rather than by reloading `config`
+    (which would leave the module repointed for every later test): `API_HOST` is
+    a module-level constant in `pair` and `packed`, so both are patched where
+    they are read.
+    """
+    from mlxshard import config, packed, pair, supervisor
+    from mlxshard.config import Cluster, model_dir
+
+    path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+    monkeypatch.setattr(pair, "API_HOST", "0.0.0.0")
+    monkeypatch.setattr(packed, "API_HOST", "0.0.0.0")
+    monkeypatch.setattr(config, "API_HOST", "0.0.0.0")
+
+    original = pair.rank0_command(Cluster(), path, mode=mode)
+    assert original[original.index("--host") + 1] == "0.0.0.0"
+
+    argv = supervisor._supervised_argv(Cluster(), path, 8421, mode=mode)
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
+
+
+def test_the_supervised_packed_branch_is_pinned_and_port_rewritten(tmp_path, monkeypatch):
+    """The packed early return skipped BOTH rewrites; both are now applied.
+
+    `packed.serve_argv` takes the port directly but reads its host from
+    `API_HOST`, which the old early return never even reached past.
+    """
+    import json
+
+    from mlxshard import packed, supervisor
+    from mlxshard.config import Cluster
+
+    model = tmp_path / "packed"
+    model.mkdir()
+    (model / "manifest.json").write_text(json.dumps({"format": "inkling2-packed-v1"}))
+    monkeypatch.setattr(packed, "API_HOST", "0.0.0.0")
+    argv = supervisor._supervised_argv(Cluster(), str(model), 9999, mode="single")
+    assert argv[argv.index("--port") + 1] == "9999"
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
 
 
 # --------------------------------------------------------------------------
@@ -1020,15 +1107,13 @@ class TestServedModelName:
             def __exit__(self, *exc):
                 return False
 
-        monkeypatch.setattr(cli.urllib.request, "urlopen",
-                            lambda *a, **k: _Resp(body))
+        monkeypatch.setattr(cli.urllib.request, "urlopen", lambda *a, **k: _Resp(body))
 
     def test_a_path_style_id_is_mapped_back_through_the_registry(self, monkeypatch):
         from mlxshard import cli
 
         self._reply(monkeypatch, {"data": [{"id": "/models/external/Foo-4bit"}]})
-        monkeypatch.setattr(cli, "_registered_name_for",
-                            lambda path: f"registered:{path.name}")
+        monkeypatch.setattr(cli, "_registered_name_for", lambda path: f"registered:{path.name}")
         assert cli._served_model_name() == "registered:Foo-4bit"
 
     def test_a_home_relative_id_is_also_a_path(self, monkeypatch):
@@ -1036,8 +1121,7 @@ class TestServedModelName:
         from mlxshard import cli
 
         self._reply(monkeypatch, {"data": [{"id": "~/models/Foo-4bit"}]})
-        monkeypatch.setattr(cli, "_registered_name_for",
-                            lambda path: f"registered:{path.name}")
+        monkeypatch.setattr(cli, "_registered_name_for", lambda path: f"registered:{path.name}")
         assert cli._served_model_name() == "registered:Foo-4bit"
 
     def test_a_plain_id_is_returned_as_is(self, monkeypatch):
@@ -1090,18 +1174,26 @@ class TestOneConfigReader:
         """A multimodal wrapper nests the language model's type one level down."""
         from mlxshard.config import model_type_of
 
-        (tmp_path / "config.json").write_text(json.dumps({
-            "model_type": "inkling2_loop",
-            "text_config": {"model_type": "inkling2_loop_text"},
-        }))
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "inkling2_loop",
+                    "text_config": {"model_type": "inkling2_loop_text"},
+                }
+            )
+        )
         assert model_type_of(str(tmp_path)) == "inkling2_loop"
 
     def test_reads_text_config_when_there_is_no_top_level_type(self, tmp_path):
         from mlxshard.config import model_type_of
 
-        (tmp_path / "config.json").write_text(json.dumps({
-            "text_config": {"model_type": "qwen3_5_moe_text"},
-        }))
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "text_config": {"model_type": "qwen3_5_moe_text"},
+                }
+            )
+        )
         assert model_type_of(str(tmp_path)) == "qwen3_5_moe_text"
 
     def test_an_unreadable_config_yields_empty_not_an_exception(self, tmp_path):
@@ -1148,9 +1240,13 @@ class TestOneConfigReader:
         from mlxshard import models, pair
         from mlxshard.config import model_type_of
 
-        (tmp_path / "config.json").write_text(_json.dumps({
-            "text_config": {"model_type": "qwen3_5"},
-        }))
+        (tmp_path / "config.json").write_text(
+            _json.dumps(
+                {
+                    "text_config": {"model_type": "qwen3_5"},
+                }
+            )
+        )
         seen = model_type_of(str(tmp_path))
         assert seen == "qwen3_5"
         # and the two capability probes agree that this is a real architecture
@@ -1185,8 +1281,7 @@ class TestOmpAdvertisesTheServableWindow:
         # its own test in test_core.
         monkeypatch.setattr(models, "_swap_pressure", lambda: 0.0)
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
-        entry = self._entry(tmp_path, model_type="qwen3",
-                            max_position_embeddings=262144)
+        entry = self._entry(tmp_path, model_type="qwen3", max_position_embeddings=262144)
         # 7.49 GiB of weights on disk, so the KV budget is real but small.
         monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.49 * 2**30))
         advertised = omp.omp_context_window(entry)
@@ -1200,8 +1295,7 @@ class TestOmpAdvertisesTheServableWindow:
         monkeypatch.setattr(models, "_swap_pressure", lambda: 0.0)
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
         monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.74 * 2**30))
-        entry = self._entry(tmp_path, model_type="qwen3",
-                            max_position_embeddings=40960)
+        entry = self._entry(tmp_path, model_type="qwen3", max_position_embeddings=40960)
         assert omp.omp_context_window(entry) == 40960
 
     def test_an_unknown_window_falls_back_to_a_conservative_default(self, tmp_path, monkeypatch):
@@ -1221,8 +1315,9 @@ class TestOmpAdvertisesTheServableWindow:
         from mlxshard import omp
         from mlxshard.registry import ModelEntry
 
-        (tmp_path / "config.json").write_text(json.dumps({
-            "model_type": "qwen3", "max_position_embeddings": 40960}))
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "qwen3", "max_position_embeddings": 40960})
+        )
         entry = ModelEntry(name="not-the-dir-name", path=str(tmp_path))
         # weights_bytes is called with the entry's path, so it must see real data
         assert omp.omp_context_window(entry) == 40960
@@ -1237,8 +1332,9 @@ class TestOmpAdvertisesTheServableWindow:
 
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
         monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.49 * 2**30))
-        (tmp_path / "config.json").write_text(json.dumps({
-            "model_type": "qwen3", "max_position_embeddings": 262144}))
+        (tmp_path / "config.json").write_text(
+            json.dumps({"model_type": "qwen3", "max_position_embeddings": 262144})
+        )
         entry = ModelEntry(name="m", path=str(tmp_path))
         assert cli.servable_context(entry) == omp.omp_context_window(entry)
         assert cli.servable_context(entry) < 262144
@@ -1248,8 +1344,9 @@ class TestOmpAdvertisesTheServableWindow:
         from mlxshard import cli, pair
         from mlxshard.registry import ModelEntry
 
-        entry = ModelEntry(name="Qwen3-4B-OBL-262k",
-                           path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k")
+        entry = ModelEntry(
+            name="Qwen3-4B-OBL-262k", path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k"
+        )
         monkeypatch.setattr(pair, "status", lambda *a, **k: (True, False))
         monkeypatch.setattr(cli, "_served_model_name", lambda: entry.name)
         monkeypatch.setattr(cli, "load_registry", lambda: {entry.name: entry})

@@ -94,8 +94,9 @@ def load_registry(path: Path = REGISTRY) -> dict[str, ModelEntry]:
     return out
 
 
-def save_registry(models: dict[str, ModelEntry], path: Path = REGISTRY, *,
-                  removed: Iterable[str] = ()) -> None:
+def save_registry(
+    models: dict[str, ModelEntry], path: Path = REGISTRY, *, removed: Iterable[str] = ()
+) -> None:
     """Write the registry, merging what another process recorded meanwhile.
 
     Atomic replace keeps a crash from truncating the file, but it is not enough on
@@ -123,8 +124,7 @@ def save_registry(models: dict[str, ModelEntry], path: Path = REGISTRY, *,
 
     def merged(on_disk: dict[str, object]) -> dict[str, object]:
         existing = {
-            name: ModelEntry.from_json(name, blob)
-            for name, blob in (on_disk or {}).items()
+            name: ModelEntry.from_json(name, blob) for name, blob in (on_disk or {}).items()
         }
         for name, mine in models.items():
             theirs = existing.get(name)
@@ -241,8 +241,7 @@ def discover(models_dir: Path, known: dict[str, ModelEntry]) -> list[ModelEntry]
         # served, so registering it would offer `use` a model that cannot start.
         if _is_drafter(path):
             continue
-        found.append(ModelEntry(name=path.name, path=str(path),
-                                kind=kind_of_path(path)))
+        found.append(ModelEntry(name=path.name, path=str(path), kind=kind_of_path(path)))
     return found
 
 

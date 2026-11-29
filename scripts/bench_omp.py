@@ -31,6 +31,7 @@ from mlxshard import bench_history, models  # noqa: E402
 from mlxshard.cli import _served_model_name, servable_context  # noqa: E402
 from mlxshard.config import BENCH_HISTORY, model_dir  # noqa: E402
 
+
 #: Where the model actually runs, for the history's `mode` column. Asked of the
 #: fit answer rather than a flag, so a row cannot claim "shard" for a model that
 #: was served alone on this Mac.
@@ -56,32 +57,43 @@ def _context(name: str, mode: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default="",
-                        help="registered model name; default: whatever is serving")
-    parser.add_argument("--profile", default="chat",
-                        choices=("chat", "prefill", "generation", "mix"))
-    parser.add_argument("--runs", type=int, default=3,
-                        help="requests per model (omp default: 10 chat)")
+    parser.add_argument(
+        "--model", default="", help="registered model name; default: whatever is serving"
+    )
+    parser.add_argument(
+        "--profile", default="chat", choices=("chat", "prefill", "generation", "mix")
+    )
+    parser.add_argument(
+        "--runs", type=int, default=3, help="requests per model (omp default: 10 chat)"
+    )
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--history", type=Path, default=BENCH_HISTORY)
-    parser.add_argument("--dry-run", action="store_true",
-                        help="print omp's output but record nothing")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="print omp's output but record nothing"
+    )
     args = parser.parse_args(argv)
 
     name = args.model or _served_model_name()
     if not name:
-        print("no model is serving — start one with: mlxshard use MODEL",
-              file=sys.stderr)
+        print("no model is serving — start one with: mlxshard use MODEL", file=sys.stderr)
         return 2
 
-    cmd = ["omp", "bench", "mlx-shard/default_model",
-           "--profile", args.profile, "--runs", str(args.runs),
-           "--max-tokens", str(args.max_tokens), "--json"]
+    cmd = [
+        "omp",
+        "bench",
+        "mlx-shard/default_model",
+        "--profile",
+        args.profile,
+        "--runs",
+        str(args.runs),
+        "--max-tokens",
+        str(args.max_tokens),
+        "--json",
+    ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1200)
     except FileNotFoundError:
-        print("omp is not on PATH — install it, or run this where it is",
-              file=sys.stderr)
+        print("omp is not on PATH — install it, or run this where it is", file=sys.stderr)
         return 2
     if proc.returncode != 0:
         # omp exits non-zero when every run failed. Print its reason rather than
@@ -100,8 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     stats = result.get("stats")
     if not stats:
         errors = [r.get("error") for r in result.get("results") or [] if r.get("error")]
-        print(f"no measurements for {name}: {'; '.join(errors) or 'no runs'}",
-              file=sys.stderr)
+        print(f"no measurements for {name}: {'; '.join(errors) or 'no runs'}", file=sys.stderr)
         return 2
 
     ttft_ms = (stats.get("ttftMs") or {}).get("p50")
@@ -109,27 +120,32 @@ def main(argv: list[str] | None = None) -> int:
     wall = (stats.get("tokensPerSecond") or {}).get("p50")
     facts = models.model_facts(model_dir(name))
 
-    print(f"{name} [{args.profile}] "
-          f"TTFT {ttft_ms:.0f}ms  decode {decode:.1f} tok/s  "
-          f"wall {wall:.1f} tok/s  runs {args.runs}")
+    print(
+        f"{name} [{args.profile}] "
+        f"TTFT {ttft_ms:.0f}ms  decode {decode:.1f} tok/s  "
+        f"wall {wall:.1f} tok/s  runs {args.runs}"
+    )
 
     if args.dry_run:
         print("(dry run — nothing recorded)")
         return 0
 
     mode = _serving_mode(name)
-    bench_history.record(args.history, {
-        "model": name,
-        "arch": facts.arch if facts else "",
-        "kind": facts.kind if facts else "",
-        "layers": facts.layers if facts else 0,
-        "gib": facts.gib if facts else 0.0,
-        "mode": mode,
-        "ctx": _context(name, mode),
-        "prefill_s": (ttft_ms / 1000) if ttft_ms else None,
-        "decode_tps": decode,
-        "repeat": args.runs,
-    })
+    bench_history.record(
+        args.history,
+        {
+            "model": name,
+            "arch": facts.arch if facts else "",
+            "kind": facts.kind if facts else "",
+            "layers": facts.layers if facts else 0,
+            "gib": facts.gib if facts else 0.0,
+            "mode": mode,
+            "ctx": _context(name, mode),
+            "prefill_s": (ttft_ms / 1000) if ttft_ms else None,
+            "decode_tps": decode,
+            "repeat": args.runs,
+        },
+    )
     print(f"recorded in {args.history}")
     return 0
 

@@ -20,20 +20,37 @@ from typing import Annotated, Literal
 
 from cyclopts import App, Parameter
 
-from . import api, kinds, media, models as models_ops, pair
+from . import api, kinds, launchd, media, models as models_ops, pair
+from .agentcli import ACTIONS as AGENT_ACTIONS
 from .config import (
     SERVER_PATTERN,
-    AGENT_PROMPT_FLOOR_TOKENS, CLUSTER_DEFAULT, DEFAULT_MODEL_ID, PROVIDER,
-    entry_path, model_dir,
+    AGENT_PROMPT_FLOOR_TOKENS,
+    CLUSTER_DEFAULT,
+    DEFAULT_MODEL_ID,
+    PROVIDER,
+    entry_path,
+    model_dir,
 )
 from .exits import FAIL as EXIT_FAIL, OK as EXIT_OK, USAGE as EXIT_USAGE
 from .formatting import (
-    column_widths, fill_growth, filled, human_age, human_duration, human_size,
-    kind_label, model_report, ps_table, terminal_width,
+    column_widths,
+    fill_growth,
+    filled,
+    human_age,
+    human_duration,
+    human_size,
+    kind_label,
+    model_report,
+    ps_table,
+    terminal_width,
 )
 from .omp import omp_context_window, write_omp_entry
 from .registry import (
-    ModelEntry, context_window, load_registry, record_gates, save_registry,
+    ModelEntry,
+    context_window,
+    load_registry,
+    record_gates,
+    save_registry,
     with_disk,
 )
 from .shell import Shell, log
@@ -70,8 +87,9 @@ def cmd_pull(repo: str, name: str = "") -> int:
         # Offline, from the local tree: proves the bytes the pull just claimed to
         # fetch are all present, before the registry records a revision that
         # implies they are. `verify_complete` existed for this and had no caller.
-        model_ops.verify_complete(plan.name, revision, repo=plan.repo,
-                                  local_dir=model_dir(plan.name))
+        model_ops.verify_complete(
+            plan.name, revision, repo=plan.repo, local_dir=model_dir(plan.name)
+        )
     except Exception as exc:  # noqa: BLE001
         log(f"download failed: {exc}")
         return EXIT_FAIL
@@ -153,8 +171,9 @@ def _repo_kind(repo: str, revision: str, files=()) -> str:
     from huggingface_hub import hf_hub_download
 
     try:
-        manifest = json.loads(Path(hf_hub_download(
-            repo, "manifest.json", revision=revision or None)).read_text())
+        manifest = json.loads(
+            Path(hf_hub_download(repo, "manifest.json", revision=revision or None)).read_text()
+        )
     except Exception:  # noqa: BLE001 - no manifest is the common case
         manifest = None
     if isinstance(manifest, dict):
@@ -165,8 +184,9 @@ def _repo_kind(repo: str, revision: str, files=()) -> str:
             return "packed"
 
     try:
-        config = json.loads(Path(hf_hub_download(
-            repo, "config.json", revision=revision or None)).read_text())
+        config = json.loads(
+            Path(hf_hub_download(repo, "config.json", revision=revision or None)).read_text()
+        )
     except Exception:  # noqa: BLE001
         config = None
     if tts.is_tts_files(files, config):
@@ -199,7 +219,9 @@ def _pull_peer(plan) -> bool:
         f"                allow_patterns=[{patterns}])\n"
     )
     res = Shell().remote(
-        f"{CLUSTER_DEFAULT.peer_python()} -", timeout=7200, stdin=program,
+        f"{CLUSTER_DEFAULT.peer_python()} -",
+        timeout=7200,
+        stdin=program,
     )
     if res.returncode != 0:
         log(f"peer pull failed: {(res.stderr or res.stdout or '').strip()[-300:]}")
@@ -226,8 +248,7 @@ def cmd_list() -> int:
     """
     models = with_disk()
     sizes = {name: _dir_bytes(model_dir(name)) for name in models}
-    llms = {name: m for name, m in models.items()
-            if kinds.normalize(m.kind) == kinds.DEFAULT_KIND}
+    llms = {name: m for name, m in models.items() if kinds.normalize(m.kind) == kinds.DEFAULT_KIND}
     facts = {name: models_ops.model_facts(model_dir(name)) for name in llms}
     plans = pair.serve_plans(llms)
     rows = [
@@ -245,11 +266,13 @@ def cmd_list() -> int:
         for m in llms.values()
     ]
     grouped = kinds.table_rows(models, sizes)
-    print(model_report(
-        rows,
-        [(kind_label(kind), grouped[kind]) for kind in kinds.KINDS if grouped.get(kind)],
-        width=terminal_width(),
-    ))
+    print(
+        model_report(
+            rows,
+            [(kind_label(kind), grouped[kind]) for kind in kinds.KINDS if grouped.get(kind)],
+            width=terminal_width(),
+        )
+    )
     return EXIT_OK
 
 
@@ -269,8 +292,9 @@ def _context_cell(entry: ModelEntry, mode: str = "") -> str:
     return str(window)
 
 
-def cmd_discover(sort: str = "downloads", limit: int = 40,
-                 since: str | None = None, style: str = "table") -> int:
+def cmd_discover(
+    sort: str = "downloads", limit: int = 40, since: str | None = None, style: str = "table"
+) -> int:
     """Models on the Hub this pair could serve now, refreshed every run.
 
     READ-ONLY by construction: it never writes the registry, so a candidate is a
@@ -304,23 +328,40 @@ def cmd_history(db: str = "", model: str | None = None, limit: int = 40) -> int:
         if not rows:
             print(f"no measurements in {path} — run: task bench:matrix")
             return EXIT_OK
-        print(filled(
-            ("MODEL", "MODE", "CTX", "PREFILL", "DECODE", "WHEN"),
-            [(r["model"], r["mode"], str(r["ctx"]),
-              f"{r['prefill_s']:.2f}s" if r["prefill_s"] else "-",
-              f"{r['decode_tps']:.1f}" if r["decode_tps"] else "-",
-              time.strftime("%Y-%m-%d %H:%M", time.localtime(r["measured_at"])))
-             for r in rows]))
+        print(
+            filled(
+                ("MODEL", "MODE", "CTX", "PREFILL", "DECODE", "WHEN"),
+                [
+                    (
+                        r["model"],
+                        r["mode"],
+                        str(r["ctx"]),
+                        f"{r['prefill_s']:.2f}s" if r["prefill_s"] else "-",
+                        f"{r['decode_tps']:.1f}" if r["decode_tps"] else "-",
+                        time.strftime("%Y-%m-%d %H:%M", time.localtime(r["measured_at"])),
+                    )
+                    for r in rows
+                ],
+            )
+        )
         return EXIT_OK
 
-    print(filled(
-        ("MODEL", "KIND", "DECODE single", "DECODE shard", "ratio", "PREFILL ratio"),
-        [(r["model"], r["kind"],
-          f"{r['single_decode']:.1f}" if r["single_decode"] else "-",
-          f"{r['shard_decode']:.1f}" if r["shard_decode"] else "-",
-          f"{r['decode_ratio']:.2f}x" if r["decode_ratio"] else "-",
-          f"{r['prefill_ratio']:.2f}x" if r["prefill_ratio"] else "-")
-         for r in rows]))
+    print(
+        filled(
+            ("MODEL", "KIND", "DECODE single", "DECODE shard", "ratio", "PREFILL ratio"),
+            [
+                (
+                    r["model"],
+                    r["kind"],
+                    f"{r['single_decode']:.1f}" if r["single_decode"] else "-",
+                    f"{r['shard_decode']:.1f}" if r["shard_decode"] else "-",
+                    f"{r['decode_ratio']:.2f}x" if r["decode_ratio"] else "-",
+                    f"{r['prefill_ratio']:.2f}x" if r["prefill_ratio"] else "-",
+                )
+                for r in rows
+            ],
+        )
+    )
     print("\nratio > 1 favours sharding. MoE models keep ~0.7-0.8x decode.")
     return EXIT_OK
 
@@ -365,26 +406,39 @@ def cmd_ps(check: bool = False) -> int:
         print(ps_table([]))
         return EXIT_OK
     if not rank0_up and any(alive):
-        degraded = [(
-            _served_model_name() or "(unknown)",
-            "-", "-", "-", "-",
-            "rank 0 alive but not serving (health 503)"
-            + ("" if alive[1] else "; rank 1 is down"),
-        )]
+        degraded = [
+            (
+                _served_model_name() or "(unknown)",
+                "-",
+                "-",
+                "-",
+                "-",
+                "rank 0 alive but not serving (health 503)"
+                + ("" if alive[1] else "; rank 1 is down"),
+            )
+        ]
         print(ps_table(degraded, growth=_ps_growth(degraded)))
         return EXIT_OK
     name = _served_model_name()
     wedged = pair.is_wedged(CLUSTER_DEFAULT) if (rank0_up and check) else False
     entry = load_registry().get(name)
     served_mode = _served_mode(rank1_up)
-    context = (servable_context(entry, mode=served_mode or "shard")
-               if entry else (context_window(name) or "-"))
+    context = (
+        servable_context(entry, mode=served_mode or "shard")
+        if entry
+        else (context_window(name) or "-")
+    )
     served = served_mode
     expected = pair.serve_plan(entry_path(entry)) if entry else ""
     ps_rows = [
-        (name, human_size(_dir_bytes(model_dir(name))), str(context),
-         served or "-", expected or "-",
-         _ps_status(rank0_up, rank1_up, wedged))
+        (
+            name,
+            human_size(_dir_bytes(model_dir(name))),
+            str(context),
+            served or "-",
+            expected or "-",
+            _ps_status(rank0_up, rank1_up, wedged),
+        )
     ]
     print(ps_table(ps_rows, growth=_ps_growth(ps_rows)))
     _note_plan_mismatch(served, expected)
@@ -410,8 +464,10 @@ def _note_plan_mismatch(served: str, expected: str) -> None:
     """
     if not served or not expected or served == expected:
         return
-    log(f"note: serving {served} but planning {expected} for this model "
-        f"— restart with: mlxshard serve")
+    log(
+        f"note: serving {served} but planning {expected} for this model "
+        f"— restart with: mlxshard serve"
+    )
 
 
 def _ps_status(rank0_up: bool, rank1_up: bool, wedged: bool | None) -> str:
@@ -443,9 +499,7 @@ def _served_model_name() -> str:
     matches no registry entry. The path is mapped back through the registry.
     """
     try:
-        with urllib.request.urlopen(
-            f"{CLUSTER_DEFAULT.api_base}/v1/models", timeout=5
-        ) as response:
+        with urllib.request.urlopen(f"{CLUSTER_DEFAULT.api_base}/v1/models", timeout=5) as response:
             payload = json.loads(response.read())
     except (urllib.error.URLError, OSError, ValueError):
         return "unknown"
@@ -539,8 +593,10 @@ def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
         # what happened once: an unshardable arch failed `load` here and the
         # model dropped out of `use` even though it serves fine on one Mac.
         print(f"  shard probe failed: {results}")
-        log("not recorded; the model's serving gates are unchanged. "
-            "Use `mlxshard test <name>` for the configuration you actually serve.")
+        log(
+            "not recorded; the model's serving gates are unchanged. "
+            "Use `mlxshard test <name>` for the configuration you actually serve."
+        )
         return EXIT_FAIL
     models[name] = record_gates(entry, results)
     save_registry(models)
@@ -601,9 +657,11 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     serving_mode = pair._serving_mode(path, mode)
     servable = servable_context(entry, mode=serving_mode) or 0
     if servable and servable < AGENT_PROMPT_FLOOR_TOKENS:
-        log(f"warning: {name} serves a {servable}-token window. omp needs "
+        log(
+            f"warning: {name} serves a {servable}-token window. omp needs "
             f"~31.5k by default and ~18.1k with its MCP servers trimmed; over the "
-            f"window the server dies and answers 404 until restarted.")
+            f"window the server dies and answers 404 until restarted."
+        )
         log("  trim first: put the unused servers in mcp.json's disabledServers")
         log("  or run with fewer tools: omp -p --no-tools --tools bash,read,write,edit,glob,grep")
 
@@ -617,8 +675,7 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
             log("omp config could not be updated")
             return EXIT_FAIL
         return _hand_to_supervisor(entry)
-    started = pair.start(CLUSTER_DEFAULT, path, mode=mode,
-                         context_tokens=context)
+    started = pair.start(CLUSTER_DEFAULT, path, mode=mode, context_tokens=context)
     if not started.ok:
         log(f"could not start: {started.detail}")
         return EXIT_FAIL
@@ -665,9 +722,17 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
     # Disk-aware: `list` shows hand-placed weights, so
     # a NAME command that cannot find them disagrees with it.
     models = with_disk()
-    entry = models.get(name) if name else next(
-        (m for m in models.values()
-         if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND), None
+    entry = (
+        models.get(name)
+        if name
+        else next(
+            (
+                m
+                for m in models.values()
+                if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND
+            ),
+            None,
+        )
     )
     if entry is None:
         log("no verified model — run: mlxshard pull <repo> && mlxshard test <name>")
@@ -680,8 +745,7 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
     if pair.supervisor_running():
         # Same port conflict as `use`: one owner for the client port.
         return _hand_to_supervisor(entry)
-    started = pair.start(CLUSTER_DEFAULT, path, mode=mode,
-                         context_tokens=context)
+    started = pair.start(CLUSTER_DEFAULT, path, mode=mode, context_tokens=context)
     if not started.ok:
         log(started.detail)
         return EXIT_FAIL
@@ -735,12 +799,14 @@ def _server_argv() -> list[str]:
     """argv of the running model server, or [] when none is up."""
     import subprocess
 
-    pids = subprocess.run(["pgrep", "-f", SERVER_PATTERN],
-                          capture_output=True, text=True, check=False).stdout.split()
+    pids = subprocess.run(
+        ["pgrep", "-f", SERVER_PATTERN], capture_output=True, text=True, check=False
+    ).stdout.split()
     if not pids:
         return []
-    out = subprocess.run(["ps", "-o", "args=", "-p", pids[0]],
-                         capture_output=True, text=True, check=False).stdout
+    out = subprocess.run(
+        ["ps", "-o", "args=", "-p", pids[0]], capture_output=True, text=True, check=False
+    ).stdout
     return out.split()
 
 
@@ -748,27 +814,33 @@ def pgrep_count(pattern: str) -> int:
     """How many processes match a pattern. 0 when pgrep finds none."""
     import subprocess
 
-    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True,
-                         check=False).stdout
+    out = subprocess.run(
+        ["pgrep", "-f", pattern], capture_output=True, text=True, check=False
+    ).stdout
     return len([line for line in out.splitlines() if line.strip()])
 
 
-def cmd_autostart(action: str = "status", idle: int = 300) -> int:
+def cmd_autostart(action: str = "status", idle: int = launchd.DEFAULT_IDLE_SECONDS) -> int:
     """Install, remove or report the boot-time supervisor."""
-    from . import launchd
+    from . import agentcli, launchd
 
-    repo = Path(__file__).resolve().parents[1]
+    service = agentcli.supervisor_service(idle)
     if action == "install":
-        plist = launchd.install(repo, CLUSTER_DEFAULT.venv_py, idle)
-        print(f"installed {plist}")
+        installed = launchd.install(service)
+        if (
+            agentcli.install_result(installed, "supervisor", "mlxshard autostart install")
+            != EXIT_OK
+        ):
+            return EXIT_FAIL
+        print(f"installed {installed.plist}")
         print(f"supervisor starts at login, unloads the model after {idle}s idle")
         return EXIT_OK
     if action == "remove":
-        launchd.uninstall()
+        launchd.uninstall(service)
         print("autostart removed")
         return EXIT_OK
 
-    loaded, state = launchd.status()
+    loaded, state = launchd.status(service)
     print(f"autostart: {'loaded' if loaded else 'not loaded'} ({state})")
     return EXIT_OK if loaded else EXIT_FAIL
 
@@ -796,8 +868,10 @@ def cmd_doctor() -> int:
         _check_leaks()
         + _check_swap()
         + _check_autostart()
+        + _check_agent()
         + _report_serving_flags()
         + _check_duplicate_servers()
+        + _check_can_generate()
         + _report_ring_port()
     )
     return EXIT_OK if problems == 0 else EXIT_FAIL
@@ -821,8 +895,10 @@ def _check_swap() -> int:
     """Swap pressure predicts an OOM during prefill, not a sizing mistake."""
     pressure = pair.swap_used_fraction()
     if pressure >= pair.SWAP_DANGER:
-        print(f"memory: {pressure:.0%} of swap allocated — a load may OOM at "
-              f"prefill for reasons unrelated to model size")
+        print(
+            f"memory: {pressure:.0%} of swap allocated — a load may OOM at "
+            f"prefill for reasons unrelated to model size"
+        )
         return 1
     print(f"memory: swap {pressure:.0%} allocated")
     return 0
@@ -830,15 +906,24 @@ def _check_swap() -> int:
 
 def _check_autostart() -> int:
     """Without the LaunchAgent the model is gone after a reboot."""
-    from . import launchd
+    from . import agentcli, launchd
 
-    loaded, state = launchd.status()
+    loaded, state = launchd.status(agentcli.supervisor_service())
     if loaded:
         print(f"autostart: loaded ({state})")
         return 0
-    print(f"autostart: not loaded ({state}) — the model will not be up after "
-          f"a reboot or crash; fix: mlxshard autostart install")
+    print(
+        f"autostart: not loaded ({state}) — the model will not be up after "
+        f"a reboot or crash; fix: mlxshard autostart install"
+    )
     return 1
+
+
+def _check_agent() -> int:
+    """Doctor's one line about the node agent; a problem count."""
+    from .agentcli import agent_check
+
+    return agent_check()
 
 
 def _report_serving_flags() -> int:
@@ -868,13 +953,17 @@ def _report_serving_flags() -> int:
     if "--drafter" in argv or "lamq" in " ".join(argv[:2]) or "runtime_mlx" in argv:
         # The packed runtime has no KV-quantisation or prefill-step flags; report
         # the knobs it does have so `doctor` is not blank for a packed model.
-        print(f"serving: packed runtime, context {flag('--context')} tokens, "
-              f"max tokens {flag('--max-tokens')}, "
-              f"drafter {flag('--drafter')}")
+        print(
+            f"serving: packed runtime, context {flag('--context')} tokens, "
+            f"max tokens {flag('--max-tokens')}, "
+            f"drafter {flag('--drafter')}"
+        )
         return 0
-    print(f"serving: KV {flag('--kv-bits')}-bit, "
-          f"prefill {flag('--prefill-step-size')} tokens/step, "
-          f"cache cap {cache_gib:.0f} GiB")
+    print(
+        f"serving: KV {flag('--kv-bits')}-bit, "
+        f"prefill {flag('--prefill-step-size')} tokens/step, "
+        f"cache cap {cache_gib:.0f} GiB"
+    )
     return 0
 
 
@@ -893,8 +982,10 @@ def _check_duplicate_servers() -> int:
     serving = [pid for pid in _server_pids() if _is_server_process(pid)]
     if len(serving) <= 1:
         return 0
-    print(f"servers: {len(serving)} model servers running — a single-Mac setup "
-          f"expects one; extras hold memory and answer on stale code")
+    print(
+        f"servers: {len(serving)} model servers running — a single-Mac setup "
+        f"expects one; extras hold memory and answer on stale code"
+    )
     print("  fix: mlxshard stop")
     return 1
 
@@ -903,8 +994,9 @@ def _server_pids() -> list[str]:
     """Pids whose command line matches SERVER_PATTERN, including the ssh holders."""
     import subprocess
 
-    out = subprocess.run(["pgrep", "-f", SERVER_PATTERN],
-                         capture_output=True, text=True, check=False).stdout
+    out = subprocess.run(
+        ["pgrep", "-f", SERVER_PATTERN], capture_output=True, text=True, check=False
+    ).stdout
     return [line for line in out.splitlines() if line.strip()]
 
 
@@ -917,12 +1009,45 @@ def _is_server_process(pid: str) -> bool:
     """
     import subprocess
 
-    out = subprocess.run(["ps", "-o", "args=", "-p", pid],
-                         capture_output=True, text=True, check=False).stdout
+    out = subprocess.run(
+        ["ps", "-o", "args=", "-p", pid], capture_output=True, text=True, check=False
+    ).stdout
     argv = out.split()
     if not argv:
         return False
     return not Path(argv[0]).name.startswith("ssh")
+
+
+def _check_can_generate() -> int:
+    """Ask the pair to produce one token: `/health` cannot.
+
+    Every other check here asks whether a PROCESS exists or whether a PORT
+    answers, and a wedged pair satisfies all of them. Measured on this pair: with
+    rank 1 SIGSTOPped, `/health` returned 200, `/v1/models` returned 200, the ssh
+    child holding rank 1 was alive, and every completion hung 30 s and returned
+    nothing — `doctor` printed six green lines. A generation server is only
+    healthy if it generates, so ask it for a single token.
+
+    Only run when something is already serving: a stopped model is supposed to
+    be stopped, and a cold load is not a fault. `expect_idle=True` because a
+    human running `doctor` is not mid-turn; that turns a hang into a verdict
+    instead of an ambiguous "busy".
+    """
+    if not api.healthy(CLUSTER_DEFAULT):
+        print("generate: skipped — nothing serving")
+        return 0
+    wedged = pair.is_wedged(CLUSTER_DEFAULT, probe_timeout=10.0, expect_idle=True)
+    if wedged is None:
+        print("generate: busy — another request is in flight")
+        return 0
+    if wedged:
+        print(
+            "generate: the pair accepts HTTP but produced no token in 10s — "
+            "rank 1 has died or frozen; fix: mlxshard stop && mlxshard serve"
+        )
+        return 1
+    print("generate: one token in reply")
+    return 0
 
 
 def _report_ring_port() -> int:
@@ -1010,8 +1135,10 @@ def cmd_rm(name: str) -> int:
         # that was asleep or out of reach left its copy in place while `rm`
         # printed "deleted" -- and `sync status` then said nothing was missing,
         # because the peer's copy has no counterpart here to compare against.
-        log(f"deleted here, but the peer still has its copy: "
-            f"{(peer.stderr or peer.stdout or '').strip()[-200:] or f'exit {peer.returncode}'}")
+        log(
+            f"deleted here, but the peer still has its copy: "
+            f"{(peer.stderr or peer.stdout or '').strip()[-200:] or f'exit {peer.returncode}'}"
+        )
 
     # A packed checkpoint's drafter lives beside it and is useless without it.
     # `rmtree` on the model alone would leave 179 MB that `list` never shows.
@@ -1101,8 +1228,9 @@ def _show(name: str) -> int:
 
 
 @app.command(name="test")
-def _test(name: str, mode: Literal["single", "shard"] | None = None,
-          context: int | None = None) -> int:
+def _test(
+    name: str, mode: Literal["single", "shard"] | None = None, context: int | None = None
+) -> int:
     """Verify a model before use: gates run on whichever machines will serve it.
 
     Parameters
@@ -1116,8 +1244,9 @@ def _test(name: str, mode: Literal["single", "shard"] | None = None,
 
 
 @app.command(name="use")
-def _use(name: str, mode: Literal["single", "shard"] | None = None,
-         context: int | None = None) -> int:
+def _use(
+    name: str, mode: Literal["single", "shard"] | None = None, context: int | None = None
+) -> int:
     """Serve a verified model and point omp at it.
 
     Parameters
@@ -1131,9 +1260,12 @@ def _use(name: str, mode: Literal["single", "shard"] | None = None,
 
 
 @app.command(name="discover")
-def _discover(sort: Literal["downloads", "recent"] = "downloads",
-              limit: int = 40, since: str | None = None,
-              json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+def _discover(
+    sort: Literal["downloads", "recent"] = "downloads",
+    limit: int = 40,
+    since: str | None = None,
+    json_output: Annotated[bool, Parameter(name="--json")] = False,
+) -> int:
     """MLX models on the Hub this pair could serve, refreshed every run.
 
     Parameters
@@ -1147,8 +1279,9 @@ def _discover(sort: Literal["downloads", "recent"] = "downloads",
     json_output
         Emit the raw rows instead of a table.
     """
-    return cmd_discover(sort=sort, limit=limit, since=since,
-                        style="json" if json_output else "table")
+    return cmd_discover(
+        sort=sort, limit=limit, since=since, style="json" if json_output else "table"
+    )
 
 
 @app.command(name="history")
@@ -1158,8 +1291,9 @@ def _history(db: str = "", model: str | None = None, limit: int = 40) -> int:
 
 
 @app.command(name="serve")
-def _serve(name: str = "", mode: Literal["single", "shard"] | None = None,
-           context: int | None = None) -> int:
+def _serve(
+    name: str = "", mode: Literal["single", "shard"] | None = None, context: int | None = None
+) -> int:
     """Start the pair without touching omp."""
     return cmd_serve(name, mode=mode or "", context=context)
 
@@ -1171,8 +1305,10 @@ def _stop() -> int:
 
 
 @app.command(name="autostart")
-def _autostart(action: Literal["install", "remove", "status"] = "status",
-               idle: int = 300) -> int:
+def _autostart(
+    action: Literal["install", "remove", "status"] = "status",
+    idle: int = launchd.DEFAULT_IDLE_SECONDS,
+) -> int:
     """Start the supervisor at login, unload the model when idle.
 
     Parameters
@@ -1195,6 +1331,26 @@ def _doctor() -> int:
     return cmd_doctor()
 
 
+@app.command(name="agent")
+def _agent(action: Literal[*AGENT_ACTIONS] = "status") -> int:
+    """Install, inspect or control this Mac's node agent.
+
+    Parameters
+    ----------
+    action
+        install writes the LaunchAgent, mints the token and loads the job;
+        uninstall unloads it and keeps the token; status distinguishes not
+        installed from installed-but-not-loaded from loaded-and-answering;
+        reload re-reads the token and peer config; shutdown stops the agent
+        LOCALLY ONLY (the agent requires a loopback caller, so there is no
+        --peer target and cannot be); token reports the token file's path,
+        mode and the daemon's verdict, never the bytes.
+    """
+    from .agentcli import cmd_agent
+
+    return cmd_agent(action)
+
+
 @app.command(name="run")
 def _run(prompt: str, max_tokens: int = 1024) -> int:
     """One prompt against the running model."""
@@ -1202,10 +1358,15 @@ def _run(prompt: str, max_tokens: int = 1024) -> int:
 
 
 @app.command(name="image")
-def _image(prompt: str, output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
-           size: str = "", seed: int = -1, steps: int = 0,
-           model: str = "",
-           json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+def _image(
+    prompt: str,
+    output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
+    size: str = "",
+    seed: int = -1,
+    steps: int = 0,
+    model: str = "",
+    json_output: Annotated[bool, Parameter(name="--json")] = False,
+) -> int:
     """Generate one image with mflux and print where it went.
 
     Parameters
@@ -1225,14 +1386,20 @@ def _image(prompt: str, output: Annotated[str, Parameter(name=["--output", "-o"]
     json_output
         Emit the child's payload instead of one line.
     """
-    return media.image(prompt, out=output, size=size, seed=seed, steps=steps,
-                     model=model, json_output=json_output)
+    return media.image(
+        prompt, out=output, size=size, seed=seed, steps=steps, model=model, json_output=json_output
+    )
 
 
 @app.command(name="say", alias="speak")
-def _say(text: str, output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
-         voice: str = "", seed: int = 0, model: str = "",
-         json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+def _say(
+    text: str,
+    output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
+    voice: str = "",
+    seed: int = 0,
+    model: str = "",
+    json_output: Annotated[bool, Parameter(name="--json")] = False,
+) -> int:
     """Read one text aloud with Libra-TTS and write a 24 kHz WAV.
 
     Parameters
@@ -1250,14 +1417,19 @@ def _say(text: str, output: Annotated[str, Parameter(name=["--output", "-o"])] =
     json_output
         Emit the child's payload instead of one line.
     """
-    return media.say(text, out=output, voice=voice, seed=seed, model=model,
-                   json_output=json_output)
+    return media.say(text, out=output, voice=voice, seed=seed, model=model, json_output=json_output)
 
 
 @app.command(name="video")
-def _video(prompt: str, output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
-           size: str = "", frames: int = 0, seed: int = -1, model: str = "",
-           json_output: Annotated[bool, Parameter(name="--json")] = False) -> int:
+def _video(
+    prompt: str,
+    output: Annotated[str, Parameter(name=["--output", "-o"])] = "",
+    size: str = "",
+    frames: int = 0,
+    seed: int = -1,
+    model: str = "",
+    json_output: Annotated[bool, Parameter(name="--json")] = False,
+) -> int:
     """Render one LTX-2.5 clip with sound, and print where it went.
 
     Parameters
@@ -1277,8 +1449,15 @@ def _video(prompt: str, output: Annotated[str, Parameter(name=["--output", "-o"]
     json_output
         Emit the child's payload instead of one line.
     """
-    return media.video(prompt, out=output, size=size, frames=frames, seed=seed,
-                     model=model, json_output=json_output)
+    return media.video(
+        prompt,
+        out=output,
+        size=size,
+        frames=frames,
+        seed=seed,
+        model=model,
+        json_output=json_output,
+    )
 
 
 @app.command(name="rm")
@@ -1288,18 +1467,24 @@ def _rm(name: str) -> int:
 
 
 @app.command(name="sync")
-def _sync(action: Literal["status", "pull", "mirror", "prune", "audit"] = "status",
-          models: list[str] | None = None, dry_run: bool = False) -> int:
+def _sync(
+    action: Literal["status", "pull", "mirror", "prune", "audit", "token"] = "status",
+    models: list[str] | None = None,
+    dry_run: bool = False,
+) -> int:
     """Copy this Mac's models to the peer, or report what the peer lacks.
 
     Parameters
     ----------
     action
-        status reports; pull re-downloads on the peer; mirror rsyncs the bytes.
+        status reports; pull re-downloads on the peer; mirror rsyncs the bytes;
+        token gives the pair one agent token (copies it to the peer, reloads
+        there, and verifies).
     models
         Names to act on. Default is every model the peer is missing.
     dry_run
-        Show what mirror would transfer without transferring.
+        Show what mirror would transfer, or what token would write, without
+        changing anything.
     """
     from .sync import cmd_sync
 

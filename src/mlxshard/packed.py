@@ -25,7 +25,11 @@ import os
 from pathlib import Path
 
 from .config import (
-    API_HOST, CLUSTER_DEFAULT, LAMQ_CONTEXT, LAMQ_PY, PACKED_FORMAT_PREFIX,
+    API_HOST,
+    CLUSTER_DEFAULT,
+    LAMQ_CONTEXT,
+    LAMQ_PY,
+    PACKED_FORMAT_PREFIX,
     Cluster,
 )
 
@@ -41,9 +45,7 @@ def is_packed(model_path: str | os.PathLike) -> bool:
     runtime that cannot load it produces a confusing error instead of a clear one.
     """
     try:
-        manifest = json.loads(
-            (Path(model_path) / "manifest.json").read_text()
-        )
+        manifest = json.loads((Path(model_path) / "manifest.json").read_text())
     except (OSError, ValueError):
         return False
     fmt = manifest.get("format")
@@ -68,8 +70,13 @@ def python_available() -> bool:
     return LAMQ_PY.is_file()
 
 
-def serve_argv(cluster: Cluster = CLUSTER_DEFAULT, model_path: str = "",
-               *, drafter: str = "", port: int | None = None) -> list[str]:
+def serve_argv(
+    cluster: Cluster = CLUSTER_DEFAULT,
+    model_path: str = "",
+    *,
+    drafter: str = "",
+    port: int | None = None,
+) -> list[str]:
     """The `lamq serve` argv for a packed checkpoint.
 
     `--no-verify` is deliberately NOT passed: the runtime checks packed checksums
@@ -77,11 +84,19 @@ def serve_argv(cluster: Cluster = CLUSTER_DEFAULT, model_path: str = "",
     verification gate exists to catch.
     """
     argv = [
-        str(LAMQ_PY), "-m", "runtime_mlx", "serve", model_path,
-        "--host", API_HOST,
-        "--port", str(port or cluster.api_port),
-        "--context", str(LAMQ_CONTEXT),
-        "--max-tokens", "8192",
+        str(LAMQ_PY),
+        "-m",
+        "runtime_mlx",
+        "serve",
+        model_path,
+        "--host",
+        API_HOST,
+        "--port",
+        str(port or cluster.api_port),
+        "--context",
+        str(LAMQ_CONTEXT),
+        "--max-tokens",
+        "8192",
     ]
     if drafter:
         argv += ["--drafter", drafter]
@@ -129,9 +144,13 @@ def drafter_for(model_path: str | os.PathLike) -> str:
     except OSError:
         siblings = []
     prefixed = sorted(
-        (p for p in siblings
-         if p.is_dir() and p.name.endswith("-drafter")
-         and resolved.name.startswith(p.name[: -len("-drafter")])),
+        (
+            p
+            for p in siblings
+            if p.is_dir()
+            and p.name.endswith("-drafter")
+            and resolved.name.startswith(p.name[: -len("-drafter")])
+        ),
         key=lambda p: len(p.name),
         reverse=True,
     )

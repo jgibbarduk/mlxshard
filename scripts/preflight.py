@@ -19,6 +19,7 @@ Usage:
 
 Exit 0 if it fits, 1 if it does not, 2 if the size cannot be determined.
 """
+
 import argparse
 import json
 import os
@@ -53,10 +54,15 @@ def working_set() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
-    ap.add_argument("--fraction", type=float, default=0.85,
-                    help="usable fraction of the working set (default 0.85)")
-    ap.add_argument("--ranks", type=int, default=2,
-                    help="tensor-parallel ranks the model is split across")
+    ap.add_argument(
+        "--fraction",
+        type=float,
+        default=0.85,
+        help="usable fraction of the working set (default 0.85)",
+    )
+    ap.add_argument(
+        "--ranks", type=int, default=2, help="tensor-parallel ranks the model is split across"
+    )
     args = ap.parse_args()
 
     path = Path(os.path.expanduser(args.model))
@@ -77,17 +83,24 @@ def main() -> int:
     per_rank = gib / max(args.ranks, 1)
     ws = working_set()
     budget = ws * args.fraction
-    print(f"preflight: weights      {gib:6.2f} GiB total, {per_rank:6.2f} GiB/rank "
-          f"over {args.ranks} ranks")
+    print(
+        f"preflight: weights      {gib:6.2f} GiB total, {per_rank:6.2f} GiB/rank "
+        f"over {args.ranks} ranks"
+    )
     print(f"preflight: working set   {ws / (1 << 30):6.2f} GiB")
     print(f"preflight: budget ({args.fraction:.0%})   {budget / (1 << 30):6.2f} GiB")
 
     if per_rank > budget:
         over = per_rank - budget / (1 << 30)
-        print(f"preflight: DOES NOT FIT - per-rank shard over budget by {over:.2f} GiB",
-              file=sys.stderr)
-        print("preflight: use a smaller quant, or raise the Metal wired limit with "
-              "`sudo sysctl iogpu.wired_limit_mb=<MiB>`", file=sys.stderr)
+        print(
+            f"preflight: DOES NOT FIT - per-rank shard over budget by {over:.2f} GiB",
+            file=sys.stderr,
+        )
+        print(
+            "preflight: use a smaller quant, or raise the Metal wired limit with "
+            "`sudo sysctl iogpu.wired_limit_mb=<MiB>`",
+            file=sys.stderr,
+        )
         return 1
 
     print("preflight: fits")

@@ -72,7 +72,7 @@ SUPERVISED_LOG = str(LOGS / "supervised.log")
 #: A real directory outside the tree makes that impossible.
 #: Rebuild with: uv venv --python 3.12 ~/mlxshard/.venv, then
 #: uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
-VENV_PY = (HOME / "mlxshard" / ".venv" / "bin" / "python")
+VENV_PY = HOME / "mlxshard" / ".venv" / "bin" / "python"
 
 #: The second Mac, as an ssh target (`user@host` or a `~/.ssh/config` alias).
 #:
@@ -80,21 +80,159 @@ VENV_PY = (HOME / "mlxshard" / ".venv" / "bin" / "python")
 #: tool that assumes a second machine fails on every single-Mac install with an
 #: ssh error that names a host the user never configured. Set it when the peer
 #: exists; `sync`, `pull`'s mirror step and shard launches then use it.
-PEER = os.environ.get("MLX_PEER", "").strip()
+#:
+#: No module-level constant holds it: `peer_config()` is the one reader and
+#: `Cluster.peer` its one caller, so an env change and a `config.json` edit are
+#: seen by a running process rather than frozen at import.
 
 #: Where the peer keeps its copy of the cluster directory. Only consulted when a
 #: peer is configured; the peer's own `MLX_CLUSTER` is the authority for paths
 #: the peer resolves itself.
 PEER_ROOT = os.environ.get("MLX_PEER_ROOT", "~/mlx-cluster")
 
+
+def peer_config() -> str:
+    """The effective peer, re-read on every call: `MLX_PEER`, then config.json.
+
+    THE ONE source for "what is the peer". `Cluster.peer` calls this property
+    on every access, so an edit to `CLUSTER_CONFIG` (or a changed `MLX_PEER`)
+    reaches a running daemon and a `/reload` without a process restart. Env
+    wins over the file so an operator can override a daemon's config without
+    editing it, and a test can pin either.
+
+    A missing or damaged file is an empty peer, not an error: one Mac is a
+    complete install, and a command that needs a peer fails loudly at the point
+    it needs one.
+    """
+    from_env = os.environ.get("MLX_PEER", "").strip()
+    if from_env:
+        return from_env
+    try:
+        blob = json.loads(CLUSTER_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    peer = blob.get("peer") if isinstance(blob, dict) else ""
+    return peer.strip() if isinstance(peer, str) else ""
+
+
+#: The node agent's port — the CONTROL plane read. Deliberately NOT 8420
+#: (`API_PORT`, the data plane): the SUPERVISOR binds 8420 and serves clients
+#: there, while the model it starts binds `api_port + 1` (8421, the private
+#: upstream). Two owners of one port fail with `Address already in use`, which
+#: reads as a broken pair rather than a config error. The two planes also have
+#: deliberately different exposure (docs/plans/2026-11-29-node-agent-plan.md,
+#: "The security model in one place"): the agent is the wide, token-authenticated
+#: listener; the model server is confined to Thunderbolt + loopback.
+#:
+#: 8422, not 8421: the supervisor starts the model on `api_port + 1`, so the
+#: model upstream RESERVES 8421. A collision there made the second service to
+#: start die with `Address already in use`, surfacing as cli.py's 420 s "pair did
+#: not generate" — the three ports must stay distinct:
+#: 8420 clients/api, 8421 model upstream, 8422 agent.
+AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8422"))
+
+#: Bearer token the agent's clients present. The agent refuses to start without
+#: it; it is the one convention for local service auth.
+AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.token")
+
+#: launchd label for the per-node agent. Distinct from the supervisor's so both
+#: services can be installed at once.
+AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "net.dingous.mlxshard-agent")
+
+#: Optional explicit target for the peer's agent: `host[:port]`, NOT a URL, e.g.
+#: `MLX_AGENT_URL=10.99.0.2:8422`. `MLX_PEER` is an ssh target, and an ssh alias
+#: will not resolve for a plain HTTP client; when the peer's name is not a
+#: literal IP this names it. An `http://…` spelling breaks `HTTPConnection`
+#: (Errno 8) and a non-literal name is 403'd by the Host allowlist, so
+#: `agentclient._parse_target` refuses both with a diagnosis rather than letting
+#: them become a silent empty peer. See plan row 6h.
+AGENT_URL = os.environ.get("MLX_AGENT_URL", "").strip()
+
+
+def peer_agent_host(peer: str = "") -> str:
+    """The address this Mac dials to reach the PEER's agent: the ONE spelling.
+
+    `MLX_AGENT_URL` wins when set (the ssh alias that is not a literal IP, and
+    so cannot be dialled); otherwise the peer's ssh target minus its `user@`.
+    Three call sites previously wrote `peer.rsplit("@", 1)[-1]` by hand, and only
+    one of them consulted `AGENT_URL` — so the alias a pair with a non-literal
+    peer name depends on was honoured on the token path and quietly ignored on
+    the read path, which is the failure the variable exists to prevent.
+
+    Derived rather than copied for the same reason as `SRC_ROOT`: each copy is
+    separately plausible, and they drift the day one gains a rule.
+    """
+    return AGENT_URL or (peer or peer_config()).rsplit("@", 1)[-1].strip()
+
+
+#: The one cluster config file, read by `peer_config()`. A daemon reads this
+#: rather than trusting the shell environment, because launchd does not run direnv.
+CLUSTER_CONFIG = CLUSTER / "config.json"
+
+
+def set_peer(peer: str) -> None:
+    """Record `peer` in `CLUSTER_CONFIG`, preserving any other keys.
+
+    The WRITER beside `peer_config()`'s reader: one module owns this file, so
+    there is exactly one precedence rule and one spelling of the key. Merged
+    through `store.update_json` (locked read-modify-write, atomic publish) rather
+    than rewritten, because the file is the future home of other settings and a
+    wholesale rewrite would drop them.
+
+    0600, not `update_json`'s 0644 default: the value names a host on this
+    network, the same reason the token is 0600.
+
+    `set_peer("")` is a REMOVAL of the key, not an empty string: `peer_config()`
+    treats a missing key and an empty one alike, and dropping the key leaves no
+    stale host for a future reader to trip over.
+
+    A file that EXISTS but does not parse is REFUSED, not overwritten. This is
+    the first writer that persists cluster state here; `read_json` is
+    deliberately forgiving (missing and damaged both yield the default), which
+    for a reader is right and for a writer would silently discard recoverable
+    keys. The sentinel default makes the two distinguishable INSIDE
+    `update_json`'s lock, reusing its one parser rather than adding a second.
+    """
+    from .store import update_json
+
+    def merge(blob: object) -> dict:
+        if blob is _UNREADABLE and CLUSTER_CONFIG.exists():
+            raise ValueError(
+                f"{CLUSTER_CONFIG} exists but is not valid JSON; refusing to "
+                f"overwrite it — repair or remove the file first"
+            )
+        current = blob if isinstance(blob, dict) else {}
+        if peer.strip():
+            current["peer"] = peer.strip()
+        else:
+            current.pop("peer", None)
+        return current
+
+    update_json(CLUSTER_CONFIG, merge, default=_UNREADABLE, mode=0o600)
+
+
+#: Distinct from `None` and from any JSON value, so `set_peer` can tell "no file"
+#: from "a file `read_json` could not parse" (both otherwise return the default).
+_UNREADABLE = object()
+
+
 API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
 
-#: Address the server binds. Loopback by default: the API has no authentication
-#: (`auth: none` in omp's provider), so binding 0.0.0.0 publishes an unauthenticated
-#: endpoint to the whole LAN — every machine on it can spend this pair's GPU and
-#: read its models. Opening it is a deliberate act, not a side effect:
+#: Address an UNSERVED, direct server binds. Loopback by default: the API has no
+#: authentication (`auth: none` in omp's provider), so binding 0.0.0.0 publishes
+#: an unauthenticated endpoint to the whole LAN — every machine on it can spend
+#: this pair's GPU and read its models.
+#:
+#: `MLX_API_HOST` is honoured by a non-supervised launch (`mlxshard use MODEL`,
+#: `mlxshard serve`), where opening the LAN is the user's explicit act:
 #:   MLX_API_HOST=0.0.0.0 mlxshard use MODEL
 #: and then clients reach it at http://<this-mac-on-the-LAN>:8420/v1.
+#:
+#: It is NOT honoured by the SUPERVISOR, which autostart installs by default:
+#: `supervisor._supervised_argv` pins the supervised upstream's `--host` to
+#: 127.0.0.1, because the supervisor forwards only to loopback. Exporting this
+#: variable for the old LAN setup therefore cannot publish the unauthenticated
+#: model behind the supervisor.
 API_HOST = os.environ.get("MLX_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
 RING_PORT = int(os.environ.get("MLX_RING_PORT", "5555"))
 
@@ -146,8 +284,17 @@ SERVER_PATTERN = "mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq 
 #: a runtime that vanishes with an unmounted volume fails in a way that reads
 #: like a broken model.
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LAMQ_PY = Path(os.environ.get(
-    "MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
+
+#: The import root: what goes on `PYTHONPATH` so `import mlxshard` resolves.
+#:
+#: The ONE spelling of "where is the code". `parents[N]` was previously written
+#: out at three call sites, one of them misnamed `repo_root` while holding a
+#: src-root value; a fourth spelling is how the launch path and the installed
+#: plist drift apart without any test noticing, because each copy is separately
+#: plausible. Derived from `REPO_ROOT` so the two can never disagree.
+SRC_ROOT = REPO_ROOT / "src"
+
+LAMQ_PY = Path(os.environ.get("MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
 
 #: Context window a packed model is served with. `lamq serve` defaults to the
 #: same number, but it is passed explicitly so omp's fallback (used when a model's
@@ -293,7 +440,12 @@ def hostfile_ports(path: Path = HOSTFILE) -> list[int]:
 class Cluster:
     """Where the two halves live. Injected so tests need no real machines."""
 
-    peer: str = PEER
+    #: An explicit peer for tests and one-off commands. Real callers leave it
+    #: empty and read `peer`, which consults `peer_config()` — the ONE source
+    #: for "what is the peer", re-read on every access so an edit to
+    #: `CLUSTER_CONFIG` (or `MLX_AGENT_URL`'s companion `MLX_PEER`) reaches a
+    #: running daemon. A frozen field bound at import would be a second source.
+    peer_override: str = ""
     peer_root: str = PEER_ROOT
     venv_py: Path = VENV_PY
     hostfile: Path = HOSTFILE
@@ -302,6 +454,11 @@ class Cluster:
     #: The Thunderbolt interface carrying the ring, e.g. en4.
     local_iface: str = "en4"
     remote_path: str = REMOTE_PATH
+
+    @property
+    def peer(self) -> str:
+        """The effective peer: the override, else `MLX_PEER`, else config.json."""
+        return self.peer_override.strip() or peer_config()
 
     @property
     def peer_configured(self) -> bool:
@@ -386,6 +543,7 @@ class ModePolicy:
 # --------------------------------------------------------------------------
 # Reading a model's config
 # --------------------------------------------------------------------------
+
 
 def read_config(model_path: str) -> dict:
     """A model directory's `config.json`, or {} when it cannot be read.
@@ -548,7 +706,10 @@ def _run_probe(target: str, python: Path | None) -> dict[str, dict]:
     try:
         out = subprocess.run(
             [str(python), "-c", _CAPABILITIES_PROBE, target],
-            capture_output=True, text=True, timeout=300, check=False,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return {}

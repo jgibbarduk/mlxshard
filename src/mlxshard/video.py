@@ -76,7 +76,7 @@ COMPANION_HINT = (
 #: stderr lines carried by `ClipFailed`: enough for a real traceback.
 _STDERR_TAIL = 40
 
-_CHILD_BODY = r'''
+_CHILD_BODY = r"""
 import json
 import sys
 import time
@@ -156,7 +156,7 @@ def main() -> None:
 
 
 main()
-'''
+"""
 
 _CHILD = with_sentinel(_CHILD_BODY)
 
@@ -212,15 +212,17 @@ def is_video(model_path: str | os.PathLike) -> bool:
     root = Path(model_path)
     if (root / "split_model.json").is_file():
         return True
-    return ((root / "transformer-distilled.safetensors").is_file()
-            and (root / "connector.safetensors").is_file())
+    return (root / "transformer-distilled.safetensors").is_file() and (
+        root / "connector.safetensors"
+    ).is_file()
 
 
 def is_video_files(paths) -> bool:
     """`is_video` over a Hub tree listing, for `pull`'s peer decision."""
     names = {str(p) for p in paths}
     return "split_model.json" in names or (
-        "transformer-distilled.safetensors" in names and "connector.safetensors" in names)
+        "transformer-distilled.safetensors" in names and "connector.safetensors" in names
+    )
 
 
 def needs_low_ram(model_path: str | os.PathLike) -> bool:
@@ -238,11 +240,20 @@ def needs_low_ram(model_path: str | os.PathLike) -> bool:
     return weights > working_set * pair.SINGLE_RANK_BUDGET
 
 
-def clip_argv(python: str | os.PathLike, model_path: str | os.PathLike, *,
-              prompt: str, out: str | os.PathLike, width: int, height: int,
-              frames: int, frame_rate: int, seed: int,
-              low_ram: bool | None = None,
-              gemma: str = "") -> list[str]:
+def clip_argv(
+    python: str | os.PathLike,
+    model_path: str | os.PathLike,
+    *,
+    prompt: str,
+    out: str | os.PathLike,
+    width: int,
+    height: int,
+    frames: int,
+    frame_rate: int,
+    seed: int,
+    low_ram: bool | None = None,
+    gemma: str = "",
+) -> list[str]:
     """The `python -c` argv that renders one clip in a fresh process.
 
     Pure when `low_ram` is passed, so the payload is inspectable without loading
@@ -267,8 +278,7 @@ def clip_argv(python: str | os.PathLike, model_path: str | os.PathLike, *,
     return [str(python), "-c", _CHILD, json.dumps(payload)]
 
 
-def default_output(prompt: str, seed: int, *,
-                   directory: str | os.PathLike | None = None) -> Path:
+def default_output(prompt: str, seed: int, *, directory: str | os.PathLike | None = None) -> Path:
     """`<directory>/<slug>-<seed>.mp4`, `~/Movies/mlxshard/` by default.
 
     The seed is in the name because a clip is minutes of GPU time and a re-run
@@ -281,14 +291,32 @@ def default_output(prompt: str, seed: int, *,
     return folder / f"{kinds.slug(prompt, fallback='clip')}-{seed}.mp4"
 
 
-def clip(python: str | os.PathLike, model_path: str | os.PathLike, *,
-         prompt: str, out: str | os.PathLike, width: int, height: int,
-         frames: int, frame_rate: int, seed: int,
-         low_ram: bool | None = None) -> dict:
+def clip(
+    python: str | os.PathLike,
+    model_path: str | os.PathLike,
+    *,
+    prompt: str,
+    out: str | os.PathLike,
+    width: int,
+    height: int,
+    frames: int,
+    frame_rate: int,
+    seed: int,
+    low_ram: bool | None = None,
+) -> dict:
     """Render one clip and return the child's payload."""
-    argv = clip_argv(python, model_path, prompt=prompt, out=out, width=width,
-                     height=height, frames=frames, frame_rate=frame_rate,
-                     seed=seed, low_ram=low_ram)
+    argv = clip_argv(
+        python,
+        model_path,
+        prompt=prompt,
+        out=out,
+        width=width,
+        height=height,
+        frames=frames,
+        frame_rate=frame_rate,
+        seed=seed,
+        low_ram=low_ram,
+    )
     completed = subprocess.run(argv, capture_output=True, text=True)
     result = parse_result(completed.returncode, completed.stdout)
     if result is None:
@@ -296,8 +324,9 @@ def clip(python: str | os.PathLike, model_path: str | os.PathLike, *,
     return result
 
 
-def test_gates(model_path: str | os.PathLike, python: str | os.PathLike, *,
-               directory: str | os.PathLike) -> dict[str, bool]:
+def test_gates(
+    model_path: str | os.PathLike, python: str | os.PathLike, *, directory: str | os.PathLike
+) -> dict[str, bool]:
     """Prove the runtime loads the pack and renders one clip.
 
     Both gates come from ONE child: a clip is minutes, so proving `load`
@@ -313,9 +342,17 @@ def test_gates(model_path: str | os.PathLike, python: str | os.PathLike, *,
     out.unlink(missing_ok=True)
     log("  one 480p clip, ~4 minutes on this class of Mac")
     try:
-        clip(python, model_path, prompt=kinds.GATE_PROMPT, out=out,
-             width=GATE_WIDTH, height=GATE_HEIGHT, frames=0,
-             frame_rate=DEFAULT_FRAME_RATE, seed=kinds.GATE_SEED)
+        clip(
+            python,
+            model_path,
+            prompt=kinds.GATE_PROMPT,
+            out=out,
+            width=GATE_WIDTH,
+            height=GATE_HEIGHT,
+            frames=0,
+            frame_rate=DEFAULT_FRAME_RATE,
+            seed=kinds.GATE_SEED,
+        )
     except ClipFailed as exc:
         log(f"  clip failed: {exc}")
         return {"load": False, "clip": False}

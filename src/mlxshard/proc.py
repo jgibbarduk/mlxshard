@@ -47,7 +47,7 @@ def parse_result(returncode: int, stdout: str) -> dict | None:
         if not line.startswith(RESULT_PREFIX):
             continue
         try:
-            payload = json.loads(line[len(RESULT_PREFIX):])
+            payload = json.loads(line[len(RESULT_PREFIX) :])
         except ValueError:
             return None
         return payload if isinstance(payload, dict) else None

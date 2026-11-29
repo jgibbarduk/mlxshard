@@ -31,21 +31,30 @@ class TestFacts:
     def test_moe_model_is_labelled(self, tmp_path):
         """A 30B-A3B MoE must not read as a dense model: its active-parameter
         count changes what sharding costs, which is the whole matrix finding."""
-        p = _write(tmp_path, {"model_type": "qwen3_moe", "num_hidden_layers": 48,
-                              "num_experts": 128}, 12.4)
+        p = _write(
+            tmp_path, {"model_type": "qwen3_moe", "num_hidden_layers": 48, "num_experts": 128}, 12.4
+        )
         assert model_ops.model_facts(p).kind == "MoE"
 
     def test_moe_detected_from_moe_intermediate_size(self, tmp_path):
         """Some converters drop num_experts but keep moe_intermediate_size."""
-        p = _write(tmp_path, {"model_type": "glm4_moe_lite",
-                              "num_hidden_layers": 47,
-                              "moe_intermediate_size": 768}, 15.7)
+        p = _write(
+            tmp_path,
+            {"model_type": "glm4_moe_lite", "num_hidden_layers": 47, "moe_intermediate_size": 768},
+            15.7,
+        )
         assert model_ops.model_facts(p).kind == "MoE"
 
     def test_multimodal_wrapper_reads_the_text_block(self, tmp_path):
         """A vision/MTP wrapper nests the facts one level down."""
-        p = _write(tmp_path, {"model_type": "inkling", "text_config": {
-            "model_type": "qwen3", "num_hidden_layers": 32}}, 12.8)
+        p = _write(
+            tmp_path,
+            {
+                "model_type": "inkling",
+                "text_config": {"model_type": "qwen3", "num_hidden_layers": 32},
+            },
+            12.8,
+        )
         f = model_ops.model_facts(p)
         assert f.arch == "qwen3"
         assert f.layers == 32
@@ -73,8 +82,11 @@ class TestListTable:
         monkeypatch.setattr(m, "_models_root", lambda: tmp_path, raising=False)
         for name, cfg, gib in (
             ("dense-7b", {"model_type": "qwen3", "num_hidden_layers": 40}, 7.7),
-            ("moe-30b", {"model_type": "qwen3_moe", "num_hidden_layers": 48,
-                         "num_experts": 128}, 12.4),
+            (
+                "moe-30b",
+                {"model_type": "qwen3_moe", "num_hidden_layers": 48, "num_experts": 128},
+                12.4,
+            ),
         ):
             _write(tmp_path, cfg, gib, name=name)
 

@@ -22,9 +22,19 @@ from collections.abc import Callable
 
 #: Columns as recorded; kept explicit so an old DB is extended, not broken.
 _COLUMNS = (
-    "model", "arch", "kind", "layers", "gib", "mode", "ctx",
-    "prefill_s", "decode_tps", "repeat", "measured_at",
+    "model",
+    "arch",
+    "kind",
+    "layers",
+    "gib",
+    "mode",
+    "ctx",
+    "prefill_s",
+    "decode_tps",
+    "repeat",
+    "measured_at",
 )
+
 
 #: Schema migrations, one rung per version, applied ascending from whatever the
 #: file records. A ladder rather than a single CREATE so a database written by an
@@ -93,16 +103,16 @@ def _connect(path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT)")
-    row = conn.execute(
-        "SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
+    row = conn.execute("SELECT value FROM _meta WHERE key = 'schema_version'").fetchone()
     current = int(row[0]) if row and str(row[0]).isdigit() else 0
     if current < SCHEMA_VERSION:
         for migration in MIGRATIONS:
             if migration.version > current:
                 migration.apply(conn)
                 conn.execute(
-                    "INSERT OR REPLACE INTO _meta (key, value) "
-                    "VALUES ('schema_version', ?)", (str(migration.version),))
+                    "INSERT OR REPLACE INTO _meta (key, value) VALUES ('schema_version', ?)",
+                    (str(migration.version),),
+                )
                 conn.commit()
     return conn
 
@@ -127,8 +137,14 @@ def record(path, row: dict) -> None:
         conn.close()
 
 
-def query(path, *, model: str | None = None, mode: str | None = None,
-          min_ctx: int | None = None, limit: int = 500) -> list[dict]:
+def query(
+    path,
+    *,
+    model: str | None = None,
+    mode: str | None = None,
+    min_ctx: int | None = None,
+    limit: int = 500,
+) -> list[dict]:
     """Measurements newest first, optionally filtered.
 
     A missing or unreadable database yields [] rather than an exception: this
@@ -154,8 +170,7 @@ def query(path, *, model: str | None = None, mode: str | None = None,
             params.append(min_ctx)
         clause = f"WHERE {' AND '.join(where)}" if where else ""
         rows = conn.execute(
-            f"SELECT * FROM measurement {clause} "
-            f"ORDER BY measured_at DESC LIMIT ?",
+            f"SELECT * FROM measurement {clause} ORDER BY measured_at DESC LIMIT ?",
             (*params, limit),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -177,7 +192,7 @@ def summary(path, *, model: str | None = None) -> list[dict]:
     """
     rows = query(path, model=model, limit=10_000)
     latest: dict[tuple[str, str], dict] = {}
-    for row in rows:                       # newest first, so first sighting wins
+    for row in rows:  # newest first, so first sighting wins
         key = (row["model"], row["mode"])
         if key not in latest:
             latest[key] = row
@@ -190,12 +205,14 @@ def summary(path, *, model: str | None = None) -> list[dict]:
             continue
         s_decode, h_decode = single.get("decode_tps"), shard.get("decode_tps")
         s_prefill, h_prefill = single.get("prefill_s"), shard.get("prefill_s")
-        out.append({
-            "model": model,
-            "kind": single.get("kind") or shard.get("kind") or "",
-            "decode_ratio": (h_decode / s_decode) if s_decode and h_decode else None,
-            "prefill_ratio": (s_prefill / h_prefill) if s_prefill and h_prefill else None,
-            "single_decode": s_decode,
-            "shard_decode": h_decode,
-        })
+        out.append(
+            {
+                "model": model,
+                "kind": single.get("kind") or shard.get("kind") or "",
+                "decode_ratio": (h_decode / s_decode) if s_decode and h_decode else None,
+                "prefill_ratio": (s_prefill / h_prefill) if s_prefill and h_prefill else None,
+                "single_decode": s_decode,
+                "shard_decode": h_decode,
+            }
+        )
     return out

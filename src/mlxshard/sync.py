@@ -24,13 +24,15 @@ a copy on the peer would be bytes that can never participate in a ring.
 
 from __future__ import annotations
 
+import base64
 import shlex
 import sys
 
 from .config import CLUSTER_DEFAULT, model_dir
 from .registry import load_registry
-from .shell import Shell, log
+from .shell import PROBE_BUDGETS, Shell, int_field, log, run_shell_local, transport_answer
 from .store import read_json, update_json
+
 
 #: Names that are not servable models and must never be synced.
 def _skippable(name: str) -> bool:
@@ -40,8 +42,51 @@ def _skippable(name: str) -> bool:
     return name.endswith("-drafter") or packed.is_packed(model_dir(name))
 
 
-def local_models() -> list[str]:
-    """Model directories this Mac has, minus what the peer could not use."""
+def _models_command() -> str:
+    """The one listing of a models directory: name and KiB per model dir.
+
+    The peer's agent answers with `local_models()`, so one command text serves
+    both machines by construction: this process runs it here, and the same
+    function runs it there. Two strings could describe one directory two ways.
+    """
+    return (
+        f"for d in {shlex.quote(str(model_dir('')))}/*/; do "
+        f'[ -d "$d" ] && printf "%s %s\\n" "$(basename "$d")" "$(du -sk "$d" | cut -f1)"; '
+        f"done 2>/dev/null"
+    )
+
+
+def _parse_models(out: str) -> dict[str, int]:
+    """`name KiB` lines to name -> bytes."""
+    found: dict[str, int] = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            found[parts[0]] = int(parts[1]) * 1024
+    return found
+
+
+def _free_command() -> str:
+    """The one free-space probe, in KiB. The peer's agent runs the same one."""
+    return f"df -k {shlex.quote(str(model_dir('')))} | tail -1 | awk '{{print $4}}'"
+
+
+def _parse_free(out: str) -> int:
+    """KiB from the free-space probe, converted to bytes; 0 when unparseable."""
+    try:
+        return int((out or "").strip()) * 1024
+    except ValueError:
+        return 0
+
+
+def synced_model_names() -> list[str]:
+    """Model directories this Mac has, minus what the peer could not use.
+
+    Named for what it does rather than `local_models`: that name now belongs to
+    the probe that reports this machine's models the way `peer_models` reports
+    the peer's, and two different questions under one name is how callers end up
+    comparing a list to a dict.
+    """
     from .registry import _is_drafter
 
     root = model_dir("")
@@ -52,27 +97,36 @@ def local_models() -> list[str]:
     return [n for n in entries if not _skippable(n) and not _is_drafter(root / n)]
 
 
+def local_models(shell: Shell | None = None) -> dict[str, int]:
+    """Model directory name -> bytes on THIS machine.
+
+    The same listing `peer_models` asks the peer for, run here. Before this,
+    every probe in the package was remote-only, so a process on the peer could
+    not report its own models without ssh-ing back.
+    """
+    result = run_shell_local(shell or Shell(), _models_command(), timeout=PROBE_BUDGETS["models"])
+    return _parse_models(result.stdout or "")
+
+
 def peer_models(shell: Shell) -> dict[str, int]:
     """Model directory name -> bytes on the peer, or empty when unreachable.
 
     Bytes, not just names: an rsync killed partway, or a pull that died, leaves a
     directory that exists and is short. A name-only check called a 15 GiB
     fragment of a 18 GiB model "present" and then reported nothing to sync.
+
+    The read path is the agent and nothing else. None means the question could
+    not be asked, and that is reported as {}, the contract every caller already
+    handles; there is no ssh branch to fall back to.
     """
-    res = shell.remote(
-        f'for d in {shlex.quote(str(model_dir("")))}/*/; do '
-        f'[ -d "$d" ] && printf "%s %s\\n" "$(basename "$d")" "$(du -sk "$d" | cut -f1)"; '
-        f'done 2>/dev/null',
-        timeout=120,
-    )
-    if res.returncode != 0:
+    answer = transport_answer(shell, "models")
+    if answer is None:
         return {}
-    found: dict[str, int] = {}
-    for line in (res.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1].isdigit():
-            found[parts[0]] = int(parts[1]) * 1024
-    return found
+    return {
+        str(name): int(size)
+        for name, size in answer.items()
+        if isinstance(size, int) and not isinstance(size, bool)
+    }
 
 
 def local_bytes(name: str) -> int:
@@ -102,32 +156,43 @@ def missing_on_peer(shell: Shell) -> list[str]:
     present = peer_models(shell)
     if not present:
         # An empty listing is indistinguishable from a broken link here, and
-        # syncing everything because ssh failed would move terabytes.
+        # syncing everything because the peer went silent would move terabytes.
         return []
     short: list[str] = []
-    for name in local_models():
+    for name in synced_model_names():
         have = present.get(name)
         if have is None:
             short.append(name)
             continue
         want = local_bytes(name)
         if want and have < want - INCOMPLETE_SLACK_BYTES:
-            log(f"{name}: peer copy is {have / 2**30:.1f} GiB of "
-                f"{want / 2**30:.1f} GiB — incomplete")
+            log(
+                f"{name}: peer copy is {have / 2**30:.1f} GiB of "
+                f"{want / 2**30:.1f} GiB — incomplete"
+            )
             short.append(name)
     return short
 
 
+def local_free_bytes(shell: Shell | None = None) -> int:
+    """Free bytes on THIS machine's models volume, or 0 when unmeasurable.
+
+    The local half of `peer_free_bytes`, sharing its command and parser so the
+    two halves cannot disagree about what "free" means.
+    """
+    result = run_shell_local(shell or Shell(), _free_command(), timeout=PROBE_BUDGETS["free"])
+    return _parse_free(result.stdout)
+
+
 def peer_free_bytes(shell: Shell) -> int:
-    """Free bytes on the peer's models volume, or 0 when unmeasurable."""
-    res = shell.remote(
-        f'df -k {shlex.quote(str(model_dir("")))} | tail -1 | awk \'{{print $4}}\'',
-        timeout=60,
-    )
-    try:
-        return int((res.stdout or "").strip()) * 1024
-    except ValueError:
+    """Free bytes on the peer's models volume, or 0 when unmeasurable.
+
+    The agent answers or the answer is 0; the read path has no ssh branch.
+    """
+    answer = transport_answer(shell, "free")
+    if answer is None:
         return 0
+    return int_field(answer, "bytes", 0)
 
 
 def pull_to_peer(names: list[str], shell: Shell) -> int:
@@ -143,8 +208,11 @@ def pull_to_peer(names: list[str], shell: Shell) -> int:
         from .models import PullPlan
 
         plan = PullPlan(
-            repo=entry.repo, name=entry.name, revision=entry.revision,
-            total_bytes=0, free_bytes=0,
+            repo=entry.repo,
+            name=entry.name,
+            revision=entry.revision,
+            total_bytes=0,
+            free_bytes=0,
         )
         log(f"{name}: pulling {entry.repo} on the peer")
         if _pull_peer(plan):
@@ -196,7 +264,7 @@ def pending_prunes(shell: Shell) -> list[str]:
     """Tombstoned models the peer still has. Empty when the link is down.
 
     An unreachable peer yields nothing on purpose: an empty listing cannot be told
-    apart from a failed ssh, and acting on that would report every tombstone as
+    apart from a silent agent, and acting on that would report every tombstone as
     already-cleaned or, worse, delete blindly.
     """
     present = peer_models(shell)
@@ -244,9 +312,11 @@ def mirror_to_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
     free = peer_free_bytes(shell)
     need = sum(local_bytes(n) for n in names)
     if free and need + DISK_HEADROOM_BYTES > free:
-        log(f"refusing: {need / 2**30:.1f} GiB to send plus "
+        log(
+            f"refusing: {need / 2**30:.1f} GiB to send plus "
             f"{DISK_HEADROOM_BYTES / 2**30:.0f} GiB headroom, peer has "
-            f"{free / 2**30:.1f} GiB free")
+            f"{free / 2**30:.1f} GiB free"
+        )
         return 0
 
     done = 0
@@ -258,20 +328,183 @@ def mirror_to_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
             # `/usr/bin/rsync` is on macOS 15+, so `sync mirror` exited 1 before
             # transferring anything on a stock Mac. Progress would be invisible
             # here regardless — `shell.local` captures the child's output.
-            "rsync", "-aL", "--ignore-existing",
-            "-e", "ssh -o BatchMode=yes",
+            "rsync",
+            "-aL",
+            "--ignore-existing",
+            "-e",
+            "ssh -o BatchMode=yes",
         ]
         if dry_run:
             argv.append("--dry-run")
         argv += [f"{source}/", target]
-        log(f"{name}: {'would mirror' if dry_run else 'mirroring'} "
-            f"{source.resolve()} -> peer")
+        log(f"{name}: {'would mirror' if dry_run else 'mirroring'} {source.resolve()} -> peer")
         res = shell.local(argv, timeout=7200)
         if res.returncode != 0:
             log(f"{name}: rsync failed: {(res.stderr or '')[-200:]}")
             continue
         done += 1
     return done
+
+
+#: The peer half of `sync token`: one program, on stdin, never argv, so neither
+#: the token nor any peer-resolved path is a shell word the peer's shell can
+#: expand. The new bytes are inlined as an ASCII-safe `bytes` literal because
+#: `python -` consumes the WHOLE of stdin as source: a secret appended after the
+#: program would be parsed as Python, not read. The program prints the OLD bytes
+#: base64-encoded (and nothing else) so the caller can present them to
+#: `/reload` — the peer agent still holds the old token in memory, and only
+#: those bytes authenticate a reload.
+_TOKEN_PROGRAM = """\
+import base64
+import sys
+from mlxshard import config, launchd, store
+
+new = __NEW__
+p = config.AGENT_TOKEN_FILE
+code, reason = launchd.token_state(p)
+if code == "permissive":
+    sys.stderr.write(reason + "\\n")
+    raise SystemExit(3)
+try:
+    old = p.read_bytes().strip()
+except OSError:
+    old = b""
+store.write_bytes_atomic(p, new, launchd.TOKEN_MODE)
+sys.stdout.write(base64.b64encode(old).decode("ascii"))
+"""
+
+
+def _token_program(new: bytes) -> str:
+    """The peer program with the new token inlined as a `bytes` literal."""
+    return _TOKEN_PROGRAM.replace("__NEW__", repr(new))
+
+
+def _peer_host(shell: Shell) -> str:
+    """The peer's agent address, derived the way `agentcli.agent_check` does.
+
+    An ssh target carries a user that an HTTP client cannot use, and
+    `agentclient` refuses a non-literal host with a diagnosis rather than letting
+    the Host allowlist 403 it. An explicit `MLX_AGENT_URL` names the peer when its
+    ssh name is not a literal address.
+    """
+    from . import config
+
+    return config.peer_agent_host(shell.cluster.peer)
+
+
+def _local_token() -> bytes | None:
+    """This Mac's token bytes, or None with a logged reason when unusable.
+
+    `launchd.token_state` is the ONE validity policy. A missing, empty or
+    permissive local token is never mirrored: sending an unusable secret would
+    spread a token the daemon refuses, and a missing one would overwrite the
+    peer's working copy with nothing.
+    """
+    from . import config, launchd
+
+    path = config.AGENT_TOKEN_FILE
+    code, reason = launchd.token_state(path)
+    if code != "ok":
+        log(f"token: not mirroring — {reason}")
+        return None
+    try:
+        raw = path.read_bytes().strip()
+    except OSError as exc:
+        log(f"token: not mirroring — cannot read {path}: {exc}")
+        return None
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # The bearer travels in a UTF-8 header; such a file cannot authenticate
+        # anyone, so copying it would only spread a broken secret.
+        log(
+            f"token: not mirroring — {path} is not UTF-8; rotate it on this Mac "
+            f"with `mlxshard agent install` after deleting it"
+        )
+        return None
+    return raw
+
+
+def mirror_token(shell: Shell, *, dry_run: bool = False) -> int:
+    """Write THIS Mac's agent token to the peer, reload there, and verify.
+
+    ORDER IS THE WHOLE FEATURE. The peer's agent holds the token it loaded AT
+    START in memory, and `/reload` is authenticated against THAT in-memory value.
+    So this reads the peer's CURRENT bytes first, then writes the new ones, then
+    POSTs `/reload` with the OLD bytes. Writing before reading, or reloading with
+    the new bytes, fails precisely in the state the command exists to fix — two
+    tokens that differ. The peer program therefore prints the OLD bytes it read
+    before overwriting, and this side presents exactly those to `/reload`.
+
+    The peer's write goes through `store.write_bytes_atomic` at
+    `launchd.TOKEN_MODE`, the same writer and mode `agent install` uses, so the
+    secret is never published 0644 even for an instant. A permissive peer token
+    is refused there (exit 3) instead of silently repaired, matching install.
+
+    Returns 0 only when the peer's `/health` answers with the NEW token: a write
+    is not a working credential, and claiming success on it would hide a reload
+    that did not take.
+    """
+    from . import agentclient
+
+    new = _local_token()
+    if new is None:
+        return 1
+    host = _peer_host(shell)
+    if dry_run:
+        print(f"would write this Mac's token to the peer ({host}) and reload its agent")
+        return 0
+
+    res = shell.remote(f"{shell.cluster.peer_python()} -", timeout=60, stdin=_token_program(new))
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip()[-300:] or f"exit {res.returncode}"
+        log(f"token: the peer refused the write — {detail}")
+        return 1
+    old = b""
+    if (res.stdout or "").strip():
+        try:
+            old = base64.b64decode((res.stdout or "").strip())
+        except ValueError:
+            log("token: the peer's program printed something that is not base64")
+            return 1
+    try:
+        old_text = old.decode("utf-8")
+    except UnicodeDecodeError:
+        log(
+            "token: the peer's existing token is not UTF-8; the agent cannot "
+            "present it as a header — rotate it by restarting the peer agent "
+            "after this write"
+        )
+        old_text = ""
+
+    if old_text:
+        reload_result = agentclient.command("reload", method="POST", host=host, bearer=old_text)
+        if not reload_result.ok:
+            log(
+                f"token: wrote the peer's token but reload failed — "
+                f"{reload_result.error()}; the peer agent still holds the old "
+                f"token until it restarts"
+            )
+            return 1
+    elif not old:
+        log(
+            "token: the peer had no token; wrote this Mac's and left its agent "
+            "to load it at next start"
+        )
+
+    health = agentclient.command("health", host=host, bearer=new.decode("utf-8"))
+    if not health.ok:
+        log(f"token: the peer did not accept the new token — {health.error()}")
+        return 1
+    print(f"token mirrored to the peer ({host}) and its agent accepted it")
+    # Said HERE because this is the moment it becomes true. It is the one place
+    # in the tool that can assert it without guessing: before this command the
+    # peer holds no copy, after it the pair shares one credential.
+    print(
+        "the pair now shares one credential: a compromise of either Mac reaches "
+        "both control planes (per-host tokens are deferred)"
+    )
+    return 0
 
 
 def audit(shell: Shell) -> list[tuple[str, int, str]]:
@@ -316,23 +549,50 @@ def audit(shell: Shell) -> list[tuple[str, int, str]]:
     return rows
 
 
-def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
-             dry_run: bool = False) -> int:
+def cmd_sync(
+    action: str = "status", models: list[str] | tuple[str, ...] = (), dry_run: bool = False
+) -> int:
     """Copy this Mac's models to the peer, or report what the peer lacks.
 
     `pull` re-downloads on the peer from its repo id; `mirror` rsyncs the bytes.
     `pull` needs a repo id, so a model with none falls back to mirroring.
+    `token` gives the pair one agent token: it writes this Mac's token to the
+    peer, reloads the peer's agent with the OLD credential, and verifies the NEW
+    one. It runs before the peer-reachability gate for the reason in the branch.
     """
     shell = Shell(CLUSTER_DEFAULT)
     if not CLUSTER_DEFAULT.peer_configured:
-        print("no peer configured — nothing to sync. Set MLX_PEER to a second "
-              "Mac's ssh target to mirror or prune weights there.")
+        print(
+            "no peer configured — nothing to sync. Set MLX_PEER to a second "
+            "Mac's ssh target to mirror or prune weights there."
+        )
         return 0
+
+    if action == "token":
+        # BEFORE the `peer_models` reachability gate: that gate returns 1 when
+        # the peer 401s, so running the token sync after it would make the
+        # command unreachable in exactly the state it exists to fix.
+        return mirror_token(shell, dry_run=dry_run)
 
     present = peer_models(shell)
     if not present:
-        log(f"peer {CLUSTER_DEFAULT.peer} unreachable — check ssh "
-            f"(ssh -o BatchMode=yes {CLUSTER_DEFAULT.peer} true)")
+        # The commonest cause is LOCAL, and saying otherwise sends an operator to
+        # the wrong machine: `Shell.probe` returns None before it ever dials when
+        # THIS Mac has no token file, so "the peer's agent is not installed" is a
+        # guess about a machine that was never contacted — and `sync token` then
+        # fails on the same missing local file.
+        from . import agentclient as _ac
+
+        if not _ac.installed():
+            log(
+                "this Mac has no agent token, so the read path never asked "
+                "the peer; fix: mlxshard agent install"
+            )
+            return 1
+        log(
+            f"peer {CLUSTER_DEFAULT.peer} did not answer — its node agent is not "
+            f"installed, or its token differs; fix: mlxshard sync --action token"
+        )
         return 1
 
     if action == "prune":
@@ -360,14 +620,19 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
         from .formatting import filled, human_size
 
         rows.sort(key=lambda r: -r[1])
-        print(filled(("MODEL", "SIZE", "EVIDENCE"),
-                     [(name, human_size(size), verdict)
-                      for name, size, verdict in rows]))
+        print(
+            filled(
+                ("MODEL", "SIZE", "EVIDENCE"),
+                [(name, human_size(size), verdict) for name, size, verdict in rows],
+            )
+        )
         ungated = [r for r in rows if r[2] != "verified"]
         if ungated:
             wasted = sum(r[1] for r in ungated)
-            print(f"\n{len(ungated)} of {len(rows)} models have no passing gate — "
-                  f"{human_size(wasted)} with nothing proving it runs")
+            print(
+                f"\n{len(ungated)} of {len(rows)} models have no passing gate — "
+                f"{human_size(wasted)} with nothing proving it runs"
+            )
         return 0
 
     names = list(models) or missing_on_peer(shell)
@@ -377,8 +642,7 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
         stale = pending_prunes(shell)
         if stale:
             print("peer already has every model this Mac can share")
-            print(f"but still holds {len(stale)} deleted here — "
-                  f"run: mlxshard sync --action prune")
+            print(f"but still holds {len(stale)} deleted here — run: mlxshard sync --action prune")
             return 0
         print("peer already has every model this Mac can share")
         return 0
