@@ -40,8 +40,8 @@ from .config import (
     Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
     TEMPLATE_ARGS, VENV_PY, capabilities, model_type_of,
 )
-from .shell import (MLX_WORKING_SET_PROBE, Shell, last_integer_line, log,
-                    run_shell_local, transport_answer)
+from .shell import (MLX_WORKING_SET_PROBE, Shell, last_integer_line, local_running,
+                    log, run_shell_local, transport_answer)
 
 #: Swap in use above which a load should be expected to fail on memory pressure
 #: rather than on model size. Measured: an OOM at prefill with 93% of swap used,
@@ -1176,9 +1176,7 @@ def live_ranks(cluster: Cluster = CLUSTER_DEFAULT,
     it were the second is how "rank 1 died" reads as "no model running".
     """
     shell = shell or Shell(cluster)
-    local = subprocess.run(["pgrep", "-f", SERVER_PATTERN],
-                           capture_output=True, text=True, check=False)
-    return bool(local.stdout.strip()), shell.peer_running()
+    return local_running(shell, SERVER_PATTERN), shell.peer_running()
 
 
 def _await_listener(port: int, *, deadline: float,

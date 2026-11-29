@@ -13,6 +13,12 @@ one JSON object per endpoint.
     GET /free              -> {"bytes": int}
     GET /address           -> {"addresses": [str, ...]}
     GET /has?name=<name>   -> {"present": bool}
+    GET /processes?pattern=<regex>
+                           -> {"running": bool, "pids": [str, ...]}
+
+`/processes` is the general primitive: the pattern arrives as a query parameter
+and the agent passes it to `pgrep -f` as an argv element, never interpolated into
+a shell string. `/state` stays fixed to SERVER_PATTERN.
 
 Failures are values, not exceptions. Every caller already has a "the peer did
 not answer" default ({} models, 0 bytes, present=True), so a probe returns None
@@ -38,10 +44,30 @@ AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8421"))
 #: which is the same value as "unreachable" to every caller.
 TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.token")
 
-#: Long enough for a loaded Mac to answer a `du`, short enough that a sleeping
-#: machine cannot stall a CLI. This is the read path's only transport, so the
-#: bound applies to everything the peer is asked.
+#: Long enough for a loaded Mac to answer a cheap question, short enough that a
+#: sleeping machine cannot stall a CLI. This is the read path's only transport,
+#: so the bound applies to everything the peer is asked.
 DEFAULT_TIMEOUT = 5.0
+
+#: Per-question budgets. A single short bound is wrong: `models` walks every
+#: model directory with `du`, which legitimately takes minutes over hundreds of
+#: gigabytes, and the ssh call it replaces allowed 120 s for exactly that reason.
+#: A 5 s cap there would report an empty peer and make `sync` think everything
+#: needs mirroring.
+TIMEOUTS: dict[str, float] = {
+    "state": 30.0,
+    "memory": 60.0,
+    "models": 120.0,
+    "free": 60.0,
+    "address": 30.0,
+    "has": 60.0,
+    "processes": 30.0,
+}
+
+
+def timeout_for(kind: str) -> float:
+    """The budget for one question: the ssh-era figure, or a short default."""
+    return TIMEOUTS.get(kind, DEFAULT_TIMEOUT)
 
 
 def _token() -> str:
@@ -65,7 +91,7 @@ def installed() -> bool:
 
 
 def probe(kind: str, *, host: str = "", port: int | None = None,
-          timeout: float = DEFAULT_TIMEOUT, **params) -> dict | None:
+          timeout: float | None = None, **params) -> dict | None:
     """GET one read-only fact from a node agent; None when it cannot answer.
 
     `http.client` rather than `urllib`, and `OSError` rather than
@@ -75,16 +101,19 @@ def probe(kind: str, *, host: str = "", port: int | None = None,
     `URLError` would let exactly the failure that matters escape uncaught.
 
     `timeout` is passed to the connection itself, so it bounds connect, send and
-    every recv; there is no path through this function without a timeout.
+    every recv; there is no path through this function without one. When the
+    caller passes none, the per-question budget from `timeout_for` applies — a
+    `du` listing and a `pgrep` do not deserve the same bound.
     """
     target = host or os.environ.get("MLX_AGENT_HOST", "").strip() or "127.0.0.1"
     number = AGENT_PORT if port is None else port
+    budget = timeout_for(kind) if timeout is None else timeout
     path = f"/{kind}"
     if params:
         path = f"{path}?{urlencode(params)}"
     token = _token()
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    conn = http.client.HTTPConnection(target, number, timeout=timeout)
+    conn = http.client.HTTPConnection(target, number, timeout=budget)
     try:
         conn.request("GET", path, headers=headers)
         response = conn.getresponse()

@@ -246,6 +246,86 @@ class TestRealLookingOutput:
 
 
 # --------------------------------------------------------------------------
+# peer_running: a READ, so it goes through the agent like every other read
+# --------------------------------------------------------------------------
+
+
+class TestPeerRunningUsesTheAgent:
+    def test_answers_from_the_processes_probe(self):
+        seen: list[dict] = []
+
+        class Fake:
+            def probe(self, kind, **params):
+                seen.append({"kind": kind, **params})
+                return {"running": True, "pids": ["7"]}
+
+            def remote(self, *a, **k):
+                pytest.fail("peer_running must not call ssh")
+
+        from mlxshard.shell import Shell
+
+        assert Shell.peer_running(Fake(), "my-pattern") is True
+        assert seen == [{"kind": "processes", "pattern": "my-pattern"}]
+
+    def test_no_answer_is_false_and_that_is_deliberate(self):
+        """False on an unanswerable question, not True.
+
+        True would make `peer_start` report "rank 1 already running" and skip a
+        launch the pair needs; a leak reported as absent is the lesser failure,
+        and `doctor` checks health independently so a real leak still surfaces.
+        """
+        from mlxshard.shell import Shell
+
+        class Fake:
+            def probe(self, kind, **params):
+                return None
+
+        assert Shell.peer_running(Fake()) is False
+
+    def test_a_shell_with_no_probe_is_false(self):
+        from mlxshard.shell import Shell
+
+        assert Shell.peer_running(object()) is False
+
+
+class TestLocalRunning:
+    def test_runs_pgrep_with_the_pattern_as_an_argv_element(self):
+        """argv, not a shell string: the pattern is data, never code."""
+        seen: list[list[str]] = []
+
+        class Fake:
+            def local(self, cmd, *, timeout=120, stdin=None):
+                seen.append(list(cmd))
+                return subprocess.CompletedProcess(list(cmd), 0, "12\n13\n", "")
+            #: Deliberately no `local` shell-string path to fall back through.
+
+        from mlxshard.shell import local_running
+
+        assert local_running(Fake(), r"mlx_lm\.server|x") is True
+        assert seen == [["pgrep", "-f", r"mlx_lm\.server|x"]]
+
+    def test_no_match_is_false(self):
+        from mlxshard.shell import local_running
+
+        class Fake:
+            def local(self, cmd, *, timeout=120, stdin=None):
+                return subprocess.CompletedProcess(list(cmd), 1, "", "")
+
+        assert local_running(Fake(), "nope") is False
+
+    def test_a_shell_without_local_is_false(self):
+        from mlxshard.shell import local_running
+
+        assert local_running(object(), "x") is False
+
+    def test_a_nul_in_the_pattern_is_refused(self):
+        """A NUL cannot be passed to execve; refusing beats an OSError."""
+        from mlxshard.shell import local_running
+
+        assert local_running(object(), "a\x00b") is False
+
+
+# --------------------------------------------------------------------------
 # agentclient: three independent ways the agent can be unreachable
 # --------------------------------------------------------------------------
 
@@ -313,6 +393,7 @@ class TestAgentClient:
         assert agentclient.probe("state") is None
 
     def test_every_call_carries_an_explicit_timeout(self, monkeypatch):
+        """No probe may dial without a bound; without one a dead Mac hangs it."""
         seen: list[float] = []
 
         def factory(host, port, *, timeout):
@@ -321,7 +402,49 @@ class TestAgentClient:
 
         monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
         agentclient.probe("free")
+        assert seen == [agentclient.TIMEOUTS["free"]]
+
+    def test_each_question_gets_its_own_budget(self, monkeypatch):
+        """A `du` listing and a `pgrep` must not share a bound.
+
+        The ssh call this replaces gave `models` 120 s precisely because walking
+        every model directory over hundreds of gigabytes takes minutes. Capping it
+        at the general default would report an empty peer and make `sync` believe
+        every model needs mirroring.
+        """
+        seen: list[float] = []
+
+        def factory(host, port, *, timeout):
+            seen.append(timeout)
+            return _Conn()
+
+        monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
+        agentclient.probe("models")
+        agentclient.probe("state")
+        assert seen == [agentclient.TIMEOUTS["models"], agentclient.TIMEOUTS["state"]]
+        assert seen[0] > seen[1] == agentclient.TIMEOUTS["state"]
+
+    def test_an_unknown_question_falls_back_to_the_short_default(self, monkeypatch):
+        seen: list[float] = []
+
+        def factory(host, port, *, timeout):
+            seen.append(timeout)
+            return _Conn()
+
+        monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
+        agentclient.probe("health")
         assert seen == [agentclient.DEFAULT_TIMEOUT]
+
+    def test_an_explicit_timeout_overrides_the_budget(self, monkeypatch):
+        seen: list[float] = []
+
+        def factory(host, port, *, timeout):
+            seen.append(timeout)
+            return _Conn()
+
+        monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
+        agentclient.probe("models", timeout=0.25)
+        assert seen == [0.25]
 
     def test_the_token_is_sent_when_one_is_installed(self, monkeypatch, tmp_path):
         token = tmp_path / "agent.token"

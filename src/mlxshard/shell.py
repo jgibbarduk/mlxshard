@@ -57,6 +57,26 @@ def last_integer_line(text: str) -> int:
     return 0
 
 
+def local_running(shell: object, pattern: str) -> bool:
+    """True when THIS machine has a process matching `pattern` (a regex).
+
+    argv, never a shell string: `pgrep -f` takes the pattern as one argument, and
+    interpolating it into `sh -c` would let a pattern carrying `;` or `$(...)` run
+    as code. The previous form quoted it with shlex, which is safe but invites the
+    next caller to build a string; taking the pattern as an argv element cannot.
+
+    A NUL is refused before execve sees it: the OS raises `ValueError` for it, and
+    a probe must answer, not raise.
+    """
+    if "\x00" in pattern:
+        return False
+    local = getattr(shell, "local", None)
+    if local is None:
+        return False
+    result = local(["pgrep", "-f", pattern], timeout=30)
+    return result.returncode == 0 and bool((result.stdout or "").strip())
+
+
 def transport_answer(shell: object, kind: str, **params) -> dict | None:
     """A transport answer from `shell`, or None when it has none.
 
@@ -204,7 +224,8 @@ class Shell:
             return ""
         return f"rank 1 exited with {code}; see peer {RANK1_LOG}"
 
-    def probe(self, kind: str, *, timeout: float = 2.0, **params) -> dict | None:
+    def probe(self, kind: str, *, timeout: float | None = None,
+              **params) -> dict | None:
         """Ask the peer's agent one read-only question; None when it cannot answer.
 
         The seam group B completes. Every read-only peer probe now has one
@@ -229,9 +250,27 @@ class Shell:
         return agentclient.probe(kind, host=host, timeout=timeout, **params)
 
     def peer_running(self, pattern: str = SERVER_PATTERN) -> bool:
-        """True when the peer has a matching process."""
-        res = self.remote(f"pgrep -f '{pattern}' >/dev/null && echo up", timeout=30)
-        return "up" in (res.stdout or "")
+        """True when the peer has a matching process.
+
+        A READ, so it goes through the agent like the rest of the read path, via
+        the general `processes` question rather than `/state` (which is fixed to
+        SERVER_PATTERN and could not answer leak detection's other patterns).
+
+        No answer means **False**, and that direction is chosen, not incidental.
+        Both answers have a bad case:
+
+        * False on a genuinely running peer hides a leak (a false negative).
+          `doctor` checks health independently, so a real leak still surfaces.
+        * True on an unreachable peer makes `peer_start` report "rank 1 already
+          running" and skip a launch the pair needs, leaving it silently unformed.
+
+        The second failure is worse and invisible, so an unanswerable question is
+        False. Do not "fix" this to True.
+        """
+        answer = transport_answer(self, "processes", pattern=pattern)
+        if answer is None:
+            return False
+        return bool(answer.get("running", False))
 
     def peer_kill(self, pattern: str = SERVER_PATTERN) -> None:
         """Kill matching peer processes, ignoring a missing one."""
