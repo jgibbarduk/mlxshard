@@ -24,21 +24,45 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from collections.abc import Iterator
 
+#: Lock paths held by the current thread, so `_locked` is reentrant within a
+#: thread (see its docstring). Thread-local rather than a plain set: a second
+#: thread must still block, and `flock` on a different open file description in
+#: the same process does not distinguish threads at all.
+_HELD = threading.local()
+
 
 @contextmanager
 def _locked(path: Path) -> Iterator[None]:
-    """Serialise every writer of `path` for the duration of the block."""
+    """Serialise every writer of `path` for the duration of the block.
+
+    Reentrant within a thread: a caller that must do check-then-write in ONE
+    critical section (the installer deciding whether a token exists and then
+    writing it) opens `_locked`, and the `write_bytes_atomic` it calls inside
+    opens `_locked` again. `flock` is per open file description, so a second
+    `open` + `LOCK_EX` in the same process BLOCKS on its own lock — a silent
+    deadlock. Holding the path in a thread-local set turns the inner call into a
+    no-op instead, so one lock still covers both.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_name(path.name + ".lock")
+    held: set[str] = getattr(_HELD, "paths", None) or set()
+    _HELD.paths = held
+    key = str(lock.resolve())
+    if key in held:
+        yield
+        return
     with open(lock, "a+") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        held.add(key)
         try:
             yield
         finally:
+            held.discard(key)
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
@@ -100,18 +124,35 @@ def read_json(path: Path, default):
         return default
 
 
-def update_json(path: Path, mutate, default=None) -> None:
+def update_json(path: Path, mutate, default=None, mode: int = 0o644) -> None:
     """Read, transform and rewrite `path` with every other writer locked out.
 
     `mutate(current)` returns the payload to write. Holding the lock across the
     read is the point: a read outside it can be stale by the time the write
     lands, which is how a slower writer erased a newer record.
+
+    `mode` is the file's final permissions, applied before the bytes land (same
+    as `write_bytes_atomic`). 0644 by default — these are preferences — and
+    0600 for `config.json`, which records a hostname.
     """
     with _locked(path):
         payload = mutate(read_json(path, default))
         # A write-all loop, not fdopen: `_tmp_file` owns the fd and closes it once.
-        with _tmp_file(path, 0o644) as fd:
+        with _tmp_file(path, mode) as fd:
             _write_all(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+
+
+def _write_bytes_locked(path: Path, data: bytes, mode: int) -> None:
+    """`write_bytes_atomic`'s publish step, for a caller that already holds the lock.
+
+    One implementation of "publish these bytes atomically", two entry points:
+    `write_bytes_atomic` takes `_locked` itself, while `ensure_token` must do a
+    check-then-write inside ONE critical section (a generate outside the lock
+    lets two concurrent installs mint two tokens) and therefore cannot re-enter
+    the non-reentrant flock. Neither path re-implements the temp-file dance.
+    """
+    with _tmp_file(path, mode) as fd:
+        _write_all(fd, data)
 
 
 def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -130,5 +171,4 @@ def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
     Under `_locked`, like every other writer: one lock, not a second lock.
     """
     with _locked(path):
-        with _tmp_file(path, mode) as fd:
-            _write_all(fd, data)
+        _write_bytes_locked(path, data, mode)

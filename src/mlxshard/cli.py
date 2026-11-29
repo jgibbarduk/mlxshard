@@ -758,17 +758,18 @@ def cmd_autostart(action: str = "status", idle: int = 300) -> int:
     from . import launchd
 
     repo = Path(__file__).resolve().parents[1]
+    service = launchd.supervisor(repo, CLUSTER_DEFAULT.venv_py, idle)
     if action == "install":
-        plist = launchd.install(repo, CLUSTER_DEFAULT.venv_py, idle)
+        plist = launchd.install(service)
         print(f"installed {plist}")
         print(f"supervisor starts at login, unloads the model after {idle}s idle")
         return EXIT_OK
     if action == "remove":
-        launchd.uninstall()
+        launchd.uninstall(service)
         print("autostart removed")
         return EXIT_OK
 
-    loaded, state = launchd.status()
+    loaded, state = launchd.status(service)
     print(f"autostart: {'loaded' if loaded else 'not loaded'} ({state})")
     return EXIT_OK if loaded else EXIT_FAIL
 
@@ -832,7 +833,9 @@ def _check_autostart() -> int:
     """Without the LaunchAgent the model is gone after a reboot."""
     from . import launchd
 
-    loaded, state = launchd.status()
+    repo = Path(__file__).resolve().parents[1]
+    loaded, state = launchd.status(
+        launchd.supervisor(repo, CLUSTER_DEFAULT.venv_py))
     if loaded:
         print(f"autostart: loaded ({state})")
         return 0

@@ -145,6 +145,36 @@ AGENT_URL = os.environ.get("MLX_AGENT_URL", "").strip()
 #: rather than trusting the shell environment, because launchd does not run direnv.
 CLUSTER_CONFIG = CLUSTER / "config.json"
 
+
+def set_peer(peer: str) -> None:
+    """Record `peer` in `CLUSTER_CONFIG`, preserving any other keys.
+
+    The WRITER beside `peer_config()`'s reader: one module owns this file, so
+    there is exactly one precedence rule and one spelling of the key. Merged
+    through `store.update_json` (locked read-modify-write, atomic publish) rather
+    than rewritten, because the file is the future home of other settings and a
+    wholesale rewrite would drop them.
+
+    0600, not `update_json`'s 0644 default: the value names a host on this
+    network, the same reason the token is 0600.
+
+    `set_peer("")` is a REMOVAL of the key, not an empty string: `peer_config()`
+    treats a missing key and an empty one alike, and dropping the key leaves no
+    stale host for a future reader to trip over.
+    """
+    from .store import update_json
+
+    def merge(blob: object) -> dict:
+        current = blob if isinstance(blob, dict) else {}
+        if peer.strip():
+            current["peer"] = peer.strip()
+        else:
+            current.pop("peer", None)
+        return current
+
+    update_json(CLUSTER_CONFIG, merge, default={}, mode=0o600)
+
+
 API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
 
 #: Address the server binds. Loopback by default: the API has no authentication

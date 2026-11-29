@@ -170,3 +170,42 @@ path, one `_admit`, `probe` a genuine thin wrapper, `Result` already carrying th
 verb vocabulary group E needs. Two blocking defects, both small: a wire-name
 mismatch that silently disables the Thunderbolt address question, and an exit code
 that makes the stop verb unable to stop.
+
+## Resolution (commit `a44a07a`)
+
+All blocking and should-fix items closed. Controller-verified: **569 passed**
+(`pytest tests/unit -q`, 108 s) and `ruff check src tests` clean, run by the
+controller after the last edit — not taken from the implementer's report.
+
+| item | outcome |
+|---|---|
+| B1 `/address` 404 | one `_ENDPOINTS` map in `agentclient`; `address → /addresses`. `"/address"` appears nowhere. |
+| B2 `/shutdown` exit | returns **0**; observed on a real subprocess. Crash 1, signal 1, refused-start 2. |
+| B3 short write | `store._write_all` loop; a zero-length write raises. |
+| B4 frozen token path | resolved at call time in both `agent` and `agentclient`. |
+| B5 unread POST body | drained to `MAX_BODY` (64 KiB), else 413. |
+| S1 `handle_error` | moved to `AgentServer`; broad catch, FIN + one log line as the stated contract. |
+| S2 HTML error body | `send_error` overridden to emit JSON. |
+| S3 dead helper | `pair.local_running_any` deleted. |
+| S4 version drift | `/health` reads frozen `_VERSION`. |
+| S5 pre-auth `ifconfig` | address list sampled once in `AgentServer.__init__`, refreshed by `/reload`; `MAX_WORKERS = 32` semaphore. |
+| S6 `/reload` untested | three tests, including "failed re-read keeps the old token **and** answers 500". |
+| S7 peer address | `_parse_target` accepts `host[:port]` only; URL/non-literal/bad-port refused with a diagnosis; `Shell.probe` logs it. |
+| S8 weak tests | exact 401; fixture injects via `config.AGENT_TOKEN_FILE`. |
+| peer_config | **wired**: `Cluster.peer` is now a property over `peer_config()`; the `PEER` constant is gone; `peer_override` for tests. |
+
+### The missing seam, now covered
+
+`TestEveryGetQuestionMapsToAServedEndpoint` cross-checks the client's question table
+against the server's dispatch table. That is the test whose absence let a 404 hide
+behind 544 green tests: `StubTransport` answers at the *question* level, so a
+question↔URL mismatch is invisible to it. Any future endpoint must pass this check.
+
+### Verdict
+
+Group B is closed. The foundation groups C, D and E build on is sound: one transport
+(`command` + `_ENDPOINTS`), one timeout table, one token path resolved at call time,
+one `_admit` guard, one atomic writer with a write-all loop, and a `Result` whose
+`error()` carries the agent's own message. Three lessons from this group were
+converted to decision records (default-argument freeze, short writes, false-green
+tests).
