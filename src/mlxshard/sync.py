@@ -29,7 +29,8 @@ import sys
 
 from .config import CLUSTER_DEFAULT, model_dir
 from .registry import load_registry
-from .shell import Shell, log, run_shell_local, transport_answer
+from .shell import (PROBE_BUDGETS, Shell, int_field, log, run_shell_local,
+                    transport_answer)
 from .store import read_json, update_json
 
 #: Names that are not servable models and must never be synced.
@@ -102,7 +103,8 @@ def local_models(shell: Shell | None = None) -> dict[str, int]:
     every probe in the package was remote-only, so a process on the peer could
     not report its own models without ssh-ing back.
     """
-    result = run_shell_local(shell or Shell(), _models_command(), timeout=120)
+    result = run_shell_local(shell or Shell(), _models_command(),
+                             timeout=PROBE_BUDGETS["models"])
     return _parse_models(result.stdout or "")
 
 
@@ -173,7 +175,8 @@ def local_free_bytes(shell: Shell | None = None) -> int:
     The local half of `peer_free_bytes`, sharing its command and parser so the
     two halves cannot disagree about what "free" means.
     """
-    result = run_shell_local(shell or Shell(), _free_command(), timeout=60)
+    result = run_shell_local(shell or Shell(), _free_command(),
+                             timeout=PROBE_BUDGETS["free"])
     return _parse_free(result.stdout)
 
 
@@ -185,10 +188,7 @@ def peer_free_bytes(shell: Shell) -> int:
     answer = transport_answer(shell, "free")
     if answer is None:
         return 0
-    size = answer.get("bytes")
-    if isinstance(size, int) and not isinstance(size, bool):
-        return size
-    return 0
+    return int_field(answer, "bytes", 0)
 
 
 def pull_to_peer(names: list[str], shell: Shell) -> int:
@@ -393,7 +393,7 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
     present = peer_models(shell)
     if not present:
         log(f"peer {CLUSTER_DEFAULT.peer} did not answer — the read path asks "
-            f"its agent; on the peer run `mlxshard agent status`")
+            f"its agent; on the peer install the node agent (agent install)")
         return 1
 
     if action == "prune":

@@ -25,8 +25,8 @@ from .pair import SHARD_RANK_BUDGET
 from .config import (CLUSTER_DEFAULT, MLX_ALLOW_PATTERNS, VENV_PY, Cluster,
                      entry_path, model_dir, weights_dir)
 from .registry import ModelEntry
-from .shell import (MLX_WORKING_SET_PROBE, Shell, last_integer_line, log,
-                    run_shell_local, transport_answer)
+from .shell import (MLX_WORKING_SET_PROBE, PROBE_BUDGETS, Shell, int_field,
+                    last_integer_line, log, run_shell_local, transport_answer)
 
 #: Free space that must remain on each machine after a pull.
 DISK_HEADROOM_BYTES = 8 * 1000**3
@@ -491,10 +491,12 @@ def local_working_set_of(python: str, shell: Shell | None = None) -> int:
     """The Metal ceiling of the interpreter `python`, run on THIS machine.
 
     The local half of `peer_working_set`. A process on a node can report its own
-    ceiling with this, without ssh-ing back to rank 0.
+    ceiling with this, without ssh-ing back to rank 0. The budget is the one
+    `peer_working_set` is given, so both halves time out together.
     """
     result = run_shell_local(shell or Shell(), f"{shlex.quote(python)} -",
-                             timeout=60, stdin=MLX_WORKING_SET_PROBE)
+                             timeout=PROBE_BUDGETS["memory"],
+                             stdin=MLX_WORKING_SET_PROBE)
     return last_integer_line(result.stdout)
 
 
@@ -509,10 +511,7 @@ def peer_working_set(shell: Shell | None = None) -> int:
     answer = transport_answer(shell or Shell(), "memory")
     if answer is None:
         return 0
-    size = answer.get("bytes")
-    if isinstance(size, int) and not isinstance(size, bool):
-        return size
-    return 0
+    return int_field(answer, "bytes", 0)
 
 
 #: Architectures whose tool-call format mlx-lm cannot parse, so the `tools` gate

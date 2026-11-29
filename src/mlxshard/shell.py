@@ -29,6 +29,36 @@ from .config import Cluster, CLUSTER_DEFAULT, RANK1_LOG, SERVER_PATTERN
 NO_PEER_RC = 254
 
 
+#: Per-question budgets, one definition per question.
+#:
+#: The local half and the agent half of every probe must use the SAME bound: a
+#: `du` listing of the peer that is allowed 120 s while the identical listing
+#: here is allowed 60 is two answers to one question, and raising one leaves the
+#: other behind. A single short bound is wrong for the other reason: `models`
+#: walks every model directory with `du`, which legitimately takes minutes over
+#: hundreds of gigabytes, and `du` on a sleeping volume stalls. 5 s there would
+#: report an empty peer and make `sync` believe everything needs mirroring.
+PROBE_BUDGETS: dict[str, float] = {
+    "state": 30.0,
+    "memory": 60.0,
+    "models": 120.0,
+    "free": 60.0,
+    "address": 30.0,
+    "has": 60.0,
+    "processes": 30.0,
+}
+
+#: The budget for a question with no entry in `PROBE_BUDGETS`: long enough for a
+#: loaded Mac to answer a cheap question, short enough that a sleeping one
+#: cannot stall a CLI. This is the read path's only transport.
+DEFAULT_PROBE_BUDGET = 5.0
+
+
+def probe_budget(kind: str) -> float:
+    """The budget for one question: its own figure, or the short default."""
+    return PROBE_BUDGETS.get(kind, DEFAULT_PROBE_BUDGET)
+
+
 def log(msg: str) -> None:
     """Progress to stderr, so command output stays pipeable."""
     print(msg, file=sys.stderr, flush=True)
@@ -89,6 +119,21 @@ def transport_answer(shell: object, kind: str, **params) -> dict | None:
         return None
     answer = probe(kind, **params)
     return answer if isinstance(answer, dict) else None
+
+
+def int_field(answer: dict, key: str, default: int) -> int:
+    """`answer[key]` as an int, or `default` when it is absent or not an int.
+
+    One definition of "this answer carries a valid byte count", because
+    working-set and free-space disagreeing about that is the exact drift the
+    transport seam exists to prevent. `bool` is excluded deliberately: `True`
+    is an `int` in Python, and a payload with `{"bytes": true}` is malformed,
+    not a one-byte answer.
+    """
+    value = answer.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return default
 
 
 def run_shell_local(shell: object, command: str, *, timeout: float = 30,
@@ -229,11 +274,12 @@ class Shell:
         """Ask the peer's agent one read-only question; None when it cannot answer.
 
         The seam group B completes. Every read-only peer probe now has one
-        question ("state", "memory", "models", "free", "address", "has") and one
-        answer shape, and each caller decides what a missing answer means. It
-        never raises: `Shell.remote`'s NO_PEER_RC contract already taught every
-        caller to depend on a value rather than an exception, and this keeps
-        that property so the transport can change without touching them.
+        question ("state", "memory", "models", "free", "address", "has",
+        "processes") and one answer shape, and each caller decides what a
+        missing answer means. It never raises: `Shell.remote`'s NO_PEER_RC
+        contract already taught every caller to depend on a value rather than
+        an exception, and this keeps that property so the transport can change
+        without touching them.
 
         Gated on the token file because that file is created by the agent's
         installer and by nothing else. Without it there is no agent to ask, and

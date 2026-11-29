@@ -44,30 +44,18 @@ AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8421"))
 #: which is the same value as "unreachable" to every caller.
 TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.token")
 
-#: Long enough for a loaded Mac to answer a cheap question, short enough that a
-#: sleeping machine cannot stall a CLI. This is the read path's only transport,
-#: so the bound applies to everything the peer is asked.
-DEFAULT_TIMEOUT = 5.0
-
-#: Per-question budgets. A single short bound is wrong: `models` walks every
-#: model directory with `du`, which legitimately takes minutes over hundreds of
-#: gigabytes, and the ssh call it replaces allowed 120 s for exactly that reason.
-#: A 5 s cap there would report an empty peer and make `sync` think everything
-#: needs mirroring.
-TIMEOUTS: dict[str, float] = {
-    "state": 30.0,
-    "memory": 60.0,
-    "models": 120.0,
-    "free": 60.0,
-    "address": 30.0,
-    "has": 60.0,
-    "processes": 30.0,
-}
-
 
 def timeout_for(kind: str) -> float:
-    """The budget for one question: the ssh-era figure, or a short default."""
-    return TIMEOUTS.get(kind, DEFAULT_TIMEOUT)
+    """The budget for one question, from `shell.PROBE_BUDGETS`.
+
+    The table lives in `shell` because the LOCAL half of every probe runs there
+    too: two copies let a raise to the peer's `models` budget leave the local
+    listing at the old figure. Imported inside the function because `shell`
+    imports this module at module level.
+    """
+    from .shell import probe_budget
+
+    return probe_budget(kind)
 
 
 def _token() -> str:

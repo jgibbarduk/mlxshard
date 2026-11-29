@@ -16,8 +16,8 @@ import subprocess
 
 import pytest
 
-from mlxshard import agentclient, models, pair, sync
-from mlxshard.shell import NO_PEER_RC
+from mlxshard import agentclient, models, pair, shell, sync
+from mlxshard.shell import DEFAULT_PROBE_BUDGET, NO_PEER_RC
 
 
 class FakeLocalShell:
@@ -122,6 +122,60 @@ class TestWorkingSetProbe:
             "remote": lambda *a, **k: pytest.fail("read path used ssh"),
         })()
         assert models.peer_working_set(shell) == 12484000000
+
+    def test_peer_working_set_rejects_a_bool_size(self):
+        """`True` is an int in Python; a bool is a malformed answer, not 1."""
+        shell = type("S", (), {"probe": lambda self, kind, **kw: {"bytes": True}})()
+        assert models.peer_working_set(shell) == 0
+
+
+class TestIntField:
+    """The one coercion both byte-count call sites share."""
+
+    def test_returns_an_int(self):
+        assert shell.int_field({"bytes": 7}, "bytes", 0) == 7
+
+    def test_a_bool_is_rejected_for_the_default(self):
+        assert shell.int_field({"bytes": True}, "bytes", 0) == 0
+        assert shell.int_field({"bytes": False}, "bytes", 0) == 0
+
+    def test_a_missing_key_or_non_int_is_the_default(self):
+        assert shell.int_field({}, "bytes", 0) == 0
+        assert shell.int_field({"bytes": "12"}, "bytes", 0) == 0
+
+    def test_both_byte_call_sites_reject_a_bool_the_same_way(self):
+        shell = type("S", (), {"probe": lambda self, kind, **kw: {"bytes": True}})()
+        assert sync.peer_free_bytes(shell) == models.peer_working_set(shell) == 0
+
+
+class TestProbeBudgetsAreShared:
+    """The local half and the agent half must use the same number."""
+
+    def test_the_local_halves_pass_the_table_value(self):
+        seen: list[float] = []
+
+        class Recording:
+            def local(self, cmd, *, timeout=120, stdin=None):
+                seen.append(timeout)
+                return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+        local = Recording()
+        pair.local_state(local)
+        pair.local_addresses(local)
+        sync.local_models(local)
+        sync.local_free_bytes(local)
+        models.local_working_set_of("/py", local)
+        assert seen == [
+            shell.PROBE_BUDGETS["state"],
+            shell.PROBE_BUDGETS["address"],
+            shell.PROBE_BUDGETS["models"],
+            shell.PROBE_BUDGETS["free"],
+            shell.PROBE_BUDGETS["memory"],
+        ]
+
+    def test_agentclient_reads_the_same_table(self):
+        for kind, budget in shell.PROBE_BUDGETS.items():
+            assert agentclient.timeout_for(kind) == budget
 
 
 # --------------------------------------------------------------------------
@@ -402,7 +456,7 @@ class TestAgentClient:
 
         monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
         agentclient.probe("free")
-        assert seen == [agentclient.TIMEOUTS["free"]]
+        assert seen == [shell.PROBE_BUDGETS["free"]]
 
     def test_each_question_gets_its_own_budget(self, monkeypatch):
         """A `du` listing and a `pgrep` must not share a bound.
@@ -421,8 +475,8 @@ class TestAgentClient:
         monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
         agentclient.probe("models")
         agentclient.probe("state")
-        assert seen == [agentclient.TIMEOUTS["models"], agentclient.TIMEOUTS["state"]]
-        assert seen[0] > seen[1] == agentclient.TIMEOUTS["state"]
+        assert seen == [shell.PROBE_BUDGETS["models"], shell.PROBE_BUDGETS["state"]]
+        assert seen[0] > seen[1] == shell.PROBE_BUDGETS["state"]
 
     def test_an_unknown_question_falls_back_to_the_short_default(self, monkeypatch):
         seen: list[float] = []
@@ -433,7 +487,7 @@ class TestAgentClient:
 
         monkeypatch.setattr(agentclient.http.client, "HTTPConnection", factory)
         agentclient.probe("health")
-        assert seen == [agentclient.DEFAULT_TIMEOUT]
+        assert seen == [DEFAULT_PROBE_BUDGET]
 
     def test_an_explicit_timeout_overrides_the_budget(self, monkeypatch):
         seen: list[float] = []

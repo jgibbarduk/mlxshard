@@ -40,8 +40,9 @@ from .config import (
     Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
     TEMPLATE_ARGS, VENV_PY, capabilities, model_type_of,
 )
-from .shell import (MLX_WORKING_SET_PROBE, Shell, last_integer_line, local_running,
-                    log, run_shell_local, transport_answer)
+from .shell import (MLX_WORKING_SET_PROBE, PROBE_BUDGETS, Shell,
+                    last_integer_line, local_running, log, run_shell_local,
+                    transport_answer)
 
 #: Swap in use above which a load should be expected to fail on memory pressure
 #: rather than on model size. Measured: an OOM at prefill with 93% of swap used,
@@ -181,7 +182,8 @@ def local_state(shell: Shell | None = None) -> dict:
     this, every probe in the package was remote-only, so code running *on* the
     peer had no way to ask about itself without ssh-ing back to rank 0.
     """
-    result = run_shell_local(shell or Shell(), _state_command(), timeout=30)
+    result = run_shell_local(shell or Shell(), _state_command(),
+                             timeout=PROBE_BUDGETS["state"])
     return _parse_state(result.stdout or "")
 
 
@@ -305,7 +307,8 @@ def local_working_set() -> int:
     # The one probe text and the one parser, shared with `models.peer_working_set`:
     # both sides of the pair must measure the ceiling the same way.
     result = run_shell_local(Shell(), f"{shlex.quote(str(VENV_PY))} -",
-                             timeout=60, stdin=MLX_WORKING_SET_PROBE)
+                             timeout=PROBE_BUDGETS["memory"],
+                             stdin=MLX_WORKING_SET_PROBE)
     return last_integer_line(result.stdout)
 
 
@@ -748,7 +751,8 @@ def local_addresses(shell: Shell | None = None) -> list[str]:
     The local half of `_peer_address`: the peer is on the same Thunderbolt
     subnet as this Mac, so the answer is whichever of these shares that subnet.
     """
-    result = run_shell_local(shell or Shell(), "ifconfig", timeout=30)
+    result = run_shell_local(shell or Shell(), "ifconfig",
+                             timeout=PROBE_BUDGETS["address"])
     return _ipv4_lines(result.stdout)
 
 
