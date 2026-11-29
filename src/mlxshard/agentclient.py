@@ -244,7 +244,8 @@ class Result:
 
 def command(kind: str, *, method: str = "GET", body: dict | None = None,
             host: str = "", port: int | None = None,
-            timeout: float | None = None, **params) -> Result:
+            timeout: float | None = None, bearer: str | None = None,
+            **params) -> Result:
     """Run one request against a node agent; the ONLY transport in this file.
 
     GETs answer in the path; POSTs in the body. The verb is a parameter, not
@@ -263,6 +264,11 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
     every recv; there is no path through this function without one. When the
     caller passes none, the per-question budget from `timeout_for` applies — a
     `du` listing and a `pgrep` do not deserve the same bound.
+
+    `bearer` overrides the token file: a caller that has ALREADY authenticated a
+    presented token (the agent relaying to its supervisor) must present those
+    exact bytes, not re-read a file that may have been rotated since. Default
+    None reads the file per call, so every ordinary caller is unchanged.
     """
     parsed = _agent_target(host)
     if parsed.error:
@@ -278,7 +284,7 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
     path = _ENDPOINTS.get(kind, f"/{kind}")
     if params:
         path = f"{path}?{urlencode(params)}"
-    token = _token()
+    token = _token() if bearer is None else bearer
     headers: dict[str, str] = {"Authorization": f"Bearer {token}"} if token else {}
     if body is not None:
         payload_bytes = json.dumps(body).encode("utf-8")

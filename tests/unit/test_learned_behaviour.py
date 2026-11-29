@@ -930,12 +930,13 @@ class TestIdleEviction:
         assert idle.should_evict() is True
 
 
-def test_supervised_argv_only_moves_the_port():
+def test_supervised_argv_only_moves_the_port_and_pins_the_host():
     """Every serving decision must stay in pair.rank0_command.
 
     The supervisor re-points the server at a private port; if it also rewrote KV
     bits or prefill steps, the two would drift and `mlx doctor` would report one
-    thing while the model ran with another.
+    thing while the model ran with another. `--host` is the one other rewrite,
+    and it is a security invariant (see the next test), not a serving choice.
     """
     from mlxshard import pair
     from mlxshard.config import API_PORT, Cluster, model_dir
@@ -946,8 +947,64 @@ def test_supervised_argv_only_moves_the_port():
     moved = _supervised_argv(Cluster(), path, 9999)
 
     assert moved != original
-    other = [(k, v) for k, v in zip(original, moved) if k != v]
-    assert other == [(str(API_PORT), "9999")], other
+    other = [(i, orig, new)
+             for i, (orig, new) in enumerate(zip(original, moved)) if orig != new]
+    # The port moves to the private upstream, and --host is pinned loopback. With
+    # API_HOST at its default these collide on 127.0.0.1 and only the port differs.
+    assert [(orig, new) for _, orig, new in other] == [
+        (str(API_PORT), "9999")], other
+    assert moved[moved.index("--host") + 1] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("mode", ["single", "shard"])
+def test_the_supervised_server_never_inherits_a_lan_bind(monkeypatch, mode):
+    """MLX_API_HOST governs an UNSERVED launch; the supervisor must not inherit it.
+
+    An operator who exported `MLX_API_HOST=0.0.0.0` for the old LAN setup and
+    then installs autostart would otherwise publish the UNAUTHENTICATED model
+    server (prompts and completions) on every interface at the upstream port.
+    The supervisor forwards only to 127.0.0.1, so nothing it starts needs a
+    wider bind. This is the assertion the port test could not make.
+
+    The argv SOURCES are pinned to 0.0.0.0 here rather than by reloading `config`
+    (which would leave the module repointed for every later test): `API_HOST` is
+    a module-level constant in `pair` and `packed`, so both are patched where
+    they are read.
+    """
+    from mlxshard import config, packed, pair, supervisor
+    from mlxshard.config import Cluster, model_dir
+
+    path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
+    monkeypatch.setattr(pair, "API_HOST", "0.0.0.0")
+    monkeypatch.setattr(packed, "API_HOST", "0.0.0.0")
+    monkeypatch.setattr(config, "API_HOST", "0.0.0.0")
+
+    original = pair.rank0_command(Cluster(), path, mode=mode)
+    assert original[original.index("--host") + 1] == "0.0.0.0"
+
+    argv = supervisor._supervised_argv(Cluster(), path, 8421, mode=mode)
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
+
+
+def test_the_supervised_packed_branch_is_pinned_and_port_rewritten(
+        tmp_path, monkeypatch):
+    """The packed early return skipped BOTH rewrites; both are now applied.
+
+    `packed.serve_argv` takes the port directly but reads its host from
+    `API_HOST`, which the old early return never even reached past.
+    """
+    import json
+
+    from mlxshard import packed, supervisor
+    from mlxshard.config import Cluster
+
+    model = tmp_path / "packed"
+    model.mkdir()
+    (model / "manifest.json").write_text(json.dumps({"format": "inkling2-packed-v1"}))
+    monkeypatch.setattr(packed, "API_HOST", "0.0.0.0")
+    argv = supervisor._supervised_argv(Cluster(), str(model), 9999, mode="single")
+    assert argv[argv.index("--port") + 1] == "9999"
+    assert argv[argv.index("--host") + 1] == "127.0.0.1"
 
 
 # --------------------------------------------------------------------------

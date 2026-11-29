@@ -409,8 +409,15 @@ class AgentHandler(BaseHTTPRequestHandler):
         times out while the supervisor is alive mid-start and reads as absence —
         the wrong diagnosis this feature exists to avoid. On a timeout the answer
         says it did not answer within Ns; only a refused connection asserts the
-        supervisor is not running. The token is the same file the agent itself
-        authenticated with.
+        supervisor is not running.
+
+        The bearer presented is the SAME byte string `_admit` validated
+        (`self.server.token.bytes`), NOT a fresh read of the token file. If the
+        file is rotated on disk while the agent still holds the old bytes, a
+        caller presenting the OLD token would pass `_admit`, and `command` would
+        then read the NEW file and authenticate with it — executing the verb for
+        a stale holder until `/reload`/restart. Presenting the admitted bytes
+        makes a post-rotation stale token fail closed end to end.
         """
         from . import agentclient, config
         from .supervisor import START_BUDGET, STOP_BUDGET
@@ -422,7 +429,7 @@ class AgentHandler(BaseHTTPRequestHandler):
         result = agentclient.command(
             "control", method="POST", body={"action": action},
             host="127.0.0.1", port=config.API_PORT,
-            timeout=budget)
+            timeout=budget, bearer=self.server.token.bytes.decode("utf-8"))
         if result.unreachable:
             if result.refused:
                 self._fail(

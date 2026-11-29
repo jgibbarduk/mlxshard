@@ -199,12 +199,21 @@ _UNREADABLE = object()
 
 API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
 
-#: Address the server binds. Loopback by default: the API has no authentication
-#: (`auth: none` in omp's provider), so binding 0.0.0.0 publishes an unauthenticated
-#: endpoint to the whole LAN — every machine on it can spend this pair's GPU and
-#: read its models. Opening it is a deliberate act, not a side effect:
+#: Address an UNSERVED, direct server binds. Loopback by default: the API has no
+#: authentication (`auth: none` in omp's provider), so binding 0.0.0.0 publishes
+#: an unauthenticated endpoint to the whole LAN — every machine on it can spend
+#: this pair's GPU and read its models.
+#:
+#: `MLX_API_HOST` is honoured by a non-supervised launch (`mlxshard use MODEL`,
+#: `mlxshard serve`), where opening the LAN is the user's explicit act:
 #:   MLX_API_HOST=0.0.0.0 mlxshard use MODEL
 #: and then clients reach it at http://<this-mac-on-the-LAN>:8420/v1.
+#:
+#: It is NOT honoured by the SUPERVISOR, which autostart installs by default:
+#: `supervisor._supervised_argv` pins the supervised upstream's `--host` to
+#: 127.0.0.1, because the supervisor forwards only to loopback. Exporting this
+#: variable for the old LAN setup therefore cannot publish the unauthenticated
+#: model behind the supervisor.
 API_HOST = os.environ.get("MLX_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
 RING_PORT = int(os.environ.get("MLX_RING_PORT", "5555"))
 

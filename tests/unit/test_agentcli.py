@@ -123,6 +123,8 @@ class TestInstall:
         out = capsys.readouterr().out
         assert str(plist) in out
         assert "single-Mac mode" in out
+        # The settled one-token decision's consequence, said out loud.
+        assert "shared with the peer" in out
 
     def test_a_permissive_token_refusal_is_a_failure(
             self, monkeypatch, capsys):
@@ -246,6 +248,7 @@ class TestToken:
         assert "test-token" not in captured.out + captured.err
         assert str(token) in captured.out
         assert "0o600" in captured.out
+        assert "shared with the peer" in captured.out
 
     def test_an_empty_0600_token_is_refused_just_as_the_daemon_does(
             self, token, capsys):
@@ -327,6 +330,47 @@ class TestDoctorAgentCheck:
         _answer(monkeypatch, agentclient.Result(200, {"version": "1", "uptime": 1}))
         assert agentcli.agent_check() == 0
         assert "single-Mac mode" in capsys.readouterr().out
+
+    def _local_and_peer(self, monkeypatch, peer_result):
+        """Local /health answers 200; the PEER half answers `peer_result`."""
+
+        def fake(kind, *, method="GET", host="", **kwargs):
+            if host:
+                return peer_result
+            return agentclient.Result(200, {"version": "1", "uptime": 1})
+
+        monkeypatch.setattr(agentclient, "command", fake)
+
+    def test_a_peer_401_is_a_token_problem_not_an_absent_peer(
+            self, service, token, monkeypatch, capsys):
+        """The misdiagnosis this feature exists to kill: the local agent answers,
+        the peer refuses the token, and doctor must not call that "rank down"."""
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
+        self._local_and_peer(monkeypatch, agentclient.Result(
+            401, {"error": "unauthorized"}))
+        assert agentcli.agent_check() == 1
+        out = capsys.readouterr().out
+        assert "401" in out and "its token differs" in out
+        assert "MLXS-20" in out
+
+    def test_a_peer_403_is_reported_as_a_refusal(
+            self, service, token, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
+        self._local_and_peer(monkeypatch, agentclient.Result(
+            403, {"error": "host is not served"}))
+        assert agentcli.agent_check() == 1
+        assert "403" in capsys.readouterr().out
+
+    def test_an_absent_peer_is_named_but_not_a_problem(
+            self, service, token, monkeypatch, capsys):
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
+        self._local_and_peer(monkeypatch, agentclient.Result(None, None, refused=True))
+        assert agentcli.agent_check() == 0
+        out = capsys.readouterr().out
+        assert "unreachable: connection refused" in out
 
 
 class TestAutostartSharesTheInstallPolicy:

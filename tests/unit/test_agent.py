@@ -769,3 +769,31 @@ class TestWriteBytesAtomic:
         with pytest.raises(OSError):
             store.write_bytes_atomic(tmp_path / "agent.token", b"payload")
         assert not (tmp_path / "agent.token").exists()
+
+
+class TestTheRelayPresentsTheAdmittedBytes:
+    """A token rotated on disk must not let the relay upgrade a stale holder.
+
+    `_admit` compares against the bytes the agent loaded at start; `command`
+    used to re-read the token file. Between a rotation and the next `/reload`,
+    an OLD token passed admission, and the agent then presented the NEW file
+    bytes to its supervisor — executing the verb for a credential the agent no
+    longer accepts. Presenting `server.token.bytes` fails closed.
+    """
+
+    def test_a_rotated_file_does_not_replace_the_bytes_the_relay_presents(
+            self, server, token_file, monkeypatch):
+        seen: list[dict] = []
+
+        def fake(kind, **kwargs):
+            seen.append(kwargs)
+            return agentclient.Result(200, {"action": "start", "running": True})
+
+        monkeypatch.setattr(agentclient, "command", fake)
+        # Rotate on disk: `command`'s default would now read "second-token".
+        token_file.write_bytes(b"second-token\n")
+        os.chmod(token_file, 0o600)
+
+        response = server.request("POST", "/start", token="test-token-123")
+        assert response.status == 200
+        assert seen[0]["bearer"] == "test-token-123"

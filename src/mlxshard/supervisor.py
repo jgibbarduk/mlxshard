@@ -305,21 +305,34 @@ def _supervised_argv(cluster: Cluster, model_path: str, port: int,
     """The server argv, re-pointed at the private port the supervisor forwards to.
 
     Built from `pair.rank0_command` so every serving decision — KV bits, prefill
-    step, cache cap, template args, model path — stays in one place. Only the port
-    differs.
+    step, cache cap, template args, model path — stays in one place. Only the
+    port differs... and the bind address, which is ALWAYS loopback here.
+
+    `--host` is pinned rather than inherited for a security reason: the argv it
+    is built from emits `config.API_HOST`, which an operator can export as
+    `0.0.0.0` for a non-supervised LAN launch. The supervisor only ever forwards
+    to `127.0.0.1:<port>` — it is the authenticated-in-nothing client port, not
+    the model — so a supervised upstream has no reason to be reachable off this
+    Mac. Without the pin, `MLX_API_HOST=0.0.0.0` left over from an old setup would
+    silently publish the unauthenticated `mlx_lm.server` on every interface.
+    A non-supervised `mlxshard use` still honours `MLX_API_HOST`; that is the
+    user's explicit choice and is documented in `config.API_HOST`.
 
     A packed LookAtMyQuant checkpoint is not `mlx_lm.server` at all: it decodes in
     its own interpreter, so `pair.start`'s dispatch is mirrored here. Without this
     the proxy started `mlx_lm.server` over `.npz` weights, which survives as a
-    hundred 503s with the real error buried in the supervised log.
+    hundred 503s with the real error buried in the supervised log. `serve_argv`
+    takes the port directly, but not the host, so both are rewritten below.
     """
     from . import packed
     from .pair import rank0_command
 
     if packed.is_packed(model_path):
-        return packed.serve_argv(cluster, model_path, port=port)
-    argv = list(rank0_command(cluster, model_path, mode=mode))
+        argv = packed.serve_argv(cluster, model_path, port=port)
+    else:
+        argv = list(rank0_command(cluster, model_path, mode=mode))
     argv[argv.index("--port") + 1] = str(port)
+    argv[argv.index("--host") + 1] = "127.0.0.1"
     return argv
 
 

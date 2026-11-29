@@ -29,6 +29,14 @@ ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token",
            "start", "stop")
 Action = Literal[*ACTIONS]
 
+#: The consequence of the settled one-token-per-cluster decision, said out loud.
+#: Per-host tokens are deferred (MLXS-20 syncs the one token); until then a
+#: compromised peer holds THIS Mac's control-plane credential. The tool must not
+#: stay silent about that — it is not something an operator can infer.
+_SHARED_TOKEN_WARNING = (
+    "the token is shared with the peer: a compromise of either Mac reaches "
+    "both control planes (per-host tokens are deferred)")
+
 
 def _service_root() -> Path:
     """The import root the plists put on `PYTHONPATH`.
@@ -111,6 +119,7 @@ def _install() -> int:
         return EXIT_FAIL
     print(f"installed {installed.plist}")
     print(f"token: {config.AGENT_TOKEN_FILE}")
+    print(_SHARED_TOKEN_WARNING)
     peer = config.peer_config()
     print(f"peer: {peer or 'none (single-Mac mode)'}")
     return EXIT_OK
@@ -230,6 +239,7 @@ def _token() -> int:
         log(f"token: {path} (0o{mode:o}) — the daemon would refuse it: {reason}")
         return EXIT_FAIL
     print(f"token: {path} (0o{mode:o})")
+    print(_SHARED_TOKEN_WARNING)
     return EXIT_OK
 
 
@@ -273,8 +283,23 @@ def agent_check() -> int:
         print(f"agent: loaded but not healthy — {result.error()}")
         return 1
     peer = config.peer_config()
-    if peer:
-        print(f"agent: loaded and answering — peer {peer}")
-    else:
+    if not peer:
         print("agent: loaded and answering — single-Mac mode")
+        return 0
+    # The LOCAL half answered. Ask the PEER directly, through `command` rather
+    # than `probe`: a 401/403 is a token problem, not an absent peer, and `probe`
+    # deliberately collapses both to None for the read callers. Saying "rank 1
+    # is down" when the peer merely rejects this token is the exact
+    # misdiagnosis this feature exists to kill.
+    host = peer.rsplit("@", 1)[-1].strip()
+    answer = agentclient.command("health", host=host)
+    if answer.status in (401, 403):
+        print(f"agent: loaded and answering; the peer agent answered "
+              f"{answer.status} — its token differs; MLXS-20 syncs it")
+        return 1
+    if answer.unreachable:
+        print(f"agent: loaded and answering — peer {peer} "
+              f"({answer.error()})")
+        return 0
+    print(f"agent: loaded and answering — peer {peer}")
     return 0
