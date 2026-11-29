@@ -33,12 +33,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import store
+from . import config, store
 
 #: Reverse-DNS label. `local.` is not a registrable domain, so no third party's
 #: namespace is claimed and nothing ties the agent to one person's domain.
 LABEL = "local.mlxshard.supervisor"
-LOG = Path.home() / "Library" / "Logs" / "mlx-supervisor.log"
+#: Where the supervisor writes its own stdout. Aliases `config.SUPERVISOR_LOG` so
+#: the launchd service and a manual `mlxshard supervisor` run land in ONE file —
+#: they previously wrote to `~/Library/Logs/` and `~/mlx-cluster/logs/`
+#: respectively, so the log an operator went looking for depended on how the
+#: process was started.
+LOG = config.SUPERVISOR_LOG
 
 #: The label an earlier release used for the agent service. The installer
 #: (`install_agent`) sweeps it (bootout + unlink) so a renamed service cannot

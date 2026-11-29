@@ -495,3 +495,34 @@ class TestLaunchctlAbsence:
         result = launchd._launchctl("print", "x")
         assert result.returncode != 0
         assert "not found" in result.stderr
+
+
+class TestOneSupervisorLog:
+    """One file for the supervisor's stdout, however it was started.
+
+    The launchd service wrote `~/Library/Logs/mlx-supervisor.log` while a manual
+    `mlxshard supervisor` run was pointed at `~/mlx-cluster/logs/` by hand. Both
+    are defensible alone, which is why they survived: the drift only bites an
+    operator who goes looking for the process that started rank0/rank1 — in the
+    directory those two write to.
+    """
+
+    def test_launchd_and_config_name_the_same_file(self):
+        from mlxshard import config, launchd
+
+        assert launchd.LOG == config.SUPERVISOR_LOG
+
+    def test_it_lives_beside_the_children_it_manages(self):
+        """Not `~/Library/Logs`: rank0/rank1/supervised are all under LOGS."""
+        from pathlib import Path as _Path
+
+        from mlxshard import config
+
+        assert config.SUPERVISOR_LOG.parent == _Path(config.LOGS)
+        assert config.SUPERVISOR_LOG.name == "supervisor.log"
+
+    def test_the_plist_points_at_it(self):
+        from mlxshard import config, launchd
+
+        service = launchd.supervisor("/repo", "/python")
+        assert service.log == config.SUPERVISOR_LOG

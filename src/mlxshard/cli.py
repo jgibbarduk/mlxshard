@@ -959,8 +959,15 @@ def _report_serving_flags() -> int:
             f"drafter {flag('--drafter')}"
         )
         return 0
+    # `--kv-bits` is absent whenever the server runs its default, and sharding
+    # never passes it at all (`pair.kv_bits_for` returns 0 when sharded: a
+    # quantized cache takes part in the attention collectives and the two ranks
+    # disagree). Interpolating the raw flag therefore printed "KV --bit" - a
+    # mangled word, visible in the demo recording - instead of the truth.
+    kv = flag("--kv-bits")
+    kv_label = "fp16" if kv in ("-", "0") else f"{kv}-bit"
     print(
-        f"serving: KV {flag('--kv-bits')}-bit, "
+        f"serving: KV {kv_label}, "
         f"prefill {flag('--prefill-step-size')} tokens/step, "
         f"cache cap {cache_gib:.0f} GiB"
     )

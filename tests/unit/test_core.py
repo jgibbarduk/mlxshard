@@ -2272,3 +2272,46 @@ class TestIsWedgedTellsHungFromBusy:
     def test_a_completed_reply_is_never_a_verdict(self, monkeypatch):
         p = self._reply(monkeypatch, completed=True, error="")
         assert p.is_wedged(expect_idle=True) is False
+
+
+class TestServingFlagsReportTheTruth:
+    """`serving:` must not print a mangled word or a claim the server contradicts.
+
+    `--kv-bits` is absent whenever the server runs its default, and sharding never
+    passes it at all (`pair.kv_bits_for` returns 0 when sharded, because a
+    quantized cache joins the attention collectives and the ranks disagree).
+    Interpolating the raw flag printed "KV --bit" whenever it was absent - which
+    is always, for a sharded pair.
+    """
+
+    def _report(self, monkeypatch, argv, capsys):
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli, "_server_argv", lambda: argv)
+        cli._report_serving_flags()
+        return capsys.readouterr().out
+
+    def test_no_kv_bits_flag_reads_as_fp16_not_dash_dash_bit(self, monkeypatch, capsys):
+        out = self._report(
+            monkeypatch,
+            ["python", "-m", "mlx_lm.server", "--prefill-step-size", "128"],
+            capsys,
+        )
+        assert "KV fp16" in out
+        assert "--bit" not in out
+
+    def test_an_explicit_quantized_cache_is_reported_as_bits(self, monkeypatch, capsys):
+        out = self._report(
+            monkeypatch,
+            ["python", "-m", "mlx_lm.server", "--kv-bits", "8", "--prefill-step-size", "256"],
+            capsys,
+        )
+        assert "KV 8-bit" in out
+
+    def test_zero_means_an_fp16_cache_not_a_zero_bit_one(self, monkeypatch, capsys):
+        out = self._report(
+            monkeypatch,
+            ["python", "-m", "mlx_lm.server", "--kv-bits", "0"],
+            capsys,
+        )
+        assert "KV fp16" in out

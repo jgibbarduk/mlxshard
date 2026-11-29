@@ -64,6 +64,16 @@ RANK0_LOG = str(LOGS / "rank0.log")
 #: and redirects it into this local file. Nothing is written on the peer.
 RANK1_LOG = str(LOGS / "rank1.log")
 SUPERVISED_LOG = str(LOGS / "supervised.log")
+#: The SUPERVISOR's own stdout, distinct from the children it manages.
+#:
+#: One definition because there were two plausible homes and they disagreed: the
+#: launchd service wrote `~/Library/Logs/mlx-supervisor.log` while a manual
+#: `mlxshard supervisor` run was pointed at this cluster directory by hand, so an
+#: operator reading `~/mlx-cluster/logs/` (where rank0/rank1/supervised already
+#: live) could not find the process that started them. A `Path` because
+#: `launchd.Service.log` is one; `launchd.LOG` remains an alias so nothing that
+#: imported it breaks.
+SUPERVISOR_LOG = LOGS / "supervisor.log"
 #: The interpreter that serves models -- NOT the interpreter running the tool.
 #: It cannot live in the checkout: venvs are build artefacts, and this one is
 #: 403 MB that git must never see. It also cannot be `venv312` any more, because

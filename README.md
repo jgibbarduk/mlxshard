@@ -46,6 +46,85 @@ mlxshard use  Qwen3-Coder-30B-A3B-Instruct-3bit
 points your agent at it. The supervisor holds the client port, starts the real
 server on the first request, and unloads it after five idle minutes.
 
+![A real session: list models, show a model's gates, one completion, doctor, install as a service](docs/assets/demo.gif)
+
+Re-record it with `vhs docs/assets/demo.tape` — the tape is committed, so the
+demo cannot drift from the commands it illustrates.
+
+## Running it as a service
+
+`use` starts a server that dies with your terminal. Two LaunchAgents make the
+setup survive a logout or a reboot, and they are independent — install either,
+both, or neither.
+
+**The supervisor** owns the HTTP port and loads the model on demand, so a cold
+machine comes up serving on the first request:
+
+```sh
+mlxshard autostart --action install     # start at login, unload after 5 idle min
+mlxshard autostart --action install --idle 0   # never unload
+mlxshard autostart --action status
+mlxshard autostart --action remove
+```
+
+**The node agent** is optional, and only needed for reading a *peer's* state
+over HTTP instead of one ssh round trip per question. Install it on each Mac:
+
+```sh
+mlxshard agent install      # writes the LaunchAgent, mints a token, loads it
+mlxshard agent status
+mlxshard agent token        # the token file, its mode, and who shares it
+```
+
+Installing mints `~/mlx-cluster/agent.token` (mode `0600`) — **one token per
+Mac, not yet shared**. Cross-machine reads answer `401` until you mirror it to
+the peer:
+
+```sh
+mlxshard sync --action token
+```
+
+That reads the peer's current token, writes this Mac's through the same atomic
+0600 writer `install` uses, reloads the peer's agent, and verifies the new token
+against the peer's `/health`. From then on **the pair shares one credential**, so
+a compromise of either Mac reaches both control planes. Per-host tokens are
+deferred; if that trade is not acceptable, use ssh reads (no agent) instead.
+
+Logs, one file per process, all in `~/mlx-cluster/logs/`:
+
+| file | what |
+|---|---|
+| `supervisor.log` | the supervisor's own stdout, however it was started |
+| `supervised.log` | the model server it starts |
+| `rank0.log` / `rank1.log` | each rank, when sharding |
+
+## Getting out of trouble
+
+`mlxshard doctor` is the first thing to run. It checks leaked servers, swap,
+ports, the agent, and — the one that matters — **whether the pair can actually
+generate a token**:
+
+```
+$ mlxshard doctor
+servers: none leaked
+memory: 72% of swap allocated
+agent: loaded and answering — peer me@10.99.0.2
+generate: one token in reply
+```
+
+A sharded pair whose rank 1 has died still answers `/health` at 200 and still
+lists `/v1/models`. Only a completion tells you it is broken, which is why that
+is a check and not a footnote. It exits `1` on any problem.
+
+| symptom | fix |
+|---|---|
+| `generation thread died`, or completions hang | rank 1 froze or died; `mlxshard stop && mlxshard serve`. The supervisor does this itself when it owns the port. |
+| `MLX_RING_SOURCE_IPS has 0 addresses` | the peer's address is unknown — its agent is not installed or its token differs: `mlxshard sync --action token` |
+| `401` from a peer read | same cause; the one token is not mirrored yet |
+| `no Thunderbolt address on the peer` | the link is down, or the peer's `en4` has no address on your subnet |
+| `not answering on its API` | a leaked process holds the port: `mlxshard stop` |
+| requests never return | `mlxshard ps --check` names it; `mlxshard serve` restarts |
+
 ## Sharding across two Macs
 
 Set `MLX_PEER` to the second machine's ssh target. Anything `ssh` accepts works:
@@ -142,12 +221,6 @@ mlxshard use  Inkling-2-Mini-LookAtMyQuant-12.8GB
 
 They run on one Mac only, since there is no `shard()` to split. The checkpoint's
 `manifest.json`, not its name, decides the runtime.
-
-## When it stops answering
-
-One request at a time. A client that disconnects mid-stream can leave a rank in
-a collective forever: the port answers, `/health` says 200, requests never
-return. `mlxshard ps --check` detects it; `mlxshard serve` restarts.
 
 ## How it serves
 
