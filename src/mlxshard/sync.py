@@ -29,7 +29,7 @@ import sys
 
 from .config import CLUSTER_DEFAULT, model_dir
 from .registry import load_registry
-from .shell import Shell, log
+from .shell import Shell, log, run_shell_local, transport_answer
 from .store import read_json, update_json
 
 #: Names that are not servable models and must never be synced.
@@ -40,8 +40,51 @@ def _skippable(name: str) -> bool:
     return name.endswith("-drafter") or packed.is_packed(model_dir(name))
 
 
-def local_models() -> list[str]:
-    """Model directories this Mac has, minus what the peer could not use."""
+def _models_command() -> str:
+    """The one listing of a models directory: name and KiB per model dir.
+
+    The peer's agent answers with `local_models()`, so one command text serves
+    both machines by construction: this process runs it here, and the same
+    function runs it there. Two strings could describe one directory two ways.
+    """
+    return (
+        f'for d in {shlex.quote(str(model_dir("")))}/*/; do '
+        f'[ -d "$d" ] && printf "%s %s\\n" "$(basename "$d")" "$(du -sk "$d" | cut -f1)"; '
+        f'done 2>/dev/null'
+    )
+
+
+def _parse_models(out: str) -> dict[str, int]:
+    """`name KiB` lines to name -> bytes."""
+    found: dict[str, int] = {}
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            found[parts[0]] = int(parts[1]) * 1024
+    return found
+
+
+def _free_command() -> str:
+    """The one free-space probe, in KiB. The peer's agent runs the same one."""
+    return f'df -k {shlex.quote(str(model_dir("")))} | tail -1 | awk \'{{print $4}}\''
+
+
+def _parse_free(out: str) -> int:
+    """KiB from the free-space probe, converted to bytes; 0 when unparseable."""
+    try:
+        return int((out or "").strip()) * 1024
+    except ValueError:
+        return 0
+
+
+def synced_model_names() -> list[str]:
+    """Model directories this Mac has, minus what the peer could not use.
+
+    Named for what it does rather than `local_models`: that name now belongs to
+    the probe that reports this machine's models the way `peer_models` reports
+    the peer's, and two different questions under one name is how callers end up
+    comparing a list to a dict.
+    """
     from .registry import _is_drafter
 
     root = model_dir("")
@@ -52,27 +95,33 @@ def local_models() -> list[str]:
     return [n for n in entries if not _skippable(n) and not _is_drafter(root / n)]
 
 
+def local_models(shell: Shell | None = None) -> dict[str, int]:
+    """Model directory name -> bytes on THIS machine.
+
+    The same listing `peer_models` asks the peer for, run here. Before this,
+    every probe in the package was remote-only, so a process on the peer could
+    not report its own models without ssh-ing back.
+    """
+    result = run_shell_local(shell or Shell(), _models_command(), timeout=120)
+    return _parse_models(result.stdout or "")
+
+
 def peer_models(shell: Shell) -> dict[str, int]:
     """Model directory name -> bytes on the peer, or empty when unreachable.
 
     Bytes, not just names: an rsync killed partway, or a pull that died, leaves a
     directory that exists and is short. A name-only check called a 15 GiB
     fragment of a 18 GiB model "present" and then reported nothing to sync.
+
+    The read path is the agent and nothing else. None means the question could
+    not be asked, and that is reported as {}, the contract every caller already
+    handles; there is no ssh branch to fall back to.
     """
-    res = shell.remote(
-        f'for d in {shlex.quote(str(model_dir("")))}/*/; do '
-        f'[ -d "$d" ] && printf "%s %s\\n" "$(basename "$d")" "$(du -sk "$d" | cut -f1)"; '
-        f'done 2>/dev/null',
-        timeout=120,
-    )
-    if res.returncode != 0:
+    answer = transport_answer(shell, "models")
+    if answer is None:
         return {}
-    found: dict[str, int] = {}
-    for line in (res.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[1].isdigit():
-            found[parts[0]] = int(parts[1]) * 1024
-    return found
+    return {str(name): int(size) for name, size in answer.items()
+            if isinstance(size, int) and not isinstance(size, bool)}
 
 
 def local_bytes(name: str) -> int:
@@ -102,10 +151,10 @@ def missing_on_peer(shell: Shell) -> list[str]:
     present = peer_models(shell)
     if not present:
         # An empty listing is indistinguishable from a broken link here, and
-        # syncing everything because ssh failed would move terabytes.
+        # syncing everything because the peer went silent would move terabytes.
         return []
     short: list[str] = []
-    for name in local_models():
+    for name in synced_model_names():
         have = present.get(name)
         if have is None:
             short.append(name)
@@ -118,16 +167,28 @@ def missing_on_peer(shell: Shell) -> list[str]:
     return short
 
 
+def local_free_bytes(shell: Shell | None = None) -> int:
+    """Free bytes on THIS machine's models volume, or 0 when unmeasurable.
+
+    The local half of `peer_free_bytes`, sharing its command and parser so the
+    two halves cannot disagree about what "free" means.
+    """
+    result = run_shell_local(shell or Shell(), _free_command(), timeout=60)
+    return _parse_free(result.stdout)
+
+
 def peer_free_bytes(shell: Shell) -> int:
-    """Free bytes on the peer's models volume, or 0 when unmeasurable."""
-    res = shell.remote(
-        f'df -k {shlex.quote(str(model_dir("")))} | tail -1 | awk \'{{print $4}}\'',
-        timeout=60,
-    )
-    try:
-        return int((res.stdout or "").strip()) * 1024
-    except ValueError:
+    """Free bytes on the peer's models volume, or 0 when unmeasurable.
+
+    The agent answers or the answer is 0; the read path has no ssh branch.
+    """
+    answer = transport_answer(shell, "free")
+    if answer is None:
         return 0
+    size = answer.get("bytes")
+    if isinstance(size, int) and not isinstance(size, bool):
+        return size
+    return 0
 
 
 def pull_to_peer(names: list[str], shell: Shell) -> int:
@@ -196,7 +257,7 @@ def pending_prunes(shell: Shell) -> list[str]:
     """Tombstoned models the peer still has. Empty when the link is down.
 
     An unreachable peer yields nothing on purpose: an empty listing cannot be told
-    apart from a failed ssh, and acting on that would report every tombstone as
+    apart from a silent agent, and acting on that would report every tombstone as
     already-cleaned or, worse, delete blindly.
     """
     present = peer_models(shell)
@@ -331,8 +392,8 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
 
     present = peer_models(shell)
     if not present:
-        log(f"peer {CLUSTER_DEFAULT.peer} unreachable — check ssh "
-            f"(ssh -o BatchMode=yes {CLUSTER_DEFAULT.peer} true)")
+        log(f"peer {CLUSTER_DEFAULT.peer} did not answer — the read path asks "
+            f"its agent; on the peer run `mlxshard agent status`")
         return 1
 
     if action == "prune":

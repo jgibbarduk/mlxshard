@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,8 @@ from .pair import SHARD_RANK_BUDGET
 from .config import (CLUSTER_DEFAULT, MLX_ALLOW_PATTERNS, VENV_PY, Cluster,
                      entry_path, model_dir, weights_dir)
 from .registry import ModelEntry
-from .shell import Shell, log
+from .shell import (MLX_WORKING_SET_PROBE, Shell, last_integer_line, log,
+                    run_shell_local, transport_answer)
 
 #: Free space that must remain on each machine after a pull.
 DISK_HEADROOM_BYTES = 8 * 1000**3
@@ -441,7 +443,7 @@ def _gate_memory(path: str, shell: Shell | None = None, *,
         log("  memory: the peer's Metal working set could not be read — "
             + ("no peer is configured, so serve this model with --mode single"
                if not cluster.peer_configured
-               else f"is {cluster.peer} reachable over ssh?"))
+               else f"is the agent on {cluster.peer} answering?"))
         return False
 
     # The ranks need only cover the model between them, but each must be able
@@ -485,27 +487,31 @@ def _weights_bytes(path: str) -> int:
     return pair.weights_bytes(path)
 
 
+def local_working_set_of(python: str, shell: Shell | None = None) -> int:
+    """The Metal ceiling of the interpreter `python`, run on THIS machine.
+
+    The local half of `peer_working_set`. A process on a node can report its own
+    ceiling with this, without ssh-ing back to rank 0.
+    """
+    result = run_shell_local(shell or Shell(), f"{shlex.quote(python)} -",
+                             timeout=60, stdin=MLX_WORKING_SET_PROBE)
+    return last_integer_line(result.stdout)
+
+
 def peer_working_set(shell: Shell | None = None) -> int:
     """The peer's Metal ceiling in bytes.
 
-    Asks the peer, because the peer (16 GiB) is the binding constraint and its
-    ceiling differs from this machine's. Uses `Shell.remote` rather than a
-    hand-rolled ssh call: the interpreter needs the PATH that Shell sets, and a
-    direct call silently returned 0, which made the memory gate fail every model.
-    Returns 0 only when the probe genuinely could not run.
+    Asks the peer's agent, because the peer (16 GiB) is the binding constraint
+    and its ceiling differs from this machine's. Returns 0 when the agent cannot
+    answer — "unmeasurable" — which is the contract the memory gate already
+    handles; the read path has no ssh branch.
     """
-    shell = shell or Shell()
-    # On stdin, not as an argument: the only thing this command interpolates is a
-    # path, and `python -` keeps the probe free of shell quoting entirely.
-    probe = (
-        "import mlx.core as mx\n"
-        "print(int(mx.device_info()['max_recommended_working_set_size']))\n"
-    )
-    result = shell.remote(f"{CLUSTER_DEFAULT.peer_python()} -", timeout=60,
-                          stdin=probe)
-    for line in reversed((result.stdout or "").splitlines()):
-        if line.strip().isdigit():
-            return int(line.strip())
+    answer = transport_answer(shell or Shell(), "memory")
+    if answer is None:
+        return 0
+    size = answer.get("bytes")
+    if isinstance(size, int) and not isinstance(size, bool):
+        return size
     return 0
 
 

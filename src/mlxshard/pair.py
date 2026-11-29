@@ -38,9 +38,10 @@ from .config import (
     LAMQ_PY,
     ModePolicy,
     Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
-    TEMPLATE_ARGS, VENV_PY, capabilities, model_dir, model_type_of,
+    TEMPLATE_ARGS, VENV_PY, capabilities, model_type_of,
 )
-from .shell import Shell, log
+from .shell import (MLX_WORKING_SET_PROBE, Shell, last_integer_line, log,
+                    run_shell_local, transport_answer)
 
 #: Swap in use above which a load should be expected to fail on memory pressure
 #: rather than on model size. Measured: an OOM at prefill with 93% of swap used,
@@ -129,28 +130,28 @@ def stop(shell: Shell | None = None) -> None:
     time.sleep(1.0)
 
 
-#: How the peer is asked about its own rank. Deliberately plain ssh commands
-#: rather than an HTTP or gRPC service on the peer:
+#: How rank 1 is asked about itself: one command, two places it runs.
 #:
-#: * the peer is headless and does not have this package installed;
-#: * `Shell.remote` already exists, already sets the PATH rank 1 needs, and is
-#:   the one module allowed to touch a machine;
-#: * a daemon would add a port, auth, a plist and a version handshake to answer
-#:   four questions — is it running, which model, what does it log, kill it.
+#: This used to be ssh-only, on the argument that four questions did not justify
+#: a daemon. That argument was superseded for the READ path (see
+#: docs/plans/2026-11-29-node-agent-plan.md): the peer answers through its agent,
+#: and `Shell.probe` is the transport. The same command text runs locally, so a
+#: process on either Mac reports state the same way, and `peer_state` never
+#: ssh-es back to rank 0.
 #:
-#: What was actually missing was not an interface but SUPERVISION: nothing
-#: restarted a dead rank 1, because `pair.start` held it in a single ssh session
-#: whose exit left the peer with an orphan that NECP then blocks (see
-#: `Shell.remote_detached`). These verbs are what a supervisor can call.
-def peer_state(shell: Shell | None = None) -> dict:
-    """The peer's rank 1 as it reports itself: running, pid, model.
+#: What the original note got right is unchanged: the missing piece was
+#: SUPERVISION, not an interface. Nothing restarted a dead rank 1 because
+#: `pair.start` held it in an ssh session whose exit leaves an orphan NECP then
+#: blocks (see `Shell.remote_detached`), and the mutating verbs
+#: (`peer_kill`, `peer_start`) still go over ssh for that reason.
+def _state_command() -> str:
+    """The one shell text that answers "what is rank 1 doing here?".
 
-    One ssh round trip, because every caller wants all of it at once and the peer
-    is the peer — three extra round trips is three chances for a 30 s timeout on
-    a sleeping machine.
+    One string, not two: the local probe and the peer's agent must run the
+    identical command, or `local_state` and `peer_state` can disagree about the
+    same Mac.
     """
-    shell = shell or Shell()
-    probe = (
+    return (
         f"p=$(pgrep -f {shlex.quote(SERVER_PATTERN)} | head -1); "
         'if [ -n "$p" ]; then echo "running=yes"; echo "pid=$p"; '
         f'echo "model=$(ps -o args= -p \"$p\" | tr \" \" \"\\n\" '
@@ -159,7 +160,10 @@ def peer_state(shell: Shell | None = None) -> dict:
         f'test -f {shlex.quote(RANK1_LOG)} && '
         f'tail -n 5 {shlex.quote(RANK1_LOG)}'
     )
-    out = shell.remote(probe, timeout=30).stdout or ""
+
+
+def _parse_state(out: str) -> dict:
+    """`running=/pid=/model=` lines to the state dict every caller expects."""
     state: dict = {"running": False, "pid": "", "model": ""}
     for line in out.splitlines():
         key, _, value = line.partition("=")
@@ -168,6 +172,36 @@ def peer_state(shell: Shell | None = None) -> dict:
         elif key in ("pid", "model"):
             state[key] = value
     return state
+
+
+def local_state(shell: Shell | None = None) -> dict:
+    """This machine's rank 1: running, pid, model.
+
+    The same probe `peer_state` gets from the peer's agent, run here. Before
+    this, every probe in the package was remote-only, so code running *on* the
+    peer had no way to ask about itself without ssh-ing back to rank 0.
+    """
+    result = run_shell_local(shell or Shell(), _state_command(), timeout=30)
+    return _parse_state(result.stdout or "")
+
+
+def peer_state(shell: Shell | None = None) -> dict:
+    """The peer's rank 1 as it reports itself: running, pid, model.
+
+    One request, because every caller wants all of it at once. The read path is
+    the agent and only the agent: no ssh fallback, because a silent fallback
+    would keep the very transport this seam exists to retire. An agent that
+    cannot answer yields the "nothing running" shape, which is the safe reading
+    of an unanswerable question — the same value an idle peer reports.
+    """
+    answer = transport_answer(shell or Shell(), "state")
+    if answer is None:
+        return _parse_state("")
+    return {
+        "running": bool(answer.get("running", False)),
+        "pid": str(answer.get("pid", "")),
+        "model": str(answer.get("model", "")),
+    }
 
 
 def peer_kill(shell: Shell | None = None) -> bool:
@@ -241,12 +275,6 @@ def peer_start(shell: Shell | None = None, *, model_path: str = "",
     )
 
 
-_WORKING_SET_PROBE = (
-    "import mlx.core as mx; "
-    "print(int(mx.device_info()['max_recommended_working_set_size']))"
-)
-
-
 def local_working_set() -> int:
     """This machine's Metal ceiling in bytes, or 0 when MLX is unavailable.
 
@@ -274,14 +302,11 @@ def local_working_set() -> int:
 
     if not VENV_PY.is_file():
         return 0
-    try:
-        out = subprocess.run(
-            [str(VENV_PY), "-c", _WORKING_SET_PROBE],
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-        return int(out.stdout.strip()) if out.returncode == 0 else 0
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return 0
+    # The one probe text and the one parser, shared with `models.peer_working_set`:
+    # both sides of the pair must measure the ceiling the same way.
+    result = run_shell_local(Shell(), f"{shlex.quote(str(VENV_PY))} -",
+                             timeout=60, stdin=MLX_WORKING_SET_PROBE)
+    return last_integer_line(result.stdout)
 
 
 def swap_used_fraction() -> float:
@@ -698,34 +723,55 @@ def write_hostfile(cluster: Cluster, shell: Shell) -> str:
     return content
 
 
+def _ipv4_lines(text: str) -> list[str]:
+    """Every `inet` address in `ifconfig` output, in order."""
+    found: list[str] = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "inet":
+            found.append(parts[1])
+    return found
+
+
 def _interface_address(iface: str) -> str:
     """IPv4 address of a local interface, or ''."""
     result = subprocess.run(
         ["ifconfig", iface], capture_output=True, text=True, timeout=10,
     )
-    for line in (result.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] == "inet":
-            return parts[1]
-    return ""
+    addresses = _ipv4_lines(result.stdout)
+    return addresses[0] if addresses else ""
+
+
+def local_addresses(shell: Shell | None = None) -> list[str]:
+    """Every IPv4 address on THIS machine, as `ifconfig` lists them.
+
+    The local half of `_peer_address`: the peer is on the same Thunderbolt
+    subnet as this Mac, so the answer is whichever of these shares that subnet.
+    """
+    result = run_shell_local(shell or Shell(), "ifconfig", timeout=30)
+    return _ipv4_lines(result.stdout)
 
 
 def _peer_address(cluster: Cluster, shell: Shell | None = None) -> str:
     """The peer's address on the same Thunderbolt subnet as this machine.
 
-    Through `Shell.remote` rather than a raw ssh call: that is the one place that
-    sets the peer's PATH, and a second ssh convention here is exactly the drift
-    `shell.py`'s "only module that touches the machines" contract exists to stop.
+    Read through the agent and nothing else: this is the read path, and it has
+    no ssh branch. An unanswerable probe yields "", which every caller already
+    treats as "no address yet".
     """
     local = _interface_address(cluster.local_iface)
     subnet = local.rsplit(".", 1)[0] if local.count(".") == 3 else ""
     if not subnet:
         return ""
-    result = (shell or Shell(cluster)).remote("ifconfig", timeout=30)
-    for line in (result.stdout or "").splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] == "inet" and parts[1].startswith(subnet + "."):
-            return parts[1]
+    answer = transport_answer(shell or Shell(cluster), "address")
+    if answer is None:
+        return ""
+    addresses = answer.get("addresses")
+    if not isinstance(addresses, list):
+        return ""
+    for address in addresses:
+        if isinstance(address, str) and address.startswith(subnet + "."):
+            return address
     return ""
 
 
@@ -1020,10 +1066,11 @@ def _shard_preflight(cluster: Cluster, model_path: str, shell: Shell,
 def _peer_has_model(model_path: str, shell: Shell) -> bool:
     """Whether the peer has this model's config, defaulting to True.
 
-    True whenever the probe cannot run — an unreachable ssh, or a caller whose
-    Shell implements no `remote` at all. Refusing a launch on an unanswerable
-    question would block starts that work: the launch itself still fails loudly
-    if the peer genuinely cannot load. Only a definitive "absent" refuses.
+    True whenever the probe cannot run — an agent that does not answer, or a
+    caller whose Shell implements no `probe` at all. Refusing a launch on an
+    unanswerable question would block starts that work: the launch itself still
+    fails loudly if the peer genuinely cannot load. Only a definitive "absent"
+    refuses.
 
     Compared by directory name under the shared models root, which is identical
     on both machines by design.
@@ -1031,27 +1078,10 @@ def _peer_has_model(model_path: str, shell: Shell) -> bool:
     name = Path(model_path).name
     if not name:
         return True
-    remote = getattr(shell, "remote", None)
-    if remote is None:
+    answer = transport_answer(shell, "has", name=name)
+    if answer is None:
         return True
-    try:
-        res = remote(
-            f"test -f {shlex.quote(str(model_dir(name)))}/config.json && echo y",
-            timeout=60,
-        )
-    except Exception:  # noqa: BLE001 - a probe must never decide by crashing
-        return True
-    if res is None:
-        return True
-    rc = getattr(res, "returncode", None)
-    # 1 is the *test command* reporting absence — a real answer, so refuse.
-    # Anything else (255 from ssh, 124 timeout) means the probe did not run:
-    # default to present rather than block a launch on an unanswerable question.
-    if rc == 1:
-        return False
-    if rc != 0:
-        return True
-    return "y" in (getattr(res, "stdout", "") or "")
+    return bool(answer.get("present", True))
 
 
 def _await_generation(cluster: Cluster, shell: Shell, model_path: str,

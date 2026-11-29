@@ -225,20 +225,28 @@ class TestShardPreflightChecksThePeer:
     Nothing in that output named the real fault.
     """
 
-    def _shell(self, *, present: bool, rc: int = 0, remote=None):
-        """A Shell double for preflight: only `remote` is exercised."""
+    #: Distinguishes "no probe override" from "the agent gave no answer".
+    _DEFAULT = object()
+
+    def _shell(self, *, present: bool, probe=_DEFAULT):
+        """A Shell double for preflight: only the agent probe is exercised.
+
+        There is no ssh branch in the read path any more, so `remote` raises:
+        a read that still reached for ssh would fail here, not pass quietly.
+        """
         from mlxshard.shell import Shell
+
+        answer = {"present": present} if probe is self._DEFAULT else probe
 
         class Fake(Shell):
             def __init__(self):
                 self.cluster = None
 
-            def remote(self, cmd, *, timeout=120, stdin=None):
-                import subprocess
+            def probe(self, kind, **kwargs):
+                return answer
 
-                if remote is not None:
-                    return remote
-                return subprocess.CompletedProcess(["ssh"], rc, "y" if present else "", "")
+            def remote(self, cmd, *, timeout=120, stdin=None):
+                raise AssertionError("the read path must never call ssh")
 
         return Fake()
 
@@ -288,42 +296,31 @@ class TestShardPreflightChecksThePeer:
             self._shell(present=True), 0.0)
         assert refused is None or "peer does not have" not in refused.detail
 
-    def test_a_failed_probe_does_not_refuse_the_start(self, tmp_path):
-        """A broken ssh must not block a launch that might work — the start
+    def test_an_unanswerable_probe_does_not_refuse_the_start(self, tmp_path):
+        """No agent answer must not block a launch that might work — the start
         itself fails loudly if the peer genuinely cannot load."""
-        import subprocess
-
         from mlxshard import pair
 
-        broken = self._shell(
-            present=False,
-            remote=subprocess.CompletedProcess(["ssh"], 255, "", "denied"))
+        broken = self._shell(present=False, probe=None)
         refused = pair._shard_preflight(
             self._cluster(), self._model(tmp_path), broken, 0.0)
         assert refused is None or "peer does not have" not in refused.detail
 
-    def test_rc1_means_absent_and_must_refuse(self, tmp_path):
-        """rc=1 is `test -f` answering "no such file" — a real verdict.
+    def test_a_definite_absence_must_refuse(self, tmp_path):
+        """`{"present": False}` is an answer, and an absent model must refuse.
 
-        Shipped this backwards once: treating every non-zero rc as "probe did not
-        run" made an absent model report as present, so the check never fired.
+        Shipped this backwards once: treating every non-answer as "present" is
+        right, but treating a real "absent" the same way meant the check never
+        fired.
         """
-        import subprocess
-
         from mlxshard import pair
 
-        shell = self._shell(
-            present=False,
-            remote=subprocess.CompletedProcess(["ssh"], 1, "", ""))
+        shell = self._shell(present=False, probe={"present": False})
         assert pair._peer_has_model(self._model(tmp_path), shell) is False
 
-    def test_ssh_failure_means_unknown_and_must_not_refuse(self, tmp_path):
-        """rc=255 is ssh never reaching the host: no answer, so do not block."""
-        import subprocess
-
+    def test_no_answer_means_unknown_and_must_not_refuse(self, tmp_path):
+        """An unreachable agent is no answer, not a verdict."""
         from mlxshard import pair
 
-        shell = self._shell(
-            present=False,
-            remote=subprocess.CompletedProcess(["ssh"], 255, "", "denied"))
+        shell = self._shell(present=False, probe=None)
         assert pair._peer_has_model(self._model(tmp_path), shell) is True

@@ -1194,45 +1194,39 @@ class TestSupervisorStartsBothRanks:
         assert launched == []
 
 
-class TestPeerControlOverSsh:
-    """The peer has no `mlxshard` installed, so control is plain ssh.
+class TestPeerReadsGoThroughTheAgent:
+    """The peer's state is READ through the agent; the read path has no ssh.
 
-    A REST or gRPC service on the peer was considered and rejected: four verbs
-    (running, pid, model, kill) do not justify a daemon, a port, auth, a plist
-    and a version handshake, and `Shell.remote` already sets the PATH rank 1
-    needs.
+    Mutations (kill/start) still use ssh and are pinned separately below — the
+    owner's "no ssh" decision covers the read path this group is building.
     """
 
-    def test_peer_state_parses_one_round_trip(self, monkeypatch):
-        from mlxshard import pair
-
+    def _shell(self, answer):
         class Fake:
             def __init__(self, *a, **k):
                 pass
 
-            def remote(self, cmd, **k):
-                assert "pgrep" in cmd
-                return type("R", (), {
-                    "returncode": 0, "stderr": "",
-                    "stdout": "running=yes\npid=123\nmodel=/m/GLM-4.7\n",
-                })()
+            def probe(self, kind, **kwargs):
+                assert kind == "state"
+                return answer
 
-        monkeypatch.setattr(pair, "Shell", Fake)
-        state = pair.peer_state()
-        assert state == {"running": True, "pid": "123", "model": "/m/GLM-4.7"}
+            def remote(self, cmd, **k):
+                raise AssertionError("the read path must never call ssh")
+
+        return Fake
+
+    def test_peer_state_reads_the_agent_answer(self, monkeypatch):
+        from mlxshard import pair
+
+        monkeypatch.setattr(pair, "Shell", self._shell(
+            {"running": True, "pid": "123", "model": "/m/GLM-4.7"}))
+        assert pair.peer_state() == {
+            "running": True, "pid": "123", "model": "/m/GLM-4.7"}
 
     def test_peer_state_reports_absence_not_an_error(self, monkeypatch):
         from mlxshard import pair
 
-        class Fake:
-            def __init__(self, *a, **k):
-                pass
-
-            def remote(self, cmd, **k):
-                return type("R", (), {"returncode": 0, "stderr": "",
-                                      "stdout": "running=no\n"})()
-
-        monkeypatch.setattr(pair, "Shell", Fake)
+        monkeypatch.setattr(pair, "Shell", self._shell(None))
         assert pair.peer_state()["running"] is False
 
     def test_peer_kill_verifies_the_process_is_gone(self, monkeypatch):

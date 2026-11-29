@@ -1,4 +1,14 @@
-"""Process and ssh plumbing. The only module that touches the machines."""
+"""Process and ssh plumbing. The only module that touches the machines.
+
+Two transport directions, deliberately different:
+
+* **reads** (state, memory, models, free, address, has) go through `probe`, an
+  HTTP call to the peer's agent. There is no ssh branch: an agent that cannot
+  answer returns None and every caller has a conservative default for it.
+* **writes/mutations** (kill, start, the detached rank 1, the hostfile) still go
+  over ssh. They are rare, privileged and a separate decision; `remote_detached`
+  documents why the held session is load-bearing for the ring.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +17,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from . import agentclient
 from .config import Cluster, CLUSTER_DEFAULT, RANK1_LOG, SERVER_PATTERN
 
 #: Where rank 1's output goes. `LOG_DIR` is created on write; the path itself is
@@ -21,6 +32,62 @@ NO_PEER_RC = 254
 def log(msg: str) -> None:
     """Progress to stderr, so command output stays pipeable."""
     print(msg, file=sys.stderr, flush=True)
+
+
+#: The interpreter probe every working-set question sends, on stdin.
+#:
+#: One definition for both machines and both sides of the pair: this machine's
+#: ceiling and the peer's must be measured by the identical expression, or the
+#: memory gate compares two numbers it obtained two different ways.
+MLX_WORKING_SET_PROBE = (
+    "import mlx.core as mx\n"
+    "print(int(mx.device_info()['max_recommended_working_set_size']))\n"
+)
+
+
+def last_integer_line(text: str) -> int:
+    """The last line of `text` that is a bare integer, or 0.
+
+    The working-set probes print one number, but a serving venv may emit warnings
+    on stderr or, when merged, on stdout; the real answer is the last number.
+    """
+    for line in reversed((text or "").splitlines()):
+        if line.strip().isdigit():
+            return int(line.strip())
+    return 0
+
+
+def transport_answer(shell: object, kind: str, **params) -> dict | None:
+    """A transport answer from `shell`, or None when it has none.
+
+    One place decides what "this Shell cannot answer that question" means, so
+    `pair`, `sync` and `models` cannot each grow their own opinion. Callers keep
+    their existing defaults for None: {} models, 0 bytes, present=True.
+    """
+    probe = getattr(shell, "probe", None)
+    if probe is None:
+        return None
+    answer = probe(kind, **params)
+    return answer if isinstance(answer, dict) else None
+
+
+def run_shell_local(shell: object, command: str, *, timeout: float = 30,
+                    stdin: str | None = None) -> subprocess.CompletedProcess:
+    """Run one shell command string on THIS machine through the Shell seam.
+
+    The local half of every probe. It goes through `Shell.local` rather than a
+    second `subprocess.run` so the one module allowed to touch a machine stays
+    the one module that does; a caller with no local runner (a test double, a
+    bare object) gets the same failure shape as an unreachable peer instead of
+    an AttributeError.
+    """
+    local = getattr(shell, "local", None)
+    if local is None:
+        return subprocess.CompletedProcess(
+            ["/bin/sh", "-c", command], NO_PEER_RC, "",
+            "no local runner on this shell",
+        )
+    return local(["/bin/sh", "-c", command], timeout=timeout, stdin=stdin)
 
 
 def _open_log(path: str):
@@ -136,6 +203,30 @@ class Shell:
         if code is None:
             return ""
         return f"rank 1 exited with {code}; see peer {RANK1_LOG}"
+
+    def probe(self, kind: str, *, timeout: float = 2.0, **params) -> dict | None:
+        """Ask the peer's agent one read-only question; None when it cannot answer.
+
+        The seam group B completes. Every read-only peer probe now has one
+        question ("state", "memory", "models", "free", "address", "has") and one
+        answer shape, and each caller decides what a missing answer means. It
+        never raises: `Shell.remote`'s NO_PEER_RC contract already taught every
+        caller to depend on a value rather than an exception, and this keeps
+        that property so the transport can change without touching them.
+
+        Gated on the token file because that file is created by the agent's
+        installer and by nothing else. Without it there is no agent to ask, and
+        attempting a TCP connect anyway would add a connect timeout to every
+        probe on every install that has not adopted the agent yet — a slow
+        regression in place of the ssh call it is meant to replace.
+        """
+        cluster = getattr(self, "cluster", None)
+        if cluster is None or not cluster.peer_configured:
+            return None
+        if not agentclient.installed():
+            return None
+        host = cluster.peer.rsplit("@", 1)[-1].strip()
+        return agentclient.probe(kind, host=host, timeout=timeout, **params)
 
     def peer_running(self, pattern: str = SERVER_PATTERN) -> bool:
         """True when the peer has a matching process."""
