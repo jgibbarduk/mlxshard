@@ -76,8 +76,11 @@ GET_ENDPOINTS: dict[str, str] = {
 }
 
 #: The verbs. Separate from `GET_ENDPOINTS` because `do_POST` applies the
-#: loopback gate to `/shutdown` and no GET may be dispatched there.
-POST_ENDPOINTS: frozenset[str] = frozenset({"/reload", "/shutdown"})
+#: loopback gate to `/shutdown` and no GET may be dispatched there. `/start`
+#: and `/stop` are lifecycle verbs: they forward to the supervisor's one
+#: `/control` path rather than owning a model themselves.
+POST_ENDPOINTS: frozenset[str] = frozenset(
+    {"/reload", "/shutdown", "/start", "/stop"})
 
 
 class _Token:
@@ -389,7 +392,46 @@ class AgentHandler(BaseHTTPRequestHandler):
         if kind == "/shutdown":
             self._shutdown()
             return
+        if kind in ("/start", "/stop"):
+            self._supervisor_verb(kind.lstrip("/"))
+            return
         self._fail(404, f"no such endpoint: {kind}")
+
+    def _supervisor_verb(self, action: str) -> None:
+        """Forward a model lifecycle verb to the supervisor's `/control`.
+
+        The supervisor owns the model lifecycle and the client port; the agent
+        only lends its wider, token-authenticated listener. The outbound call
+        goes through `agentclient.command`, the one transport this project has,
+        so the timeout table and the token path cannot drift into a second
+        implementation.
+
+        A supervisor that is not listening is answered DISTINCTLY: launchd owns
+        it, and reporting success for a model change that never happened is the
+        failure this endpoint exists to avoid. The token is the same file the
+        agent itself authenticated with, so a valid caller here is a valid
+        caller there.
+        """
+        from . import agentclient, config
+        from .supervisor import STARTUP_TIMEOUT
+
+        # A cold start serves a 12 GiB load; stop is a kill. The transport's
+        # per-question default is far too short for the former.
+        budget = STARTUP_TIMEOUT + 60.0 if action == "start" else 60.0
+        result = agentclient.command(
+            "control", method="POST", body={"action": action},
+            host="127.0.0.1", port=config.CLUSTER_DEFAULT.api_port,
+            timeout=budget)
+        if result.unreachable:
+            self._fail(
+                503,
+                "the supervisor is not running — launchd owns it: "
+                "mlxshard autostart install")
+            return
+        if result.ok:
+            self._send(200, result.payload or {})
+            return
+        self._fail(result.status or 502, result.error())
 
     def _reload(self) -> None:
         """Re-read token and peer config without exiting.

@@ -52,7 +52,11 @@ MODELS_DIR = Path.home() / "mlx-cluster" / "models"
 #: agent request arrived mid-run, the client disconnected inside a generation
 #: collective, and the server wedged while still answering /health -- the next
 #: ladder step then hung forever and the remaining rows measured nothing.
-BENCH_PORT = int(os.environ.get("MLX_BENCH_PORT", "8422"))
+#:
+#: 8423, not 8422: 8420 is the client port, 8421 the model upstream the
+#: supervisor supervises, and 8422 the node agent. A bench server on any of
+#: those collides with an installed service the same way AGENT_PORT once did.
+BENCH_PORT = int(os.environ.get("MLX_BENCH_PORT", "8423"))
 API = f"http://127.0.0.1:{BENCH_PORT}"
 SERVED_ID = "default_model"
 

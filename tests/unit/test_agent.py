@@ -260,7 +260,13 @@ class TestQuestionEndpointSeam:
 
     def test_every_get_question_maps_to_a_served_endpoint(self):
         for question, path in agentclient._ENDPOINTS.items():
-            if question in ("reload", "shutdown"):
+            if question == "control":
+                # Served by the SUPERVISOR, not the agent: the agent's /start
+                # and /stop forward here through `agentclient.command`.
+                from mlxshard import control
+
+                assert path == control.CONTROL_PATH
+            elif question in ("reload", "shutdown"):
                 assert path in agent.POST_ENDPOINTS, question
             else:
                 assert path in agent.GET_ENDPOINTS, (
@@ -406,6 +412,64 @@ class TestShutdown:
         assert "exceeds" in json.loads(response.read())["error"]
 
 
+class TestModelLifecycleVerbs:
+    """`/start` and `/stop` forward to the supervisor's one `/control` path.
+
+    The agent lends its wider, token-authenticated listener; it does not own the
+    model. These tests pin both halves: the relay, and the DISTINCT answer when
+    the supervisor is not listening — pretence of success is the failure mode the
+    verb exists to avoid.
+    """
+
+    def test_start_relays_the_supervisors_answer(self, server, monkeypatch):
+        calls: list[dict] = []
+
+        def fake(kind, **kwargs):
+            calls.append({"kind": kind, **kwargs})
+            return agentclient.Result(200, {"action": "start", "running": True})
+
+        monkeypatch.setattr(agentclient, "command", fake)
+        response = server.request("POST", "/start", token="test-token-123")
+        assert response.status == 200
+        assert json.loads(response.read()) == {"action": "start", "running": True}
+        assert calls[0]["kind"] == "control"
+        assert calls[0]["method"] == "POST"
+        assert calls[0]["body"] == {"action": "start"}
+
+    def test_stop_relays_the_supervisors_answer(self, server, monkeypatch):
+        monkeypatch.setattr(
+            agentclient, "command",
+            lambda kind, **kw: agentclient.Result(
+                200, {"action": "stop", "running": False}))
+        response = server.request("POST", "/stop", token="test-token-123")
+        assert response.status == 200
+        assert json.loads(response.read()) == {"action": "stop", "running": False}
+
+    def test_an_absent_supervisor_is_answered_distinctly(self, server, monkeypatch):
+        """Unreachable is not success: name launchd, which owns the supervisor."""
+        monkeypatch.setattr(agentclient, "command",
+                            lambda kind, **kw: agentclient.Result(None, None))
+        response = server.request("POST", "/start", token="test-token-123")
+        assert response.status == 503
+        message = json.loads(response.read())["error"]
+        assert "supervisor is not running" in message
+        assert "mlxshard autostart install" in message
+
+    def test_the_verbs_require_the_token(self, server):
+        assert server.request("POST", "/start").status == 401
+        assert server.request("POST", "/stop").status == 401
+
+    def test_a_supervisor_refusal_keeps_its_status_and_message(
+            self, server, monkeypatch):
+        monkeypatch.setattr(
+            agentclient, "command",
+            lambda kind, **kw: agentclient.Result(
+                400, {"error": "unknown action 'explode'"}))
+        response = server.request("POST", "/start", token="test-token-123")
+        assert response.status == 400
+        assert "unknown action" in json.loads(response.read())["error"]
+
+
 class TestShutdownExitCode:
     def test_a_deliberate_shutdown_exits_zero(self, token_file, monkeypatch):
         """`KeepAlive: {SuccessfulExit: false}` restarts on a NON-ZERO exit and
@@ -527,7 +591,7 @@ class TestResult:
         assert agentclient.Result(401, {"error": None}).error() == "401 unauthorized"
 
     def test_a_diagnosable_target_failure_is_unreachable_with_its_reason(self):
-        result = agentclient.command("state", host="http://10.99.0.2:8421")
+        result = agentclient.command("state", host="http://10.99.0.2:8422")
         assert result.unreachable
         assert "host[:port]" in result.error()
 
@@ -564,8 +628,8 @@ class TestPeerTarget:
         assert config.Cluster().peer == "me@10.0.0.9"
 
     def test_a_literal_host_and_port_parse(self):
-        target = agentclient._parse_target("10.99.0.2:8421")
-        assert (target.host, target.port, target.error) == ("10.99.0.2", 8421, "")
+        target = agentclient._parse_target("10.99.0.2:8422")
+        assert (target.host, target.port, target.error) == ("10.99.0.2", 8422, "")
 
     def test_a_bare_literal_host_keeps_the_default_port(self):
         target = agentclient._parse_target("10.99.0.2")

@@ -122,7 +122,13 @@ def peer_config() -> str:
 #: deliberately different exposure (docs/plans/2026-11-29-node-agent-plan.md,
 #: "The security model in one place"): the agent is the wide, token-authenticated
 #: listener; the model server is confined to Thunderbolt + loopback.
-AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8421"))
+#:
+#: 8422, not 8421: the supervisor starts the model on `api_port + 1`, so the
+#: model upstream RESERVES 8421. A collision there made the second service to
+#: start die with `Address already in use`, surfacing as cli.py's 420 s "pair did
+#: not generate" — the three ports must stay distinct:
+#: 8420 clients/api, 8421 model upstream, 8422 agent.
+AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8422"))
 
 #: Bearer token the agent's clients present. The agent refuses to start without
 #: it; it is the one convention for local service auth.
@@ -133,7 +139,7 @@ AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.to
 AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "net.dingous.mlxshard-agent")
 
 #: Optional explicit target for the peer's agent: `host[:port]`, NOT a URL, e.g.
-#: `MLX_AGENT_URL=10.99.0.2:8421`. `MLX_PEER` is an ssh target, and an ssh alias
+#: `MLX_AGENT_URL=10.99.0.2:8422`. `MLX_PEER` is an ssh target, and an ssh alias
 #: will not resolve for a plain HTTP client; when the peer's name is not a
 #: literal IP this names it. An `http://…` spelling breaks `HTTPConnection`
 #: (Errno 8) and a non-literal name is 403'd by the Host allowlist, so

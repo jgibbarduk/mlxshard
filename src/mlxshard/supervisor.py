@@ -27,6 +27,7 @@ Design constraints, each of which shaped the code:
 from __future__ import annotations
 
 import http.client
+import json
 import socket
 import subprocess
 import sys
@@ -36,6 +37,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import control
 from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
 from .shell import Shell
 
@@ -386,6 +388,11 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     The body is read in full before the server is started, because the client has
     already sent it: a cold start would otherwise drop the first request after
     every idle period, which is precisely the request a user is waiting for.
+
+    The control path is checked FIRST and returns, so `/control` can never fall
+    through to the proxy branch and be forwarded to the model. The control verb
+    itself lives in `control.py`, which keeps this file's seam at
+    proxy-vs-control rather than growing it with a second concern.
     """
     try:
         request = _read_request(conn)
@@ -394,6 +401,12 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     if request is None:
         return
     method, path, headers, body = request
+
+    if control.is_control_request(method, path):
+        status, payload = control.answer(supervisor, headers, body)
+        _write_response(conn, status, [("Content-Type", "application/json")],
+                        json.dumps(payload).encode("utf-8"))
+        return
 
     supervisor.idle.begin()
     try:
@@ -454,7 +467,8 @@ def _read_request(conn: socket.socket):
 
 def _write_response(conn: socket.socket, status: int,
                     headers: list[tuple[str, str]], payload: bytes) -> None:
-    reason = {200: "OK", 400: "Bad Request", 404: "Not Found",
+    reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized",
+              403: "Forbidden", 404: "Not Found",
               500: "Internal Server Error", 503: "Service Unavailable"}.get(
                   status, "OK")
     lines = [f"HTTP/1.1 {status} {reason}"]

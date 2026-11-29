@@ -65,6 +65,10 @@ _ENDPOINTS: dict[str, str] = {
     "processes": "/processes",
     "reload": "/reload",
     "shutdown": "/shutdown",
+    # Served by the SUPERVISOR on the client port, not by the agent: the agent's
+    # `/start` and `/stop` forward here. The seam test asserts this value equals
+    # `control.CONTROL_PATH` rather than an agent endpoint.
+    "control": "/control",
 }
 
 
@@ -96,7 +100,7 @@ def _parse_target(raw: str) -> _Target:
     if "://" in text:
         return _Target(error=(
             f"peer {text!r} is a URL; the agent takes host[:port], "
-            "e.g. MLX_AGENT_URL=10.99.0.2:8421"))
+            "e.g. MLX_AGENT_URL=10.99.0.2:8422"))
     try:
         split = urlsplit(f"//{text}")
         host = split.hostname or ""
