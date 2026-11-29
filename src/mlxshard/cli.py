@@ -1419,31 +1419,29 @@ def _doctor() -> int:
 
 @app.command(name="peer")
 def _peer(
-    action: Literal["install", "status"] = "status",
+    action: Literal["bootstrap"] = "bootstrap",
     source: str = "",
-    model: str = "",
     dry_run: bool = False,
 ) -> int:
-    """Install or inspect THIS Mac as a rank-1 peer of another.
+    """Copy this Mac's code from another Mac, to set this one up as a peer.
 
-    Run this ON the second Mac. It copies the tool from `source` over the
-    Thunderbolt link and installs rank 1 as a system LaunchDaemon, which is the
-    launchd kind macOS exempts from Local Network Privacy.
+    Run this ON the second Mac. It needs only `rsync` and `ssh`, so it works
+    before anything is installed here.
+
+    Rank 1 itself is not installed as a service: launchd cannot run it usefully
+    (as root it has no Metal GPU; as a LaunchAgent Local Network Privacy refuses
+    it). The other Mac launches rank 1 inside an ssh session, which runs as you.
 
     Parameters
     ----------
-    action
-        install sets this Mac up as rank 1; status reports the daemon.
     source
         The other Mac, as an ssh target, e.g. ``jamesgibbard@10.99.0.1``.
-    model
-        Model name to serve; defaults to this cluster's default.
     dry_run
-        Report what would be copied and installed without writing anything.
+        Report what would be copied without writing anything.
     """
     from .sync import cmd_peer
 
-    return cmd_peer(action, source=source, model=model, dry_run=dry_run)
+    return cmd_peer(action, source=source, dry_run=dry_run)
 
 
 @app.command(name="install")

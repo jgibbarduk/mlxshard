@@ -674,122 +674,44 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-#: The one command an operator runs ON THE PEER to join this Mac's pair.
+#: The one command an operator runs ON THE PEER to get this Mac's code there.
 #:
-#: Deliberately a `mlxshard` verb rather than a shell script: the peer bootstraps
-#: from THIS Mac over Thunderbolt and then has the same code the launcher has, so
-#: a later `mlxshard install` there can repair it. A `curl | sh` or a copied
-#: script would leave the peer with no way to re-derive its own config.
-PEER_BOOTSTRAP = "mlxshard peer --action install --from %s"
+#: Deliberately a `mlxshard` verb rather than a shell script: the peer ends up
+#: with the same tree the launcher has, so a later `mlxshard install` there can
+#: repair it. A `curl | sh` or a copied script would leave the peer with no way
+#: to re-derive its own config, and nothing to re-run when it drifted.
+def cmd_peer(action: str = "bootstrap", *, source: str = "", dry_run: bool = False) -> int:
+    """Copy this Mac's checkout from `source` to this one, then build the venv.
 
+    Runs on the PEER, not the launcher, and assumes nothing is installed: only
+    `rsync` and `ssh` are needed, both shipped with macOS. `mlxshard` itself is
+    not required to start, because the copy happens before anything is imported.
 
-def cmd_peer(
-    action: str = "status",
-    *,
-    source: str = "",
-    model: str = "",
-    dry_run: bool = False,
-) -> int:
-    """Install or inspect THIS Mac as a rank-1 peer, bootstrapping from `source`.
-
-    Runs on the peer, not the launcher: it fetches the tool and the cluster state
-    from `source` over the Thunderbolt link, builds its own serving venv, and
-    installs rank 1 as a system LaunchDaemon -- which is the launchd kind Apple
-    exempts from Local Network Privacy (TN3179), unlike a LaunchAgent.
-
-    Nothing is assumed to exist here. `mlxshard` itself is not required: `install`
-    uses `rsync` and `ssh`, both shipped with macOS, to copy the tree from
-    `source` before importing anything from it.
+    This does NOT install a rank-1 service. A rank 1 started by launchd cannot
+    join the ring usefully: as root it has no Metal GPU (the load dies with
+    `GPU Timeout Error`), and as a LaunchAgent it is refused by Local Network
+    Privacy. Rank 1 is launched by the other Mac inside an ssh session, which
+    runs as the logged-in user -- see `Shell.remote_detached`.
     """
-    from . import launchd as _launchd
-
-    if action == "status":
-        try:
-            service = _rank1_service(model)
-        except RuntimeError as exc:
-            log(str(exc))
-            return 1
-        loaded, state = _launchd.status(service, domain="system")
-        print(f"peer rank1: {'loaded' if loaded else 'not loaded'} ({state})")
-        print(f"plist: {service.plist}")
-        return 0 if loaded else 1
-
     if not source:
-        log("--source is required: the Mac to bootstrap from, e.g. jamesgibbard@10.99.0.1")
+        log("--source is required: the Mac to copy from, e.g. jamesgibbard@10.99.0.1")
         return 1
-
     if _bootstrap_tree(source, dry_run=dry_run) is None:
         return 1
-    try:
-        service = _rank1_service(model)
-    except RuntimeError as exc:
-        log(str(exc))
-        return 1
     if dry_run:
-        print(f"would install rank 1 as {service.plist} (system domain)")
+        print("dry run: nothing copied")
         return 0
-    try:
-        installed = _launchd.install(service, domain="system")
-    except (PermissionError, OSError) as exc:
-        # `/Library/LaunchDaemons` is root-owned, so a non-root run fails here
-        # rather than at `bootstrap`. Naming the fix beats a traceback.
-        log(f"cannot write {service.plist}: {exc}")
-        log("  rank 1 is a system daemon; re-run this command with sudo")
-        return 1
-    if not installed.loaded:
-        log(f"wrote {installed.plist} but launchd refused to load it: {installed.error}")
-        log("  rank 1 needs root; re-run this command with sudo")
-        return 1
-    print(f"installed {installed.plist}")
-    print(f"start it with: sudo launchctl kickstart -k system/{_launchd.RANK1_LABEL}")
+    print("next: mlxshard install")
     return 0
 
 
-def _rank1_service(model: str = ""):
-    """The peer's rank-1 daemon, built from the cluster state just fetched.
-
-    The model path comes from the supervisor's own resolver, which is THE
-    source for "which model should be served": defaults.json, then the omp
-    provider block, then the single verified LLM. A local copy here would skip
-    two of those three and repeat the error messages, so a peer could refuse to
-    start on a cluster where rank 0 happily serves.
-
-    Not `config.DEFAULT_MODEL_ID`: that is the API alias `"default_model"` a
-    client sends in a request, and using it made the daemon try to serve
-    `models/default_model`, which huggingface_hub rejected as a bad repo id.
-    """
-    from . import config
-    from .launchd import rank1_daemon
-    from .supervisor import _resident_path
-
-    cluster = config.CLUSTER_DEFAULT
-    path = str(config.model_dir(model)) if model else _resident_path()
-    return rank1_daemon(
-        config.CLUSTER,
-        cluster.venv_py,
-        path,
-        hostfile=cluster.hostfile,
-        source_ip=_peer_ring_ip(cluster),
-    )
-
-
-def _peer_ring_ip(cluster) -> str:
-    """This machine's Thunderbolt address -- rank 1's egress for the ring.
-
-    Resolved locally because this code RUNS on the peer: asking the launcher
-    would be one more thing that must be reachable before the ring can form.
-    """
-    from .pair import _interface_address
-
-    return _interface_address(cluster.local_iface) or ""
-
-
 def _bootstrap_tree(source: str, *, dry_run: bool) -> Path | None:
-    """Copy this Mac's checkout from `source` and build the serving venv.
+    """Copy this Mac's checkout from `source`.
 
-    `rsync` and `ssh` only, so this works on a Mac with no Python packages and no
-    git. The venv is rebuilt rather than copied: it is 400+ MB of absolute paths
-    that do not survive a different home directory.
+    `rsync` and `ssh` only, so this works on a Mac with no Python packages and
+    no git. No `--delete`: the destination is this Mac's own checkout, and a
+    file it cannot remove (a root-owned leftover, or one being written) would
+    abort the whole copy. Overwriting is what matters.
     """
     import subprocess
 
@@ -798,13 +720,8 @@ def _bootstrap_tree(source: str, *, dry_run: bool) -> Path | None:
     dest = Path.home() / "mlxshard"
     if dry_run:
         print(f"would rsync {source}:{config.SRC_ROOT.parent}/ -> {dest}/")
-        print(f"would build the serving venv at {config.CLUSTER_DEFAULT.venv_py}")
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    # No `--delete`: the destination is this Mac's own checkout, and a file the
-    # peer cannot remove (a root-owned leftover, or one being written) would
-    # abort the whole copy. Overwriting is what matters; stale-file removal is
-    # not worth failing the bootstrap for.
     argv = [
         "rsync",
         "-a",
