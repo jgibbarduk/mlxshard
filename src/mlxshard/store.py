@@ -42,6 +42,34 @@ def _locked(path: Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+@contextmanager
+def _tmp_file(path: Path, mode: int = 0o666):
+    """Publish `path` by the fsync-rename dance, whatever the writer writes.
+
+    ONE definition of "rewrite a file without ever publishing a torn one": a
+    per-process temp name, the writer's block filling it, then fsync, replace,
+    dir fsync. `update_json` (text) and `write_bytes_atomic` (bytes, and a mode
+    that is itself the secret) both go through this, so a durability fix lands
+    on every writer at once.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)
+        yield fd
+        os.fsync(fd)
+        os.replace(tmp, path)
+    finally:
+        os.close(fd)
+        tmp.unlink(missing_ok=True)
+    # The rename is only durable once the directory entry is.
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def read_json(path: Path, default):
     """Parsed contents, or `default` for a missing, damaged or wrong-shaped file.
 
@@ -63,18 +91,26 @@ def update_json(path: Path, mutate, default=None) -> None:
     """
     with _locked(path):
         payload = mutate(read_json(path, default))
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        try:
-            with open(tmp, "w") as handle:
-                handle.write(json.dumps(payload, indent=2) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-        # The rename is only durable once the directory entry is.
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        # os.write, not fdopen: `_tmp_file` owns the fd and closes it once.
+        with _tmp_file(path, 0o644) as fd:
+            os.write(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+
+
+def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """Write `data` to `path` with the mode set before the bytes land.
+
+    The atomic-byte writer beside `update_json`: a token file, or anything else
+    whose content is bytes and whose mode IS the secret, goes through this and
+    never through `write_text`. `write_text` creates the file 0644 and only then
+    could a chmod tighten it — there is a window in which another local user can
+    read it, which for a bearer token is the whole secret handed away.
+
+    A per-process temp name, opened with `mode` and then `fchmod`ed anyway
+    (umask must not be trusted to leave the mode the caller asked for), fsynced,
+    and only then `os.replace`d over the live file; the directory entry is
+    fsynced so the rename is durable and a crash mid-write publishes nothing.
+    Under `_locked`, like every other writer: one lock, not a second lock.
+    """
+    with _locked(path):
+        with _tmp_file(path, mode) as fd:
+            os.write(fd, data)

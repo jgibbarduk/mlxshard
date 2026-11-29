@@ -394,7 +394,7 @@ class _Conn:
         self.on_request = on_request
         self.closed = False
 
-    def request(self, method, path, headers=None):
+    def request(self, method, path, headers=None, body=None):
         if self.on_request is not None:
             self.on_request(method, path, headers)
 
@@ -503,14 +503,14 @@ class TestAgentClient:
     def test_the_token_is_sent_when_one_is_installed(self, monkeypatch, tmp_path):
         token = tmp_path / "agent.token"
         token.write_text("s3cret\n")
-        monkeypatch.setattr(agentclient, "TOKEN_FILE", token)
+        monkeypatch.setattr(agentclient, "AGENT_TOKEN_FILE", token)
         seen: dict = {}
         _use(monkeypatch, _Conn(on_request=lambda m, p, h: seen.update(header=h)))
         agentclient.probe("state")
         assert seen["header"] == {"Authorization": "Bearer s3cret"}
 
     def test_no_token_file_means_no_authorization_header(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(agentclient, "TOKEN_FILE", tmp_path / "absent")
+        monkeypatch.setattr(agentclient, "AGENT_TOKEN_FILE", tmp_path / "absent")
         seen: dict = {}
         _use(monkeypatch, _Conn(on_request=lambda m, p, h: seen.update(header=h)))
         agentclient.probe("state")

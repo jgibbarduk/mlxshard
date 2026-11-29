@@ -87,6 +87,57 @@ PEER = os.environ.get("MLX_PEER", "").strip()
 #: the peer resolves itself.
 PEER_ROOT = os.environ.get("MLX_PEER_ROOT", "~/mlx-cluster")
 
+
+def peer_config() -> str:
+    """The effective peer, re-read on every call: `MLX_PEER`, then config.json.
+
+    The module-level `PEER` above stays for the import-time callers; the agent
+    (and anything a `/reload` can re-trigger) must ask THIS function instead, so
+    an edit to `CLUSTER_CONFIG` takes effect without a process restart. Env wins
+    over the file so an operator can override a daemon's config without editing
+    it, and a test can pin either.
+
+    A missing or damaged file is an empty peer, not an error: one Mac is a
+    complete install (see `PEER`), and a command that needs a peer fails loudly
+    at the point it needs one.
+    """
+    from_env = os.environ.get("MLX_PEER", "").strip()
+    if from_env:
+        return from_env
+    try:
+        blob = json.loads(CLUSTER_CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    peer = blob.get("peer") if isinstance(blob, dict) else ""
+    return peer.strip() if isinstance(peer, str) else ""
+
+
+#: The node agent's port — the CONTROL plane read. Deliberately NOT 8420
+#: (`API_PORT`, the data plane): `mlx_lm.server` binds 8420 and serves completions
+#: there, and two owners of one port fail with `Address already in use`, which
+#: reads as a broken pair rather than a config error. The two planes also have
+#: deliberately different exposure (docs/plans/2026-11-29-node-agent-plan.md,
+#: "The security model in one place"): the agent is the wide, token-authenticated
+#: listener; the model server is confined to Thunderbolt + loopback.
+AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8421"))
+
+#: Bearer token the agent's clients present. The agent refuses to start without
+#: it; it is the one convention for local service auth.
+AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.token")
+
+#: launchd label for the per-node agent. Distinct from the supervisor's so both
+#: services can be installed at once.
+AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "net.dingous.mlxshard-agent")
+
+#: Optional explicit URL for the peer's agent, e.g. MLX_AGENT_URL=10.99.0.2:8421.
+#: `MLX_PEER` is an ssh target, and an ssh alias will not resolve for a plain
+#: HTTP client; when the peer's name is not a literal, this names it.
+AGENT_URL = os.environ.get("MLX_AGENT_URL", "").strip()
+
+#: The one cluster config file, read by `peer_config()`. A daemon reads this
+#: rather than trusting the shell environment, because launchd does not run direnv.
+CLUSTER_CONFIG = CLUSTER / "config.json"
+
 API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
 
 #: Address the server binds. Loopback by default: the API has no authentication

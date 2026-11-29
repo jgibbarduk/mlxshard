@@ -87,24 +87,32 @@ def last_integer_line(text: str) -> int:
     return 0
 
 
+def local_pgrep(shell: object, pattern: str) -> list[str]:
+    """Matching pids on THIS machine, from `pgrep -f` with argv, never a shell.
+
+    ONE definition of "ask pgrep locally": the argv policy (the pattern is data,
+    never code — interpolating it into `sh -c` would let a pattern carrying `;`
+    or `$(...)` run as code) and the NUL guard (execve raises ValueError for a
+    NUL, and a probe must answer, not raise) live here, so `local_running` and
+    the agent's `/processes` cannot disagree about either.
+    """
+    if "\x00" in pattern:
+        return []
+    local = getattr(shell, "local", None)
+    if local is None:
+        return []
+    result = local(["pgrep", "-f", pattern], timeout=30)
+    if result.returncode != 0:
+        return []
+    return [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+
+
 def local_running(shell: object, pattern: str) -> bool:
     """True when THIS machine has a process matching `pattern` (a regex).
 
-    argv, never a shell string: `pgrep -f` takes the pattern as one argument, and
-    interpolating it into `sh -c` would let a pattern carrying `;` or `$(...)` run
-    as code. The previous form quoted it with shlex, which is safe but invites the
-    next caller to build a string; taking the pattern as an argv element cannot.
-
-    A NUL is refused before execve sees it: the OS raises `ValueError` for it, and
-    a probe must answer, not raise.
+    The boolean form of `local_pgrep`, which owns the argv and NUL policy.
     """
-    if "\x00" in pattern:
-        return False
-    local = getattr(shell, "local", None)
-    if local is None:
-        return False
-    result = local(["pgrep", "-f", pattern], timeout=30)
-    return result.returncode == 0 and bool((result.stdout or "").strip())
+    return bool(local_pgrep(shell, pattern))
 
 
 def transport_answer(shell: object, kind: str, **params) -> dict | None:

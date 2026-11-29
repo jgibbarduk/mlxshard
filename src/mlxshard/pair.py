@@ -38,7 +38,7 @@ from .config import (
     LAMQ_PY,
     ModePolicy,
     Cluster, CLUSTER_DEFAULT, HOME, RANK0_LOG, RANK1_LOG, SERVER_PATTERN,
-    TEMPLATE_ARGS, VENV_PY, capabilities, model_type_of,
+    TEMPLATE_ARGS, VENV_PY, capabilities, model_dir, model_type_of,
 )
 from .shell import (MLX_WORKING_SET_PROBE, PROBE_BUDGETS, Shell,
                     last_integer_line, local_running, log, run_shell_local,
@@ -1086,6 +1086,39 @@ def _peer_has_model(model_path: str, shell: Shell) -> bool:
     if answer is None:
         return True
     return bool(answer.get("present", True))
+
+
+def local_has_model(name: str) -> bool:
+    """Whether THIS machine has the model's config, under the same root.
+
+    The local half of `_peer_has_model`, and what the peer's own agent answers
+    `GET /has` with. Config presence, not directory presence — `_peer_has_model`
+    tests `config.json` remotely, so the two halves cannot disagree about what
+    "has" means. An escaped name is absent, not an exception: a probe answers.
+    """
+    if not name:
+        return False
+    try:
+        return (model_dir(name) / "config.json").is_file()
+    except ValueError:
+        return False
+
+
+def local_running_any(pattern: str, shell: Shell | None = None) -> bool:
+    """Whether THIS machine has a process matching `pattern`.
+
+    The `local_running` helper re-exported under this module's namespace so the
+    agent can reach it without importing `shell` (the agent must never import
+    the ssh module). Same argv and NUL policy, one definition in `shell`.
+    """
+    return local_running(shell or Shell(), pattern)
+
+
+def local_pids(pattern: str) -> list[str]:
+    """Matching pids on THIS machine, via `shell.local_pgrep`'s one policy."""
+    from .shell import local_pgrep as _pgrep
+
+    return _pgrep(Shell(), pattern)
 
 
 def _await_generation(cluster: Cluster, shell: Shell, model_path: str,
