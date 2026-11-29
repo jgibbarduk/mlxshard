@@ -1499,7 +1499,7 @@ def _sync(
 
 
 @app.command(name="supervisor")
-def _supervisor(idle: float = 300.0) -> int:
+def _supervisor(idle: float = 300.0, host: str = "127.0.0.1") -> int:
     """Serve and unload the model after `idle` seconds unused.
 
     Started by launchd as `python -m mlxshard.supervisor`; exposed here so the
@@ -1509,10 +1509,14 @@ def _supervisor(idle: float = 300.0) -> int:
     ----------
     idle
         Seconds without a request before unloading. 0 never unloads.
+    host
+        Bind address for the CLIENT port. Defaults to loopback. The endpoint has
+        no authentication, so any other value lets every machine that can reach
+        this Mac use the model — set it deliberately.
     """
     from .supervisor import run
 
-    return run(idle=idle)
+    return run(idle=idle, host=host)
 
 
 def main(argv: list[str] | None = None) -> int:

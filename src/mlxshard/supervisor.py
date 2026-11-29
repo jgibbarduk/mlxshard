@@ -323,6 +323,17 @@ def _resident_path() -> str:
     if chosen and chosen in models:
         return str(weights_dir(models[chosen].path or chosen))
 
+    # 2. The omp provider block. This source is promised by the docstring above
+    #    and was MISSING, which is how a stale `defaults.json` broke a working
+    #    pair: a value written by an older release (`Qwen3-8B`, not in this
+    #    registry) failed the `chosen in models` test above, the block was never
+    #    consulted, and the failure surfaced as "no default recorded" — a
+    #    sentence that sends the operator looking for a missing setting when the
+    #    real state is "your default names a model you no longer have".
+    from_provider = _model_named_in_omp()
+    if from_provider and from_provider in models:
+        return str(weights_dir(models[from_provider].path or from_provider))
+
     verified = [
         m for m in models.values() if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND
     ]
@@ -330,7 +341,35 @@ def _resident_path() -> str:
         return str(weights_dir(verified[0].path or verified[0].name))
     if not verified:
         raise RuntimeError("no verified model — run: mlxshard test <name>")
+    if chosen:
+        raise RuntimeError(
+            f"the recorded default {chosen!r} is not in the registry — run: mlxshard use <name>"
+        )
     raise RuntimeError("several verified models and no default recorded — run: mlxshard use <name>")
+
+
+def _model_named_in_omp() -> str:
+    """The model omp's provider block names, when it names one of ours.
+
+    `use` writes both `defaults.json` and this block. If only the block survives
+    — a defaults file from an older release, a hand-edited registry — the block
+    is still evidence of what the user chose, and is the docstring's source 2.
+    """
+    from .config import OMP_MODELS
+
+    try:
+        text = OMP_MODELS.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    if "name:" not in text:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("name:"):
+            # `name: GLM-4.7-Flash-MLX-4bit (2 Macs, sharded)` -> the registry name.
+            value = stripped[len("name:") :].strip()
+            return value.split(" (")[0].strip()
+    return ""
 
 
 def _supervised_argv(
@@ -563,29 +602,49 @@ def _write_response(
         pass
 
 
-def serve_forever(supervisor: Supervisor, *, idle_seconds: float | None = None) -> int:
+def serve_forever(
+    supervisor: Supervisor,
+    *,
+    idle_seconds: float | None = None,
+    host: str = "127.0.0.1",
+) -> int:
     """Listen on the client port until interrupted, evicting on idle.
 
     A connection-per-thread server keeps a slow completion from blocking the
     eviction timer or a second editor's request. Requests are serialised by the
     model anyway; this only stops one client from starving the others of *liveness*.
+
+    `host` is the CLIENT port's bind address, loopback by default. This endpoint
+    carries no authentication (`auth: none` in a client's provider block), so a
+    non-loopback value publishes the pair to every machine that can route to it:
+    they can spend its GPU and read which model is resident. It is an explicit
+    opt-in for that reason, and it does NOT move the supervised UPSTREAM, which
+    stays pinned to loopback (`_supervised_argv`) because the supervisor is the
+    only thing that should reach the raw server.
     """
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     port = supervisor.cluster.api_port
-    listener.bind(("127.0.0.1", port))
+    listener.bind((host, port))
     listener.listen(64)
     listener.settimeout(1.0)
 
     if idle_seconds is not None:
         supervisor.idle.seconds = idle_seconds
     threading.Thread(target=supervisor.idle_loop, daemon=True).start()
+    shown = "[::1]" if ":" in host else host
     print(
-        f"supervisor on http://127.0.0.1:{port}/v1 "
+        f"supervisor on http://{shown}:{port}/v1 "
         f"(model on :{supervisor.upstream}, unloads after "
         f"{supervisor.idle.seconds:.0f}s idle)",
         flush=True,
     )
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print(
+            f"warning: bound to {host} with NO authentication — any machine "
+            f"that can reach this port can use the model",
+            flush=True,
+        )
     try:
         while not supervisor._stopping.is_set():
             try:
@@ -603,9 +662,9 @@ def serve_forever(supervisor: Supervisor, *, idle_seconds: float | None = None) 
     return 0
 
 
-def run(idle: float = 300.0) -> int:
+def run(idle: float = 300.0, host: str = "127.0.0.1") -> int:
     """Serve until killed. `idle` of 0 or less means never unload."""
-    return serve_forever(Supervisor(), idle_seconds=idle)
+    return serve_forever(Supervisor(), idle_seconds=idle, host=host)
 
 
 def main(argv: list[str] | None = None) -> int:

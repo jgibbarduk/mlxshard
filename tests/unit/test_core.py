@@ -2315,3 +2315,119 @@ class TestServingFlagsReportTheTruth:
             capsys,
         )
         assert "KV fp16" in out
+
+
+class TestSupervisorClientBind:
+    """The client port's bind address is an opt-in; the upstream never moves.
+
+    Two addresses for two reasons: the CLIENT port (:8420) is what a LAN user
+    needs, while the UPSTREAM (:8421) is the raw unauthenticated
+    `mlx_lm.server` that only the supervisor should reach. Conflating them would
+    either publish the raw server or leave the client unreachable on the LAN.
+    """
+
+    def _bind(self, monkeypatch, **kwargs):
+        """Capture the address `serve_forever` binds, without serving."""
+        from mlxshard import supervisor as sup
+
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        class FakeSock:
+            def setsockopt(self, *a):
+                pass
+
+            def bind(self, address):
+                seen["bind"] = address
+                raise Stop  # captured what we came for
+
+            def listen(self, n):
+                pass
+
+            def settimeout(self, t):
+                pass
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(sup.socket, "socket", lambda *a, **k: FakeSock())
+        s = sup.Supervisor()
+        monkeypatch.setattr(s, "stop", lambda: None)
+        try:
+            sup.serve_forever(s, **kwargs)
+        except Stop:
+            pass
+        return seen["bind"]
+
+    def test_the_default_is_loopback(self, monkeypatch):
+        assert self._bind(monkeypatch) == ("127.0.0.1", 8420)
+
+    def test_a_host_argument_is_honoured(self, monkeypatch):
+        host, _ = self._bind(monkeypatch, host="0.0.0.0")
+        assert host == "0.0.0.0"
+
+    def test_the_upstream_stays_pinned_whatever_the_client_bind(self):
+        """The raw server must never follow the client's host."""
+        from mlxshard import supervisor as sup
+        from mlxshard.config import CLUSTER_DEFAULT
+
+        argv = sup._supervised_argv(CLUSTER_DEFAULT, "/tmp/m", 8421, mode="dense")
+        assert argv[argv.index("--host") + 1] == "127.0.0.1"
+
+
+class TestARecordedDefaultThatPointsNowhere:
+    """A stale default must not wedge the supervisor.
+
+    Real state on this Mac: `defaults.json` held `Qwen3-8B`, written by an older
+    release, against an 11-entry registry that has never contained it. The
+    supervisor refuses to start — and said "no default recorded", which sends an
+    operator looking for a MISSING setting when the real state is a stale one.
+    """
+
+    def _entry(self, name):
+        from mlxshard.registry import ModelEntry
+
+        return ModelEntry(
+            name=name,
+            path="",
+            kind="llm",
+            gates=dict.fromkeys(("load", "generate", "tools", "context", "memory"), "pass"),
+            verified_at=1.0,
+        )
+
+    def test_the_omp_block_is_the_documented_second_source(self, monkeypatch, tmp_path):
+        """Source 2 existed in the docstring only — it was never implemented."""
+        from mlxshard import supervisor as sup
+        from mlxshard import config
+
+        models = {"GLM-4.7-Flash-MLX-4bit": self._entry("GLM-4.7-Flash-MLX-4bit")}
+        monkeypatch.setattr("mlxshard.registry.load_registry", lambda: models)
+        import mlxshard.kinds as _k
+
+        monkeypatch.setattr(_k, "default_name", lambda kind: "")
+        provider = tmp_path / "models.yml"
+        provider.write_text(
+            "    mlx-shard:\n        models:\n"
+            "            - id: default_model\n"
+            "              name: GLM-4.7-Flash-MLX-4bit (2 Macs, sharded)\n"
+        )
+        monkeypatch.setattr(config, "OMP_MODELS", provider)
+        assert sup._resident_path().endswith("GLM-4.7-Flash-MLX-4bit")
+
+    def test_a_stale_default_is_named_as_stale(self, monkeypatch):
+        from mlxshard import config
+        from mlxshard import supervisor as sup
+
+        models = {"A": self._entry("A"), "B": self._entry("B")}
+        monkeypatch.setattr("mlxshard.registry.load_registry", lambda: models)
+        import mlxshard.kinds as _k
+
+        monkeypatch.setattr(_k, "default_name", lambda kind: "Qwen3-8B")
+        monkeypatch.setattr(sup, "_model_named_in_omp", lambda: "")
+        monkeypatch.setattr(config, "OMP_MODELS", config.HOME / "nonexistent.yml")
+        with pytest.raises(RuntimeError) as err:
+            sup._resident_path()
+        assert "not in the registry" in str(err.value)
+        assert "no default recorded" not in str(err.value)
