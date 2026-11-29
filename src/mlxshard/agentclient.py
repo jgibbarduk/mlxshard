@@ -198,6 +198,10 @@ class Result:
 
     status: int | None
     payload: dict | None
+    #: The connection was REFUSED (ECONNREFUSED): nothing is listening there.
+    #: Only this — never a timeout or a reset — supports "not running"; a timeout
+    #: means the peer is alive but did not answer in the budget.
+    refused: bool = False
 
     @property
     def ok(self) -> bool:
@@ -225,7 +229,9 @@ class Result:
             if isinstance(self.payload, dict):
                 raw = self.payload.get("error")
                 reason = raw.strip() if isinstance(raw, str) else ""
-            return f"unreachable: {reason}" if reason else "unreachable"
+            if reason:
+                return f"unreachable: {reason}"
+            return "unreachable: connection refused" if self.refused else "unreachable"
         message = ""
         if isinstance(self.payload, dict):
             raw = self.payload.get("error")
@@ -286,8 +292,18 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
         response = conn.getresponse()
         status = response.status
         raw = response.read()
+    except ConnectionRefusedError:
+        # The ONE unreachable that means "nothing is listening": no timeout, no
+        # reset, no read half-answer. Callers that must distinguish "not running"
+        # from "alive but slow" read this flag and nothing else.
+        return Result(None, None, refused=True)
+    except TimeoutError:
+        # Alive but silent within the budget — NOT absence. Naming the budget
+        # stops a caller reporting a live operation as a dead service.
+        return Result(None, {"error": f"no answer within {budget:.0f}s",
+                             "timeout": True})
     except (OSError, http.client.HTTPException):
-        # OSError covers connect refusal, timeouts and a reset connection.
+        # OSError covers a reset connection; HTTPException a malformed line.
         return Result(None, None)
     finally:
         conn.close()

@@ -25,7 +25,8 @@ from .shell import log
 
 #: THE action list. `cli.py`'s `Literal` is built from this, so a new action is
 #: added once and cannot be offered by the parser but missing from the dispatch.
-ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token")
+ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token",
+           "start", "stop")
 Action = Literal[*ACTIONS]
 
 
@@ -65,7 +66,7 @@ def install_result(installed: launchd.Installed, subject: str, fix: str) -> int:
 
 
 def cmd_agent(action: Action = "status") -> int:
-    """Install, remove, inspect, reload or stop this Mac's node agent.
+    """Install, remove, inspect, reload, start, stop or query this Mac's agent.
 
     Parameters
     ----------
@@ -73,10 +74,13 @@ def cmd_agent(action: Action = "status") -> int:
         install writes the LaunchAgent, mints the token and loads the job;
         uninstall unloads it and keeps the token; status distinguishes not
         installed from installed-but-not-loaded from loaded-and-answering;
-        reload re-reads the token and peer config; shutdown stops the agent
+        reload re-reads the token and peer config; shutdown stops the AGENT
         LOCALLY ONLY (the agent requires a loopback caller, so there is no
-        --peer target and cannot be); token reports the token file's path,
-        mode and the daemon's own verdict on its contents, never the bytes.
+        --peer target and cannot be); start and stop change the MODEL's life
+        through the supervisor's control path — the SUPERVISED way to do it,
+        unlike `mlxshard stop`, which still kills ranks directly; token reports
+        the token file's path, mode and the daemon's own verdict on its
+        contents, never the bytes.
     """
     handlers = {
         "install": _install,
@@ -85,6 +89,8 @@ def cmd_agent(action: Action = "status") -> int:
         "reload": _reload,
         "shutdown": _shutdown,
         "token": _token,
+        "start": _model_start,
+        "stop": _model_stop,
     }
     handler = handlers.get(action)
     if handler is None:
@@ -172,6 +178,38 @@ def _shutdown() -> int:
     print("agent shutting down; it stays stopped until the next login or "
           "`mlxshard agent install`")
     return EXIT_OK
+
+
+def _lifecycle(action: str, *, expected_running: bool) -> int:
+    """POST one model-lifecycle verb and report the state it OBSERVED.
+
+    The exit code follows the RESULT, not the request: asking the supervisor to
+    start is not the model running, and a caller that cannot tell them apart
+    believes a machine that failed to load. The supervisor's own sentence is
+    printed on failure — it names launchd or the token, which this layer cannot.
+    """
+    result = agentclient.command(action, method="POST")
+    if not result.ok:
+        log(f"{action} failed: {result.error()}")
+        return EXIT_FAIL
+    payload = result.payload or {}
+    running = payload.get("running")
+    state = "running" if running else "stopped"
+    if running is expected_running:
+        print(f"model {state}")
+        return EXIT_OK
+    log(f"model {state}; the supervisor did not report it {action}ed")
+    return EXIT_FAIL
+
+
+def _model_start() -> int:
+    """Start the model through the supervisor — the supervised path."""
+    return _lifecycle("start", expected_running=True)
+
+
+def _model_stop() -> int:
+    """Stop the model through the supervisor — the supervised path."""
+    return _lifecycle("stop", expected_running=False)
 
 
 def _token() -> int:

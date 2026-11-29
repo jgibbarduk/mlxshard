@@ -194,6 +194,51 @@ class TestShutdown:
         assert "stays stopped" in capsys.readouterr().out
 
 
+class TestModelLifecycle:
+    """`agent start`/`stop` are the SUPERVISED path to change the model's life.
+
+    They go through the same ACTIONS tuple that builds the CLI's `Literal`, so
+    the parser and the dispatch cannot disagree about which actions exist.
+    """
+
+    def test_the_actions_include_the_lifecycle_verbs(self):
+        assert "start" in agentcli.ACTIONS and "stop" in agentcli.ACTIONS
+        assert set(agentcli.ACTIONS) == {
+            "install", "uninstall", "status", "reload", "shutdown", "token",
+            "start", "stop"}
+
+    def test_start_through_the_agent_prints_running(self, monkeypatch, capsys):
+        calls = _answer(monkeypatch, agentclient.Result(
+            200, {"action": "start", "running": True}))
+        assert agentcli.cmd_agent("start") == OK
+        assert ("start", "POST") in calls
+        assert "model running" in capsys.readouterr().out
+
+    def test_stop_through_the_agent_prints_stopped(self, monkeypatch, capsys):
+        calls = _answer(monkeypatch, agentclient.Result(
+            200, {"action": "stop", "running": False}))
+        assert agentcli.cmd_agent("stop") == OK
+        assert ("stop", "POST") in calls
+        assert "model stopped" in capsys.readouterr().out
+
+    def test_an_answered_start_that_is_not_running_is_a_failure(
+            self, monkeypatch, capsys):
+        """Reporting `running: false` after a start must not read as success."""
+        _answer(monkeypatch, agentclient.Result(
+            200, {"action": "start", "running": False}))
+        assert agentcli.cmd_agent("start") == FAIL
+        assert "did not report it started" in capsys.readouterr().err
+
+    def test_an_unreachable_supervisor_exits_fail_without_claiming_success(
+            self, monkeypatch, capsys):
+        _answer(monkeypatch, agentclient.Result(
+            503, {"error": "the supervisor is not running; its launchd job is "
+                           "KeepAlive false"}))
+        assert agentcli.cmd_agent("stop") == FAIL
+        assert "supervisor is not running" in capsys.readouterr().err
+        assert capsys.readouterr().out == ""
+
+
 class TestToken:
     def test_never_prints_the_bytes(self, token, capsys):
         assert agentcli.cmd_agent("token") == OK

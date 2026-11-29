@@ -445,15 +445,62 @@ class TestModelLifecycleVerbs:
         assert response.status == 200
         assert json.loads(response.read()) == {"action": "stop", "running": False}
 
-    def test_an_absent_supervisor_is_answered_distinctly(self, server, monkeypatch):
-        """Unreachable is not success: name launchd, which owns the supervisor."""
-        monkeypatch.setattr(agentclient, "command",
-                            lambda kind, **kw: agentclient.Result(None, None))
+    def test_a_refused_supervisor_is_answered_distinctly(
+            self, server, monkeypatch):
+        """A refused connection is the ONE absence: name launchd, which owns it."""
+        monkeypatch.setattr(
+            agentclient, "command",
+            lambda kind, **kw: agentclient.Result(None, None, refused=True))
         response = server.request("POST", "/start", token="test-token-123")
         assert response.status == 503
         message = json.loads(response.read())["error"]
         assert "supervisor is not running" in message
         assert "mlxshard autostart install" in message
+        # KeepAlive is false for the supervisor, so claiming launchd will bring
+        # it back would be a promise the plist does not make.
+        assert "not restarted automatically" in message
+        assert "launchd owns it" not in message
+
+    def test_a_timeout_does_not_claim_the_supervisor_is_absent(
+            self, server, monkeypatch):
+        """A live supervisor mid-start outlasts any budget; a timeout is not
+        absence, and saying so would be the wrong diagnosis this verb fights."""
+        monkeypatch.setattr(
+            agentclient, "command",
+            lambda kind, **kw: agentclient.Result(
+                None, {"error": "no answer within 700s", "timeout": True}))
+        response = server.request("POST", "/start", token="test-token-123")
+        assert response.status == 504
+        message = json.loads(response.read())["error"]
+        assert "did not answer within" in message
+        assert "not running" not in message
+        assert "mlxshard ps" in message
+
+    def test_the_relay_budget_is_the_supervisors_worst_case(
+            self, server, monkeypatch):
+        from mlxshard.supervisor import START_BUDGET, STOP_BUDGET
+
+        budgets: list[float] = []
+
+        def fake(kind, **kwargs):
+            budgets.append(kwargs["timeout"])
+            return agentclient.Result(200, {"action": "x", "running": True})
+
+        monkeypatch.setattr(agentclient, "command", fake)
+        server.request("POST", "/start", token="test-token-123").read()
+        server.request("POST", "/stop", token="test-token-123").read()
+        assert budgets == [START_BUDGET, STOP_BUDGET]
+        assert START_BUDGET >= 2 * 300 and STOP_BUDGET >= 180
+
+    def test_a_supervisor_503_is_relayed_not_swallowed(
+            self, server, monkeypatch):
+        monkeypatch.setattr(
+            agentclient, "command",
+            lambda kind, **kw: agentclient.Result(
+                503, {"error": "control is unavailable: token is empty"}))
+        response = server.request("POST", "/stop", token="test-token-123")
+        assert response.status == 503
+        assert "token is empty" in json.loads(response.read())["error"]
 
     def test_the_verbs_require_the_token(self, server):
         assert server.request("POST", "/start").status == 401

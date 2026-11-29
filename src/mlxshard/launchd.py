@@ -24,10 +24,12 @@ what keeps them from being two half-remembered copies of a plist.
 
 from __future__ import annotations
 
+import hmac
 import os
 import plistlib
 import secrets
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -91,6 +93,61 @@ def token_problem(path: Path) -> tuple[bool, str]:
     """`(usable, reason)`, the boolean face of `token_state` for reporters."""
     code, reason = token_state(path)
     return code == "ok", reason
+
+
+#: The refusal sentence both token-authenticated servers send, so a caller sees
+#: one wording and this module owns it.
+TOKEN_REFUSAL = "missing or wrong token; see the agent's token file"
+
+#: `(status, reason)` from `bearer_ok`: an unusable token file makes the endpoint
+#: UNAVAILABLE rather than open, so it is distinct from a caller with no token.
+OK = 200
+UNAUTHORISED = 401
+UNAVAILABLE = 503
+
+
+def bearer_ok(headers: Mapping[str, str], path: Path | None = None,
+              expected: bytes | None = None) -> tuple[int, str]:
+    """`(status, reason)`: the ONE bearer-header check, beside `token_state`.
+
+    `status` is `OK` (200), `UNAUTHORISED` (401) or `UNAVAILABLE` (503); `reason`
+    is the sentence to send, empty on `OK`. The token path is resolved at CALL
+    time (`config.AGENT_TOKEN_FILE`) unless given or supplied as `expected`, so a
+    rotation takes effect without a restart — the same rule `_Token.load`
+    follows.
+
+    `expected` lets a caller that already holds token bytes it validated at
+    startup (the agent's `_Token`) compare against them without re-reading the
+    file: a live agent keeps serving under the token it loaded even if the file
+    is later damaged, and `/reload` is what reports that. Without `expected`, the
+    file's validity is asked of `token_state` every call, so `/control` cannot
+    authenticate against a token the daemon would refuse.
+
+    `token_state` owns validity and this function owns the comparison, so the
+    parse, the empty-header refusal and `compare_digest` live once. An EMPTY
+    presented header is refused before the comparison because
+    `compare_digest(b"", b"")` is True; `token_state` already refuses an empty
+    FILE for the same reason.
+    """
+    if expected is None:
+        if path is None:
+            from . import config
+
+            path = config.AGENT_TOKEN_FILE
+        code, reason = token_state(path)
+        if code != "ok":
+            return UNAVAILABLE, f"token is unusable: {reason}"
+        try:
+            expected = path.read_bytes().strip()
+        except OSError as exc:
+            return UNAVAILABLE, f"token is unusable: cannot read {path}: {exc}"
+    header = headers.get("Authorization", "")
+    scheme, _, presented = header.partition(" ")
+    if scheme != "Bearer" or not presented:
+        return UNAUTHORISED, TOKEN_REFUSAL
+    if not hmac.compare_digest(presented.encode("utf-8"), expected):
+        return UNAUTHORISED, TOKEN_REFUSAL
+    return OK, ""
 
 
 @dataclass(frozen=True)

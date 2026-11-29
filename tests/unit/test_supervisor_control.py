@@ -145,8 +145,11 @@ def control_server(tmp_path, monkeypatch):
     monkeypatch.setattr("mlxshard.pair._server_env",
                         lambda c, m: {}, raising=False)
 
+    # A SMALL NON-ZERO idle, so eviction is LIVE in every control test. An
+    # `idle_seconds=0` fixture disables eviction entirely and made the suite
+    # green over a start that the idle loop immediately undid.
     supervisor = sup.Supervisor(Cluster(api_port=client_port),
-                                idle_seconds=0, upstream_port=upstream)
+                                idle_seconds=1, upstream_port=upstream)
     thread = threading.Thread(
         target=sup.serve_forever, args=(supervisor,), daemon=True)
     thread.start()
@@ -187,6 +190,17 @@ def _post_control(port: int, body: dict, *, token: str | None,
         conn.close()
 
 
+def _get_control(port: int, *, token: str | None) -> tuple[int, dict]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        conn.request("GET", control.CONTROL_PATH, headers=headers)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
 def _is_accepting(port: int) -> bool:
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=0.5):
@@ -197,25 +211,47 @@ def _is_accepting(port: int) -> bool:
 
 # --------------------------------------------------------------------------
 # the ports must be distinct — the bug this group exists to close
-# -----------------------------------------------------------------_________
+# --------------------------------------------------------------------------
 
 
-class TestTheThreePortsAreDistinct:
-    def test_clients_upstream_and_agent_cannot_collide(self):
-        """8420 clients, 8421 model upstream, 8422 agent — and no two equal.
+def _bench_port() -> int:
+    """The smoke bench's port, loaded by path: it is not an importable package."""
+    import importlib.util
+    import sys as _sys
+    from pathlib import Path
 
-        The model upstream is `api_port + 1`; `AGENT_PORT` was 8421 too, so the
-        second service installed died with `Address already in use` and surfaced
-        as cli.py's 420 s "pair did not generate". One test, so the class of
-        collision cannot come back.
+    path = (Path(__file__).resolve().parents[1]
+            / "smoke" / "mode_bench" / "matrix.py")
+    spec = importlib.util.spec_from_file_location("_bench_matrix", path)
+    module = importlib.util.module_from_spec(spec)
+    # Dataclass field resolution looks the module up in `sys.modules`.
+    _sys.modules["_bench_matrix"] = module
+    spec.loader.exec_module(module)
+    return module.BENCH_PORT
+
+
+class TestThePortsAreDistinct:
+    def test_every_listening_port_is_pairwise_distinct(self):
+        """No two ports the pair binds may collide — pairwise, not by literal.
+
+        The model upstream is derived (`api_port + 1`) and `AGENT_PORT` was 8421
+        too, so the second service installed died with `Address already in use`
+        and surfaced as cli.py's 420 s "pair did not generate". Asserting the
+        distinctness FIRST means the regression fails on the collision it names,
+        not on a shadowing literal.
         """
-        clients = config.API_PORT
-        upstream = config.API_PORT + 1
-        agent = config.AGENT_PORT
-        assert (clients, upstream, agent) == (8420, 8421, 8422)
-        assert len({clients, upstream, agent}) == 3
-        assert config.AGENT_PORT == 8422
+        ports = {
+            "clients": config.API_PORT,
+            "model upstream": sup.Supervisor().upstream,
+            "agent": config.AGENT_PORT,
+            "ring": config.RING_PORT,
+            "bench": _bench_port(),
+        }
         assert sup.Supervisor().upstream == config.API_PORT + 1
+        assert len(set(ports.values())) == len(ports), (
+            f"two services would bind the same port: {ports}")
+        assert config.AGENT_PORT == config.API_PORT + 2, (
+            "the agent must sit above the reserved model-upstream port")
 
 
 # --------------------------------------------------------------------------
@@ -249,7 +285,6 @@ class TestTheListenerOutlivesTheModel:
         # c) the listener is STILL accepting and was never restarted.
         assert _is_accepting(port)
         assert not control_thread.is_set(), "the supervisor must not stop"
-        assert threading.current_thread() is not None  # the serve thread lives
 
         # d) the next client request lazily restarts the model.
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
@@ -297,7 +332,7 @@ class TestControlAuth:
         status, payload = _post_control(port, {"action": "stop"},
                                         token="control-token")
         assert status == 503
-        assert "unavailable" in payload["error"]
+        assert "unusable" in payload["error"]
 
     def test_a_missing_token_file_makes_control_unavailable(
             self, control_server):
@@ -306,7 +341,78 @@ class TestControlAuth:
         status, payload = _post_control(port, {"action": "stop"},
                                         token="control-token")
         assert status == 503
-        assert "unavailable" in payload["error"]
+        assert "unusable" in payload["error"]
+
+    def test_a_raising_start_is_answered_503_with_its_text(self, control_server,
+                                                           monkeypatch):
+        """A handler that dies leaves the client a FIN, not an answer. The proxy
+        branch answers 503 for the same class; control must too."""
+        supervisor, port, _model, _token = control_server
+
+        def boom() -> bool:
+            raise RuntimeError("no verified model — run: mlxshard test <name>")
+
+        monkeypatch.setattr(supervisor, "start", boom)
+        status, payload = _post_control(port, {"action": "start"},
+                                        token="control-token")
+        assert status == 503
+        assert payload["running"] is False
+        assert "no verified model" in payload["error"]
+        assert _is_accepting(port), "the handler thread must not take the listener"
+
+    def test_a_raising_evict_is_answered_503_with_its_text(self, control_server,
+                                                           monkeypatch):
+        supervisor, port, _model, _token = control_server
+        assert _post_control(port, {"action": "start"},
+                             token="control-token")[0] == 200
+
+        def boom() -> None:
+            raise OSError("cannot kill the peer's rank 1")
+
+        monkeypatch.setattr(supervisor, "evict", boom)
+        status, payload = _post_control(port, {"action": "stop"},
+                                        token="control-token")
+        assert status == 503
+        assert "cannot kill the peer" in payload["error"]
+
+    def test_start_counts_as_activity_so_eviction_does_not_undo_it(
+            self, control_server, monkeypatch):
+        """The normal case on a long-lived supervisor: the clock is stale, start
+        reports running:true, and the next tick used to unload it again.
+
+        Deterministic, with no sleeping: eviction is gated on
+        `idle.should_evict()`, so the property is that a start makes that False.
+        Driving one tick afterwards must then leave the model alone.
+        """
+        supervisor, port, model, _token = control_server
+        assert supervisor.idle.seconds > 0, "the fixture must keep eviction live"
+        supervisor.idle.last_activity -= 10
+        assert supervisor.idle.should_evict(), "the pre-start clock is stale"
+
+        status, payload = _post_control(port, {"action": "start"},
+                                        token="control-token")
+        assert status == 200 and payload["running"] is True
+        assert not supervisor.idle.should_evict(), "start must count as activity"
+
+        # One tick exactly as `idle_loop` runs it: the gate is closed, so no
+        # evict happens and the operator's model stays up.
+        monkeypatch.setattr(supervisor, "evict",
+                            lambda: pytest.fail("a tick evicted the model just started"))
+        if supervisor.idle.should_evict():
+            supervisor.evict()
+        assert supervisor.running() is True
+        assert model.starts == 1
+
+        # And the gate is genuinely live: once idle elapses again, it opens.
+        supervisor.idle.last_activity -= 10
+        assert supervisor.idle.should_evict()
+
+    def test_a_get_on_the_control_path_is_405_not_proxied(self, control_server):
+        """Only POST is a command; anything else must not reach the model."""
+        _supervisor, port, _model, _token = control_server
+        status, payload = _get_control(port, token="control-token")
+        assert status == 405
+        assert "use POST" in payload["error"]
 
     def test_an_unknown_action_is_400_with_the_reason(self, control_server):
         _supervisor, port, _model, _token = control_server

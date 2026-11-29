@@ -1,10 +1,10 @@
 """The per-node agent: a token-authenticated control-plane HTTP server.
 
 One small server per Mac, answering the read-only questions the CLI used to ssh
-for, plus two verbs (`/reload`, `/shutdown`). Binds 0.0.0.0 so the LAN and the
-Thunderbolt link reach it; the bearer token is the ONLY authorisation boundary.
-An IP check on `/shutdown` is convenience, not security, and must never be
-promoted to authz — see the comment on `do_POST`.
+for, plus four verbs (`/reload`, `/shutdown`, `/start`, `/stop`). Binds 0.0.0.0
+so the LAN and the Thunderbolt link reach it; the bearer token is the ONLY
+authorisation boundary. An IP check on `/shutdown` is convenience, not security,
+and must never be promoted to authz — see the comment on `do_POST`.
 
 STRUCTURE BUDGET: this module is over the 300-line warn line, and group B's
 review fixes added to it. The pending split, recorded so nobody mistakes the
@@ -33,7 +33,6 @@ Security posture, summarised (docs/plans/2026-11-29-node-agent-plan.md):
 
 from __future__ import annotations
 
-import hmac
 import importlib.metadata
 import ipaddress
 import json
@@ -46,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import pair, sync
+from . import launchd, pair, sync
 
 #: The package version, or "source" when running from a checkout. `/health`
 #: publishes it so a client can tell which agent it reached; a source checkout
@@ -209,20 +208,19 @@ class AgentHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         """The bearer token, compared as bytes; False on any mismatch.
 
-        An EMPTY presented header is refused before `compare_digest` for the
-        same reason empty token files are refused at startup:
-        `compare_digest(b"", b"")` is True, and refusing here keeps that from
-        ever mattering.
+        Delegates to `launchd.bearer_ok`, the ONE bearer check, against the bytes
+        `_Token` loaded at start (`/reload` refreshes them). The comparison and
+        the empty-header refusal live there; the validity of the token FILE was
+        settled by `_Token.load` at startup, so a live agent never re-reads it on
+        the request path.
         """
-        header = self.headers.get("Authorization", "")
-        scheme, _, presented = header.partition(" ")
-        if scheme != "Bearer" or not presented:
-            return False
-        token = self.server.token.bytes
-        return hmac.compare_digest(presented.encode("utf-8"), token)
+        # `self.headers` is passed as the Mapping it is, so the header lookup
+        # stays case-insensitive; `dict(...)` would freeze the client's casing.
+        return launchd.bearer_ok(self.headers,
+                                 expected=self.server.token.bytes)[0] == launchd.OK
 
     def _deny(self) -> None:
-        self._fail(401, "missing or wrong token; see the agent's token file")
+        self._fail(401, launchd.TOKEN_REFUSAL)
 
     # --- host / origin ----------------------------------------------------
 
@@ -406,32 +404,49 @@ class AgentHandler(BaseHTTPRequestHandler):
         so the timeout table and the token path cannot drift into a second
         implementation.
 
-        A supervisor that is not listening is answered DISTINCTLY: launchd owns
-        it, and reporting success for a model change that never happened is the
-        failure this endpoint exists to avoid. The token is the same file the
-        agent itself authenticated with, so a valid caller here is a valid
-        caller there.
+        The budget is the supervisor's own WORST-CASE arithmetic
+        (`supervisor.START_BUDGET` / `STOP_BUDGET`), not a guess: a shorter one
+        times out while the supervisor is alive mid-start and reads as absence —
+        the wrong diagnosis this feature exists to avoid. On a timeout the answer
+        says it did not answer within Ns; only a refused connection asserts the
+        supervisor is not running. The token is the same file the agent itself
+        authenticated with.
         """
         from . import agentclient, config
-        from .supervisor import STARTUP_TIMEOUT
+        from .supervisor import START_BUDGET, STOP_BUDGET
 
-        # A cold start serves a 12 GiB load; stop is a kill. The transport's
-        # per-question default is far too short for the former.
-        budget = STARTUP_TIMEOUT + 60.0 if action == "start" else 60.0
+        budget = START_BUDGET if action == "start" else STOP_BUDGET
+        # `config.API_PORT` at CALL time, not `CLUSTER_DEFAULT.api_port`: the
+        # Cluster field froze the value when the dataclass was defined, so a
+        # repointed API port would send this verb to the old listener.
         result = agentclient.command(
             "control", method="POST", body={"action": action},
-            host="127.0.0.1", port=config.CLUSTER_DEFAULT.api_port,
+            host="127.0.0.1", port=config.API_PORT,
             timeout=budget)
         if result.unreachable:
-            self._fail(
-                503,
-                "the supervisor is not running — launchd owns it: "
-                "mlxshard autostart install")
+            if result.refused:
+                self._fail(
+                    503,
+                    "the supervisor is not running; its launchd job is "
+                    "KeepAlive false, so it is not restarted automatically — "
+                    "fix: mlxshard autostart install (or log in again)")
+            else:
+                self._fail(
+                    504,
+                    f"the supervisor did not answer within {budget:.0f}s; the "
+                    "operation may still be running — check: mlxshard ps")
             return
         if result.ok:
             self._send(200, result.payload or {})
             return
-        self._fail(result.status or 502, result.error())
+        # The supervisor's MESSAGE, not `error()`: that prefixes the status
+        # ("400 unknown action ...") and the status is already the HTTP code, so
+        # the body would say it twice.
+        message = ""
+        if isinstance(result.payload, dict):
+            raw = result.payload.get("error")
+            message = raw.strip() if isinstance(raw, str) else ""
+        self._fail(result.status or 502, message or "the supervisor refused")
 
     def _reload(self) -> None:
         """Re-read token and peer config without exiting.

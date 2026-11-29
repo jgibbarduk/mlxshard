@@ -48,6 +48,18 @@ CHUNK = 64 * 1024
 #: load measured 5-18s here; the margin covers a large model on a busy machine.
 STARTUP_TIMEOUT = 300.0
 
+#: Worst-case wall clock for one lifecycle verb, derived from the waits it can
+#: sit behind — the budgets `agent._supervisor_verb` hands `agentclient.command`.
+#: A control caller that gives up sooner misdiagnoses a LIVE supervisor as down
+#: while a sharded start is still forming a ring.
+#:
+#: start: `_await_listener` (STARTUP_TIMEOUT) + `remote_detached(timeout=60)` +
+#:        `_await_health` (STARTUP_TIMEOUT).
+#: stop:  `pair.stop` -> `Shell.local` pkill (default 120) + `peer_kill`
+#:        (30) + `time.sleep(1)` + `terminate/wait(20)` + possible `kill/wait(10)`.
+START_BUDGET = 2 * STARTUP_TIMEOUT + 60.0
+STOP_BUDGET = 120.0 + 30.0 + 1.0 + 20.0 + 10.0
+
 
 @dataclass
 class Idle:
@@ -389,10 +401,11 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     already sent it: a cold start would otherwise drop the first request after
     every idle period, which is precisely the request a user is waiting for.
 
-    The control path is checked FIRST and returns, so `/control` can never fall
-    through to the proxy branch and be forwarded to the model. The control verb
-    itself lives in `control.py`, which keeps this file's seam at
-    proxy-vs-control rather than growing it with a second concern.
+    The control path is checked FIRST, on the path alone, and returns — so no
+    `/control` request of any method falls through to the proxy branch and is
+    forwarded to the model; a non-POST answers 405. The control verb itself lives
+    in `control.py`, which keeps this file's seam at proxy-vs-control rather than
+    growing it with a second concern.
     """
     try:
         request = _read_request(conn)
@@ -402,8 +415,11 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
         return
     method, path, headers, body = request
 
-    if control.is_control_request(method, path):
-        status, payload = control.answer(supervisor, headers, body)
+    if control.is_control_request(path):
+        try:
+            status, payload = control.answer(supervisor, method, headers, body)
+        except Exception as exc:  # noqa: BLE001 - a request must always get bytes
+            status, payload = 503, {"error": str(exc)}
         _write_response(conn, status, [("Content-Type", "application/json")],
                         json.dumps(payload).encode("utf-8"))
         return
@@ -468,7 +484,7 @@ def _read_request(conn: socket.socket):
 def _write_response(conn: socket.socket, status: int,
                     headers: list[tuple[str, str]], payload: bytes) -> None:
     reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized",
-              403: "Forbidden", 404: "Not Found",
+              403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
               500: "Internal Server Error", 503: "Service Unavailable"}.get(
                   status, "OK")
     lines = [f"HTTP/1.1 {status} {reason}"]
