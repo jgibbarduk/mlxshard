@@ -30,7 +30,7 @@ ACTIONS = ("install", "uninstall", "status", "reload", "shutdown", "token",
 Action = Literal[*ACTIONS]
 
 #: The consequence of the settled one-token-per-cluster decision, said out loud.
-#: Per-host tokens are deferred (MLXS-20 syncs the one token); until then a
+#: Per-host tokens are deferred (`sync token` copies the one token); until then a
 #: compromised peer holds THIS Mac's control-plane credential. The tool must not
 #: stay silent about that — it is not something an operator can infer.
 _SHARED_TOKEN_WARNING = (
@@ -134,8 +134,9 @@ def _uninstall() -> int:
           f"{'removed from' if was_installed else 'was already absent from'} "
           f"launchd)")
     print(f"token KEPT at {config.AGENT_TOKEN_FILE} — so a reinstall does not "
-          f"invalidate the token this Mac already uses; the peer does NOT yet "
-          f"have a copy (that lands with MLXS-20)")
+          f"invalidate the token this Mac already uses; the peer keeps whatever "
+          f"copy it has — run `mlxshard sync --action token` to give both Macs "
+          f"the same one")
     return EXIT_OK
 
 
@@ -294,11 +295,12 @@ def agent_check() -> int:
     host = peer.rsplit("@", 1)[-1].strip()
     answer = agentclient.command("health", host=host)
     if answer.status in (401, 403):
-        # Named, but not counted as a problem: the LOCAL agent is healthy, and
-        # until MLXS-20 syncs tokens this is the expected state on every pair.
-        # Failing doctor here would make every fresh pair look broken.
+        # Named, but not counted as a problem: the LOCAL agent is healthy, and a
+        # fresh pair has not run the token sync yet. Failing doctor here would
+        # make every fresh pair look broken; `sync token` is the fix it names.
         print(f"agent: loaded and answering; the peer agent answered "
-              f"{answer.status} — its token differs; MLXS-20 syncs it")
+              f"{answer.status} — its token differs; fix: "
+              f"mlxshard sync --action token")
         return 0
     if answer.unreachable:
         print(f"agent: loaded and answering — peer {peer} "

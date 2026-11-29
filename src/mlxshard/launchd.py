@@ -332,8 +332,9 @@ def ensure_token(path: Path | None = None) -> Path:
 
     Reinstalling must not rotate the token: a reinstall that minted a new one
     would invalidate whatever this Mac's token is already configured against,
-    and the peer does NOT yet hold a copy (mirroring lands with MLXS-20). So a
-    usable file is left byte-for-byte alone. A MISSING or EMPTY file is minted
+    including a copy the peer holds from `sync token` (`mlxshard sync --action
+    token` is what mirrors it; install does not). So a usable file is left
+    byte-for-byte alone. A MISSING or EMPTY file is minted
     from 32 bytes of OS entropy. A file that is group/other-readable is REFUSED
     rather than silently repaired: it may have been copied somewhere already,
     and the operator must decide whether to rotate it or accept it.

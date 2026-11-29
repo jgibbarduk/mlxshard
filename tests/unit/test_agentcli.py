@@ -152,8 +152,10 @@ class TestUninstall:
         assert agentcli.cmd_agent("uninstall") == OK
         out = capsys.readouterr().out
         assert "token KEPT" in out
-        assert "does NOT yet have a copy" in out
-        assert "peer's copy stays valid" not in out
+        # The contract now: the peer keeps its copy and `sync token` unifies the
+        # two, rather than promising the peer has none.
+        assert "sync --action token" in out
+        assert "does NOT yet have a copy" not in out
 
     def test_an_absent_plist_is_described_as_already_absent(
             self, tmp_path, monkeypatch, capsys):
@@ -349,11 +351,11 @@ class TestDoctorAgentCheck:
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         self._local_and_peer(monkeypatch, agentclient.Result(
             401, {"error": "unauthorized"}))
-        # Not a problem for THIS Mac: until MLXS-20 it is every pair's state.
+        # Not a problem for THIS Mac: a fresh pair has not run the token sync.
         assert agentcli.agent_check() == 0
         out = capsys.readouterr().out
         assert "401" in out and "its token differs" in out
-        assert "MLXS-20" in out
+        assert "sync --action token" in out
 
     def test_a_peer_403_is_reported_as_a_refusal(
             self, service, token, monkeypatch, capsys):

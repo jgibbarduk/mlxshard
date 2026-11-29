@@ -114,14 +114,19 @@ reverse and made a deliberate stop a 10 s relaunch. `/shutdown` returns 0.
 ## Auth
 
 Bearer token in `~/mlx-cluster/agent.token`, mode 0600, minted on first
-install on THIS Mac. It is LOCAL — `sync.py` carries no token code and nothing
-mirrors it to the peer yet (MLXS-20), so every cross-machine READ answers 401
-until that lands and each read caller takes its conservative default. Same
-pattern repowise uses (`REPOWISE_API_KEY`), so there is one convention for
-local service auth. Rejected requests get 401 with a message naming the file.
-The settled decision is one token per cluster: when MLXS-20 ships it, a
-compromise of either Mac reaches both control planes (per-host tokens are a
-deferred, not a silent omission).
+install on THIS Mac. `mlxshard sync --action token` mirrors it to the peer: it
+reads the peer's CURRENT bytes first, writes this Mac's token through the same
+atomic 0600 writer `install` uses, reloads the peer's agent with the OLD bytes
+(the only credential that agent accepts until it re-reads), then verifies the
+NEW token against the peer's `/health`. Until that runs a cross-machine READ
+answers 401 and each read caller takes its conservative default. Same pattern
+repowise uses (`REPOWISE_API_KEY`), so there is one convention for local
+service auth. Rejected requests get 401 with a message naming the file.
+
+The settled decision is one token per cluster: after `sync token` both Macs
+hold the same secret, so a compromise of either reaches both control planes.
+Per-host tokens (one credential per machine, paired trust) remain a deferred
+decision, not a silent omission.
 
 ## Tests
 

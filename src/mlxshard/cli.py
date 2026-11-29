@@ -1320,18 +1320,22 @@ def _rm(name: str) -> int:
 
 
 @app.command(name="sync")
-def _sync(action: Literal["status", "pull", "mirror", "prune", "audit"] = "status",
+def _sync(action: Literal["status", "pull", "mirror", "prune", "audit",
+                          "token"] = "status",
           models: list[str] | None = None, dry_run: bool = False) -> int:
     """Copy this Mac's models to the peer, or report what the peer lacks.
 
     Parameters
     ----------
     action
-        status reports; pull re-downloads on the peer; mirror rsyncs the bytes.
+        status reports; pull re-downloads on the peer; mirror rsyncs the bytes;
+        token gives the pair one agent token (copies it to the peer, reloads
+        there, and verifies).
     models
         Names to act on. Default is every model the peer is missing.
     dry_run
-        Show what mirror would transfer without transferring.
+        Show what mirror would transfer, or what token would write, without
+        changing anything.
     """
     from .sync import cmd_sync
 

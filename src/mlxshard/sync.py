@@ -24,6 +24,7 @@ a copy on the peer would be bytes that can never participate in a ring.
 
 from __future__ import annotations
 
+import base64
 import shlex
 import sys
 
@@ -335,6 +336,155 @@ def mirror_to_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
     return done
 
 
+#: The peer half of `sync token`: one program, on stdin, never argv, so neither
+#: the token nor any peer-resolved path is a shell word the peer's shell can
+#: expand. The new bytes are inlined as an ASCII-safe `bytes` literal because
+#: `python -` consumes the WHOLE of stdin as source: a secret appended after the
+#: program would be parsed as Python, not read. The program prints the OLD bytes
+#: base64-encoded (and nothing else) so the caller can present them to
+#: `/reload` — the peer agent still holds the old token in memory, and only
+#: those bytes authenticate a reload.
+_TOKEN_PROGRAM = """\
+import base64
+import sys
+from mlxshard import config, launchd, store
+
+new = __NEW__
+p = config.AGENT_TOKEN_FILE
+code, reason = launchd.token_state(p)
+if code == "permissive":
+    sys.stderr.write(reason + "\\n")
+    raise SystemExit(3)
+try:
+    old = p.read_bytes().strip()
+except OSError:
+    old = b""
+store.write_bytes_atomic(p, new, launchd.TOKEN_MODE)
+sys.stdout.write(base64.b64encode(old).decode("ascii"))
+"""
+
+
+def _token_program(new: bytes) -> str:
+    """The peer program with the new token inlined as a `bytes` literal."""
+    return _TOKEN_PROGRAM.replace("__NEW__", repr(new))
+
+
+def _peer_host(shell: Shell) -> str:
+    """The peer's agent address, derived the way `agentcli.agent_check` does.
+
+    An ssh target carries a user that an HTTP client cannot use, and
+    `agentclient` refuses a non-literal host with a diagnosis rather than letting
+    the Host allowlist 403 it. An explicit `MLX_AGENT_URL` names the peer when its
+    ssh name is not a literal address.
+    """
+    from . import config
+
+    return config.AGENT_URL or shell.cluster.peer.rsplit("@", 1)[-1].strip()
+
+
+def _local_token() -> bytes | None:
+    """This Mac's token bytes, or None with a logged reason when unusable.
+
+    `launchd.token_state` is the ONE validity policy. A missing, empty or
+    permissive local token is never mirrored: sending an unusable secret would
+    spread a token the daemon refuses, and a missing one would overwrite the
+    peer's working copy with nothing.
+    """
+    from . import config, launchd
+
+    path = config.AGENT_TOKEN_FILE
+    code, reason = launchd.token_state(path)
+    if code != "ok":
+        log(f"token: not mirroring — {reason}")
+        return None
+    try:
+        raw = path.read_bytes().strip()
+    except OSError as exc:
+        log(f"token: not mirroring — cannot read {path}: {exc}")
+        return None
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # The bearer travels in a UTF-8 header; such a file cannot authenticate
+        # anyone, so copying it would only spread a broken secret.
+        log(f"token: not mirroring — {path} is not UTF-8; rotate it on this Mac "
+            f"with `mlxshard agent install` after deleting it")
+        return None
+    return raw
+
+
+def mirror_token(shell: Shell, *, dry_run: bool = False) -> int:
+    """Write THIS Mac's agent token to the peer, reload there, and verify.
+
+    ORDER IS THE WHOLE FEATURE. The peer's agent holds the token it loaded AT
+    START in memory, and `/reload` is authenticated against THAT in-memory value.
+    So this reads the peer's CURRENT bytes first, then writes the new ones, then
+    POSTs `/reload` with the OLD bytes. Writing before reading, or reloading with
+    the new bytes, fails precisely in the state the command exists to fix — two
+    tokens that differ. The peer program therefore prints the OLD bytes it read
+    before overwriting, and this side presents exactly those to `/reload`.
+
+    The peer's write goes through `store.write_bytes_atomic` at
+    `launchd.TOKEN_MODE`, the same writer and mode `agent install` uses, so the
+    secret is never published 0644 even for an instant. A permissive peer token
+    is refused there (exit 3) instead of silently repaired, matching install.
+
+    Returns 0 only when the peer's `/health` answers with the NEW token: a write
+    is not a working credential, and claiming success on it would hide a reload
+    that did not take.
+    """
+    from . import agentclient
+
+    new = _local_token()
+    if new is None:
+        return 1
+    host = _peer_host(shell)
+    if dry_run:
+        print(f"would write this Mac's token to the peer ({host}) and reload "
+              f"its agent")
+        return 0
+
+    res = shell.remote(f"{shell.cluster.peer_python()} -",
+                       timeout=60, stdin=_token_program(new))
+    if res.returncode != 0:
+        detail = (res.stderr or "").strip()[-300:] or f"exit {res.returncode}"
+        log(f"token: the peer refused the write — {detail}")
+        return 1
+    old = b""
+    if (res.stdout or "").strip():
+        try:
+            old = base64.b64decode((res.stdout or "").strip())
+        except ValueError:
+            log("token: the peer's program printed something that is not base64")
+            return 1
+    try:
+        old_text = old.decode("utf-8")
+    except UnicodeDecodeError:
+        log("token: the peer's existing token is not UTF-8; the agent cannot "
+            "present it as a header — rotate it by restarting the peer agent "
+            "after this write")
+        old_text = ""
+
+    if old_text:
+        reload_result = agentclient.command("reload", method="POST", host=host,
+                                            bearer=old_text)
+        if not reload_result.ok:
+            log(f"token: wrote the peer's token but reload failed — "
+                f"{reload_result.error()}; the peer agent still holds the old "
+                f"token until it restarts")
+            return 1
+    elif not old:
+        log("token: the peer had no token; wrote this Mac's and left its agent "
+            "to load it at next start")
+
+    health = agentclient.command("health", host=host, bearer=new.decode("utf-8"))
+    if not health.ok:
+        log(f"token: the peer did not accept the new token — {health.error()}")
+        return 1
+    print(f"token mirrored to the peer ({host}) and its agent accepted it")
+    return 0
+
+
 def audit(shell: Shell) -> list[tuple[str, int, str]]:
     """Every mirrored model, with the gate evidence for it: (name, bytes, verdict).
 
@@ -383,6 +533,9 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
 
     `pull` re-downloads on the peer from its repo id; `mirror` rsyncs the bytes.
     `pull` needs a repo id, so a model with none falls back to mirroring.
+    `token` gives the pair one agent token: it writes this Mac's token to the
+    peer, reloads the peer's agent with the OLD credential, and verifies the NEW
+    one. It runs before the peer-reachability gate for the reason in the branch.
     """
     shell = Shell(CLUSTER_DEFAULT)
     if not CLUSTER_DEFAULT.peer_configured:
@@ -390,11 +543,17 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
               "Mac's ssh target to mirror or prune weights there.")
         return 0
 
+    if action == "token":
+        # BEFORE the `peer_models` reachability gate: that gate returns 1 when
+        # the peer 401s, so running the token sync after it would make the
+        # command unreachable in exactly the state it exists to fix.
+        return mirror_token(shell, dry_run=dry_run)
+
     present = peer_models(shell)
     if not present:
         log(f"peer {CLUSTER_DEFAULT.peer} did not answer — the read path asks "
             f"its node agent, which is not installed on the peer, or its token "
-            f"differs (MLXS-20 syncs it)")
+            f"differs; fix: mlxshard sync --action token")
         return 1
 
     if action == "prune":

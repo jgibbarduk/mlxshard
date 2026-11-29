@@ -101,3 +101,39 @@ cross-machine probe reads 401 by design. Routed to group D.
   "installed" with nothing loaded. Surface it.
 - The repo/python derivation will repeat across CLI sites; add one factory.
 - Route the missing `sync`-copies-token step, or doctor will report 401 by design.
+
+## Resolution (commit `c977688`)
+
+**Controller-verified after the last edit: 599 passed** (`pytest tests/unit -q`, 110 s)
+and `ruff check src tests` clean.
+
+| item | outcome |
+|---|---|
+| Temp-symlink disclosure | `tempfile.mkstemp` (random name, `O_EXCL`) + `fchmod` immediately after; temp unlinked on any exception. **The exploit was re-run against the fix: victim untouched, token written at 0600.** |
+| Duplicated LaunchAgents path | `supervisor()` uses `_launch_agents()`; module `PLIST` deleted (only `PLIST_MODE` survives). |
+| Reentrancy keyed on path | keyed on `os.fstat(...).st_ino`, per thread. |
+| `sweep_stale` blacklist | now `SWEEPABLE_LABELS = frozenset({LEGACY_AGENT_LABEL})` — allowlist. |
+| False "no file created" docstring | `set_peer` skipped when peer empty **and** file absent; test pins it. |
+| Contradictory lock docstrings | rewritten to describe the actual reentrant call path. |
+| `launchctl` capture regression | `capture_text` defaults `True`. |
+| Reentrancy test could hang | `_run_with_timeout` helper + a different-path nesting case. |
+| Concurrent-token untested | two barrier-synchronised threads, same bytes observed. |
+| Corrupt `config.json` overwritten | `_UNREADABLE` sentinel; refuses rather than clobbers. |
+| `keep_alive: object` | `bool | dict[str, bool]`, with `__hash__` over `label`. |
+| `sync` names a missing command | reworded to something true today. |
+
+### On the CLI gap (code reviewer's C1)
+
+Correctly **not** fixed here: group D (MLXS-17) owns `cli.py`, and the dispatch said so.
+What mattered was honesty, and that landed — `install_agent`'s docstring now states it
+is a library entry point with no CLI caller, and the ticket records the same so the
+board does not read as "install works end to end".
+
+### Verdict
+
+Group C is closed. The launchd layer is one renderer with two policies, the supervisor
+plist is provably byte-identical, the token lifecycle is atomic and tested under
+concurrency, and the writer every atomic write passes through is now symlink-safe.
+The one genuinely dangerous finding of this feature — a local attacker redirecting the
+bearer token through a pre-planted symlink — is closed and pinned by the test that
+reproduces it.
