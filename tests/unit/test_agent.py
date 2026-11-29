@@ -542,6 +542,55 @@ class TestModelLifecycleVerbs:
         assert "unknown action" in json.loads(response.read())["error"]
 
 
+class TestTheCliLegGetsTheLifecycleBudget:
+    """The CLI calls `command("start")` with NO timeout; the table must supply it.
+
+    `agent.py`'s relay leg was budgeted at the supervisor's worst case, but the
+    CLI's own `agentclient.command(action, method="POST")` fell through
+    `timeout_for` to `DEFAULT_PROBE_BUDGET` (5 s). A cold load takes 4-18 s and a
+    sharded start worst-cases at `START_BUDGET` (~660 s), so `mlxshard agent
+    start` timed out at five seconds and printed "unreachable" while the model
+    came up a minute later. The suite missed it because every test stubbed
+    `agentclient.command` and the relay-budget test pinned only the AGENT leg.
+    """
+
+    def _timeout_passed(self, monkeypatch, kind: str) -> float:
+        seen: dict[str, float] = {}
+
+        class FakeConnection:
+            def __init__(self, _target, _number, timeout=None):
+                seen["timeout"] = timeout
+
+            def request(self, *_a, **_k):
+                raise ConnectionRefusedError
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(agentclient.http.client, "HTTPConnection",
+                            FakeConnection)
+        agentclient.command(kind, method="POST", host="127.0.0.1", port=1)
+        return seen["timeout"]
+
+    def test_start_with_no_explicit_timeout_uses_the_supervisor_start_budget(
+            self, monkeypatch):
+        from mlxshard import supervisor
+        from mlxshard.shell import DEFAULT_PROBE_BUDGET
+
+        budget = self._timeout_passed(monkeypatch, "start")
+        assert budget == supervisor.START_BUDGET
+        assert budget > DEFAULT_PROBE_BUDGET, "start must not use the probe default"
+
+    def test_stop_with_no_explicit_timeout_uses_the_supervisor_stop_budget(
+            self, monkeypatch):
+        from mlxshard import supervisor
+        from mlxshard.shell import DEFAULT_PROBE_BUDGET
+
+        budget = self._timeout_passed(monkeypatch, "stop")
+        assert budget == supervisor.STOP_BUDGET
+        assert budget > DEFAULT_PROBE_BUDGET
+
+
 class TestShutdownExitCode:
     def test_a_deliberate_shutdown_exits_zero(self, token_file, monkeypatch):
         """`KeepAlive: {SuccessfulExit: false}` restarts on a NON-ZERO exit and

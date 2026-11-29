@@ -141,7 +141,17 @@ def bearer_ok(headers: Mapping[str, str], path: Path | None = None,
             expected = path.read_bytes().strip()
         except OSError as exc:
             return UNAVAILABLE, f"token is unusable: cannot read {path}: {exc}"
-    header = headers.get("Authorization", "")
+    # HTTP header names are case-insensitive, and this function's two callers
+    # hand it different maps: the agent passes `email.message.Message`, whose
+    # `.get` folds case, while the supervisor's `_read_request` builds a PLAIN
+    # dict with the client's original casing. `headers.get("Authorization")` on
+    # that dict missed a spec-correct lowercase `authorization:` and answered
+    # 401 — the agent accepted the same request. Fold the lookup once, here.
+    header = ""
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            header = value
+            break
     scheme, _, presented = header.partition(" ")
     if scheme != "Bearer" or not presented:
         return UNAUTHORISED, TOKEN_REFUSAL

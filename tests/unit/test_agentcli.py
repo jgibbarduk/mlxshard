@@ -374,6 +374,62 @@ class TestDoctorAgentCheck:
         assert "unreachable: connection refused" in out
 
 
+class TestStartUsesTheLifecycleBudget:
+    """`mlxshard agent start` no longer times out at the 5 s probe default.
+
+    The relay leg was budgeted at the supervisor's worst case, but the CLI's own
+    `command(action, method="POST")` did not pass a timeout, so it took
+    `DEFAULT_PROBE_BUDGET` (5 s). A cold load takes 4-18 s and a sharded start
+    worst-cases at `START_BUDGET`, so the CLI printed "unreachable" while the
+    model was still coming up. This drives the REAL transport with a stubbed
+    socket and asserts the budget the CLI hands it, and that no timeout answer
+    is rendered as unreachable.
+    """
+
+    def _slow_but_succeeding(self, monkeypatch, *, delay: float = 0.01):
+        seen: dict[str, float] = {}
+
+        class Response:
+            status = 200
+
+            def read(self) -> bytes:
+                import json
+
+                return json.dumps({"action": "start", "running": True}).encode()
+
+        class FakeConnection:
+            def __init__(self, _target, _number, timeout=None):
+                seen["timeout"] = timeout
+
+            def request(self, *_a, **_k):
+                import time
+
+                time.sleep(delay)
+
+            def getresponse(self):
+                return Response()
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(agentclient.http.client, "HTTPConnection",
+                            FakeConnection)
+        return seen
+
+    def test_start_does_not_fall_back_to_the_probe_default(
+            self, service, token, monkeypatch, capsys):
+        from mlxshard import supervisor
+        from mlxshard.shell import DEFAULT_PROBE_BUDGET
+
+        seen = self._slow_but_succeeding(monkeypatch)
+        assert agentcli.cmd_agent("start") == OK
+        assert seen["timeout"] >= supervisor.START_BUDGET
+        assert seen["timeout"] > DEFAULT_PROBE_BUDGET
+        captured = capsys.readouterr()
+        assert "unreachable" not in captured.out + captured.err
+        assert "model running" in captured.out
+
+
 class TestAutostartSharesTheInstallPolicy:
     def test_a_refused_bootstrap_is_not_reported_as_success(
             self, monkeypatch, capsys):

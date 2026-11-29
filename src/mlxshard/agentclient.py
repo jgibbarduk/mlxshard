@@ -181,7 +181,11 @@ def installed() -> bool:
     """True when an agent has been installed on this machine.
 
     The token file is the marker: the installer writes it and nothing else does.
-    Callers use this to skip a pointless TCP attempt before any agent exists.
+    It survives `uninstall` and a failed `bootstrap`, so it is NOT "the agent is
+    up" — only `status`/`doctor` answer that. ONE caller gates on it:
+    `shell.Shell.probe`, to skip a TCP attempt before any agent exists (and to
+    avoid adding a connect timeout to every probe on an install that has not
+    adopted the agent). It is not an installation check for diagnostics.
     """
     try:
         return _token_file().is_file()

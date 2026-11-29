@@ -324,6 +324,27 @@ class TestControlAuth:
         status, _payload = _post_control(port, {"action": "stop"}, token="wrong")
         assert status == 401
 
+    def test_a_lowercase_authorization_header_is_accepted(self, control_server):
+        """Header names are case-insensitive. The agent hands `bearer_ok` an
+        `email.message.Message` (folds case); the supervisor builds a plain dict
+        with the client's original spelling, so `headers.get("Authorization")`
+        missed a spec-correct `authorization:` and answered 401 while the agent
+        accepted the same request."""
+        supervisor, port, _model, _token = control_server
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.putrequest("POST", control.CONTROL_PATH)
+            conn.putheader("authorization", "Bearer control-token")
+            conn.putheader("Content-Type", "application/json")
+            payload = json.dumps({"action": "start"}).encode()
+            conn.putheader("Content-Length", str(len(payload)))
+            conn.endheaders(payload)
+            response = conn.getresponse()
+            assert response.status == 200
+            assert json.loads(response.read())["running"] is True
+        finally:
+            conn.close()
+
     def test_a_permissive_token_file_makes_control_unavailable(
             self, control_server):
         """Group/other-readable is not a token: the path answers 503, not 200."""

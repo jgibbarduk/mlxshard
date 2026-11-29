@@ -46,6 +46,14 @@ PROBE_BUDGETS: dict[str, float] = {
     "address": 30.0,
     "has": 60.0,
     "processes": 30.0,
+    # The lifecycle verbs are NOT probes: they wait behind a cold model load
+    # (`start`) or a full teardown of both ranks (`stop`). Their budgets are the
+    # supervisor's own worst-case arithmetic, read from `supervisor` rather than
+    # re-typed here, so there is one derivation. Without these entries they fell
+    # to `DEFAULT_PROBE_BUDGET` (5 s): `mlxshard agent start` gave up after five
+    # seconds while the model came up thirty to six hundred seconds later, and
+    # printed "unreachable" — the exact misdiagnosis the relay budgets prevent,
+    # reintroduced on the CLI leg.
 }
 
 #: The budget for a question with no entry in `PROBE_BUDGETS`: long enough for a
@@ -55,7 +63,20 @@ DEFAULT_PROBE_BUDGET = 5.0
 
 
 def probe_budget(kind: str) -> float:
-    """The budget for one question: its own figure, or the short default."""
+    """The budget for one question: its own figure, or the short default.
+
+    `start`/`stop` are answered from `supervisor` lazily: `supervisor` imports
+    this module at module level, so a module-level import here would be a cycle.
+    The constants live beside the waits they are derived from (`STARTUP_TIMEOUT`,
+    `pair.stop`'s timeouts) rather than in `config`, which `supervisor` imports —
+    putting them there would separate the derivation from the code it describes
+    and make `config` re-encode supervisor internals.
+    """
+    if kind in ("start", "stop"):
+        from . import supervisor
+
+        return (supervisor.START_BUDGET if kind == "start"
+                else supervisor.STOP_BUDGET)
     return PROBE_BUDGETS.get(kind, DEFAULT_PROBE_BUDGET)
 
 

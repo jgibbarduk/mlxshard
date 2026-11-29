@@ -393,7 +393,8 @@ def cmd_sync(action: str = "status", models: list[str] | tuple[str, ...] = (),
     present = peer_models(shell)
     if not present:
         log(f"peer {CLUSTER_DEFAULT.peer} did not answer — the read path asks "
-            f"its node agent, which is not installed (or is down) on the peer")
+            f"its node agent, which is not installed on the peer, or its token "
+            f"differs (MLXS-20 syncs it)")
         return 1
 
     if action == "prune":
