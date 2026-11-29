@@ -207,6 +207,12 @@ class Service:
     #: `None` omits the key (the supervisor's plist predates it and stays
     #: byte-identical); the agent states launchd's default of 10 explicitly.
     throttle_interval: int | None = None
+    #: Whether launchd starts the job as soon as it loads. `True` for the
+    #: supervisor and agent, which are self-sufficient. `False` for the peer's
+    #: rank 1: it must join AFTER rank 0 listens on the ring port, so installing
+    #: it must not start it -- a `bootstrap` that auto-ran rank 1 raced rank 0
+    #: and killed the ring.
+    run_at_load: bool = True
 
     def __hash__(self) -> int:
         """Hash by label: `env` is a dict, which `frozen=True` alone cannot hash.
@@ -227,7 +233,7 @@ def render(service: Service) -> bytes:
         # The child imports mlxshard from the repo, so cwd alone is not enough:
         # launchd does not always honour WorkingDirectory for imports.
         "EnvironmentVariables": dict(service.env),
-        "RunAtLoad": True,
+        "RunAtLoad": service.run_at_load,
         "KeepAlive": service.keep_alive,
         "StandardOutPath": str(service.log),
         "StandardErrorPath": str(service.log),
@@ -270,6 +276,7 @@ def rank1_daemon(
             "MLX_RING_SOURCE_IPS": source_ip,
             "PYTHONUNBUFFERED": "1",
         },
+        run_at_load=False,
     )
 
 

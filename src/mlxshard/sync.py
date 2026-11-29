@@ -704,20 +704,27 @@ def cmd_peer(
     from . import launchd as _launchd
 
     if action == "status":
-        service = _rank1_service(model)
+        try:
+            service = _rank1_service(model)
+        except RuntimeError as exc:
+            log(str(exc))
+            return 1
         loaded, state = _launchd.status(service, domain="system")
         print(f"peer rank1: {'loaded' if loaded else 'not loaded'} ({state})")
         print(f"plist: {service.plist}")
         return 0 if loaded else 1
 
     if not source:
-        log("--from is required: the Mac to bootstrap from, e.g. jamesgibbard@10.99.0.1")
+        log("--source is required: the Mac to bootstrap from, e.g. jamesgibbard@10.99.0.1")
         return 1
 
-    root = _bootstrap_tree(source, dry_run=dry_run)
-    if root is None:
+    if _bootstrap_tree(source, dry_run=dry_run) is None:
         return 1
-    service = _rank1_service(model, root=root)
+    try:
+        service = _rank1_service(model)
+    except RuntimeError as exc:
+        log(str(exc))
+        return 1
     if dry_run:
         print(f"would install rank 1 as {service.plist} (system domain)")
         return 0
@@ -738,17 +745,29 @@ def cmd_peer(
     return 0
 
 
-def _rank1_service(model: str = "", *, root: Path | None = None):
-    """The peer's rank-1 daemon, built from the cluster state just fetched."""
+def _rank1_service(model: str = ""):
+    """The peer's rank-1 daemon, built from the cluster state just fetched.
+
+    The model path comes from the supervisor's own resolver, which is THE
+    source for "which model should be served": defaults.json, then the omp
+    provider block, then the single verified LLM. A local copy here would skip
+    two of those three and repeat the error messages, so a peer could refuse to
+    start on a cluster where rank 0 happily serves.
+
+    Not `config.DEFAULT_MODEL_ID`: that is the API alias `"default_model"` a
+    client sends in a request, and using it made the daemon try to serve
+    `models/default_model`, which huggingface_hub rejected as a bad repo id.
+    """
     from . import config
     from .launchd import rank1_daemon
+    from .supervisor import _resident_path
 
     cluster = config.CLUSTER_DEFAULT
-    name = model or config.DEFAULT_MODEL_ID
+    path = str(config.model_dir(model)) if model else _resident_path()
     return rank1_daemon(
         config.CLUSTER,
         cluster.venv_py,
-        str(config.model_dir(name)),
+        path,
         hostfile=cluster.hostfile,
         source_ip=_peer_ring_ip(cluster),
     )
