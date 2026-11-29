@@ -349,7 +349,8 @@ class TestDoctorAgentCheck:
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         self._local_and_peer(monkeypatch, agentclient.Result(
             401, {"error": "unauthorized"}))
-        assert agentcli.agent_check() == 1
+        # Not a problem for THIS Mac: until MLXS-20 it is every pair's state.
+        assert agentcli.agent_check() == 0
         out = capsys.readouterr().out
         assert "401" in out and "its token differs" in out
         assert "MLXS-20" in out
@@ -360,7 +361,7 @@ class TestDoctorAgentCheck:
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         self._local_and_peer(monkeypatch, agentclient.Result(
             403, {"error": "host is not served"}))
-        assert agentcli.agent_check() == 1
+        assert agentcli.agent_check() == 0
         assert "403" in capsys.readouterr().out
 
     def test_an_absent_peer_is_named_but_not_a_problem(

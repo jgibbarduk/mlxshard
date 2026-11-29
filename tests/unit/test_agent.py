@@ -266,12 +266,37 @@ class TestQuestionEndpointSeam:
                 from mlxshard import control
 
                 assert path == control.CONTROL_PATH
-            elif question in ("reload", "shutdown"):
+            elif question in ("reload", "shutdown", "start", "stop"):
                 assert path in agent.POST_ENDPOINTS, question
             else:
                 assert path in agent.GET_ENDPOINTS, (
                     f"question {question!r} maps to {path!r}, which the server "
                     "does not serve")
+
+    def test_the_client_question_table_and_the_server_routes_are_equal(self):
+        """STRICT equality, not "every entry maps": a question the client can
+        send that is missing here used to fall through `f"/{kind}"`, so
+        `agent start` worked only by string coincidence and a rename would 404
+        invisibly. `start`/`stop` were exactly that — absent from `_ENDPOINTS`,
+        absent from this test, present in `agentcli._lifecycle`."""
+        from mlxshard import control
+
+        served = (set(agent.GET_ENDPOINTS) | set(agent.POST_ENDPOINTS)
+                  | {control.CONTROL_PATH})
+        assert {path for path in agentclient._ENDPOINTS.values()} == served
+        # Every kind the code actually sends, named so a new verb cannot be
+        # added to a caller without landing in the table.
+        sent = {"health", "state", "memory", "models", "free", "address",
+                "has", "processes", "reload", "shutdown", "start", "stop",
+                "control"}
+        assert sent <= set(agentclient._ENDPOINTS)
+
+    def test_an_unknown_question_is_a_hard_error_not_an_invented_path(self):
+        """The fallback would have dialled `/explode`; the server's 404 then hid
+        the client bug behind a silent no-answer."""
+        result = agentclient.command("explode")
+        assert result.status is None
+        assert "unknown question" in result.error()
 
     def test_the_address_question_reaches_the_addresses_endpoint(self, server):
         """End to end through the public client: the one mapping that used to

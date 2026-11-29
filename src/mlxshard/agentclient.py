@@ -31,10 +31,12 @@ Failures are values, not exceptions. Every caller already has a "the peer did
 not answer" default ({} models, 0 bytes, present=True), so a probe returns None
 and each caller keeps its own default rather than inheriting this module's.
 
-Verbs (`POST /reload`, `POST /shutdown`) go through `command`, whose `Result`
-keeps the distinction a bare None would collapse: unreachable, 401, 403 and
-500-with-a-message are four different things, and a refused shutdown must not
-read like a down agent.
+Verbs (`POST /reload`, `/shutdown`, `/start`, `/stop`) go through `command`,
+whose `Result` keeps the distinction a bare None would collapse: unreachable,
+401, 403 and 500-with-a-message are four different things, and a refused
+shutdown must not read like a down agent. `/start` and `/stop` are relayed by
+the agent to the supervisor's `/control`; the client still names the agent's
+own route.
 """
 
 from __future__ import annotations
@@ -65,6 +67,8 @@ _ENDPOINTS: dict[str, str] = {
     "processes": "/processes",
     "reload": "/reload",
     "shutdown": "/shutdown",
+    "start": "/start",
+    "stop": "/stop",
     # Served by the SUPERVISOR on the client port, not by the agent: the agent's
     # `/start` and `/stop` forward here. The seam test asserts this value equals
     # `control.CONTROL_PATH` rather than an agent endpoint.
@@ -281,7 +285,14 @@ def command(kind: str, *, method: str = "GET", body: dict | None = None,
     else:
         number = parsed.port or AGENT_PORT
     budget = timeout_for(kind) if timeout is None else timeout
-    path = _ENDPOINTS.get(kind, f"/{kind}")
+    path = _ENDPOINTS.get(kind)
+    if path is None:
+        # HARD FAILURE, not `f"/{kind}"`. A fallback that invents a path is how
+        # `address` -> `/addresses` silently 404'd for a whole release: the
+        # question name and the route happened to differ, and nothing failed
+        # until a live pair answered 404. An unknown question is a bug in the
+        # caller, so it says so instead of guessing.
+        return Result(None, {"error": f"unknown question {kind!r}"})
     if params:
         path = f"{path}?{urlencode(params)}"
     token = _token() if bearer is None else bearer

@@ -34,7 +34,12 @@ That paragraph is why this plan needs more than "it is faster". What changed:
    was that the *interface* was never the problem — supervision was. The agent
    therefore answers read-only questions and does **not** take over launching,
    killing or supervising rank 1. `peer_start`/`peer_kill`/`remote_detached`
-   stay exactly as they are.
+   stay exactly as they are. It does relay `POST /start` and `POST /stop` to the
+   supervisor's `/control`: the SUPERVISOR owns the model lifecycle (it starts
+   and evicts the model on `api_port + 1`), and the agent only lends its wider,
+   token-authenticated listener to reach it. So "the supervisor owns the model"
+   and "the agent does not" are both true, and the relay is not the agent
+   acquiring lifecycle ownership.
 
 `pair.py`'s comment will be amended to point at this plan, so a reader six
 months from now does not conclude the agent is an error.
@@ -108,10 +113,15 @@ reverse and made a deliberate stop a 10 s relaunch. `/shutdown` returns 0.
 
 ## Auth
 
-Bearer token in `~/mlx-cluster/agent.token`, mode 0600, generated on first
-install and copied to the peer by `sync`. Same pattern repowise uses
-(`REPOWISE_API_KEY`), so there is one convention for local service auth.
-Rejected requests get 401 with a message naming the file.
+Bearer token in `~/mlx-cluster/agent.token`, mode 0600, minted on first
+install on THIS Mac. It is LOCAL — `sync.py` carries no token code and nothing
+mirrors it to the peer yet (MLXS-20), so every cross-machine READ answers 401
+until that lands and each read caller takes its conservative default. Same
+pattern repowise uses (`REPOWISE_API_KEY`), so there is one convention for
+local service auth. Rejected requests get 401 with a message naming the file.
+The settled decision is one token per cluster: when MLXS-20 ships it, a
+compromise of either Mac reaches both control planes (per-host tokens are a
+deferred, not a silent omission).
 
 ## Tests
 

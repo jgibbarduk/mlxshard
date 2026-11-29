@@ -116,8 +116,9 @@ def peer_config() -> str:
 
 
 #: The node agent's port — the CONTROL plane read. Deliberately NOT 8420
-#: (`API_PORT`, the data plane): `mlx_lm.server` binds 8420 and serves completions
-#: there, and two owners of one port fail with `Address already in use`, which
+#: (`API_PORT`, the data plane): the SUPERVISOR binds 8420 and serves clients
+#: there, while the model it starts binds `api_port + 1` (8421, the private
+#: upstream). Two owners of one port fail with `Address already in use`, which
 #: reads as a broken pair rather than a config error. The two planes also have
 #: deliberately different exposure (docs/plans/2026-11-29-node-agent-plan.md,
 #: "The security model in one place"): the agent is the wide, token-authenticated

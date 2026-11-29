@@ -294,9 +294,12 @@ def agent_check() -> int:
     host = peer.rsplit("@", 1)[-1].strip()
     answer = agentclient.command("health", host=host)
     if answer.status in (401, 403):
+        # Named, but not counted as a problem: the LOCAL agent is healthy, and
+        # until MLXS-20 syncs tokens this is the expected state on every pair.
+        # Failing doctor here would make every fresh pair look broken.
         print(f"agent: loaded and answering; the peer agent answered "
               f"{answer.status} — its token differs; MLXS-20 syncs it")
-        return 1
+        return 0
     if answer.unreachable:
         print(f"agent: loaded and answering — peer {peer} "
               f"({answer.error()})")
