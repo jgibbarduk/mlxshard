@@ -871,6 +871,7 @@ def cmd_doctor() -> int:
         + _check_agent()
         + _report_serving_flags()
         + _check_duplicate_servers()
+        + _check_can_generate()
         + _report_ring_port()
     )
     return EXIT_OK if problems == 0 else EXIT_FAIL
@@ -1015,6 +1016,38 @@ def _is_server_process(pid: str) -> bool:
     if not argv:
         return False
     return not Path(argv[0]).name.startswith("ssh")
+
+
+def _check_can_generate() -> int:
+    """Ask the pair to produce one token: `/health` cannot.
+
+    Every other check here asks whether a PROCESS exists or whether a PORT
+    answers, and a wedged pair satisfies all of them. Measured on this pair: with
+    rank 1 SIGSTOPped, `/health` returned 200, `/v1/models` returned 200, the ssh
+    child holding rank 1 was alive, and every completion hung 30 s and returned
+    nothing — `doctor` printed six green lines. A generation server is only
+    healthy if it generates, so ask it for a single token.
+
+    Only run when something is already serving: a stopped model is supposed to
+    be stopped, and a cold load is not a fault. `expect_idle=True` because a
+    human running `doctor` is not mid-turn; that turns a hang into a verdict
+    instead of an ambiguous "busy".
+    """
+    if not api.healthy(CLUSTER_DEFAULT):
+        print("generate: skipped — nothing serving")
+        return 0
+    wedged = pair.is_wedged(CLUSTER_DEFAULT, probe_timeout=10.0, expect_idle=True)
+    if wedged is None:
+        print("generate: busy — another request is in flight")
+        return 0
+    if wedged:
+        print(
+            "generate: the pair accepts HTTP but produced no token in 10s — "
+            "rank 1 has died or frozen; fix: mlxshard stop && mlxshard serve"
+        )
+        return 1
+    print("generate: one token in reply")
+    return 0
 
 
 def _report_ring_port() -> int:

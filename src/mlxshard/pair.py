@@ -1201,20 +1201,29 @@ def _await_generation(cluster: Cluster, shell: Shell, model_path: str, budget: f
     return False
 
 
-def is_wedged(cluster: Cluster = CLUSTER_DEFAULT, *, probe_timeout: float = 15.0) -> bool | None:
+def is_wedged(
+    cluster: Cluster = CLUSTER_DEFAULT,
+    *,
+    probe_timeout: float = 15.0,
+    expect_idle: bool = False,
+) -> bool | None:
     """True when wedged, False when generating, None when busy.
 
     The server handles one request at a time, so a probe against a pair that is
     mid-generation simply queues behind it and times out. That is "busy", not
     "wedged", and conflating them would restart a healthy pair during a real
     agent turn.
-    """
-    """True when the pair accepts HTTP but cannot produce a token.
 
-    A client that disconnects mid-stream leaves rank 1 waiting inside a
-    generation collective that rank 0 has already abandoned. The processes stay
-    alive and `/health` keeps answering 200, so nothing else notices: the next
-    request simply never returns. A short completion is the only honest probe.
+    **`expect_idle` is the difference between a hung pair and a slow turn**, and
+    only the caller can supply it. The supervisor knows whether any request is
+    in flight (`Idle.in_flight`); when it is zero, a probe that times out cannot
+    be queued behind anything, so the timeout IS the fault. Without this, a rank
+    1 frozen mid-collective looks exactly like a long generation — forever:
+    measured on this pair, a SIGSTOPped rank 1 kept `/health` at 200 while every
+    completion hung 30 s and returned nothing, and `is_wedged` answered `None`
+    (busy) on every poll. A permanent `None` is indistinguishable from a healthy
+    busy pair, which is why the supervisor's `_healthy_once` check — which only
+    looks at `/health` — never repaired it.
     """
     if not api.healthy(cluster):
         return False
@@ -1227,7 +1236,11 @@ def is_wedged(cluster: Cluster = CLUSTER_DEFAULT, *, probe_timeout: float = 15.0
     if reply.completed:
         return False
     if not reply.error.startswith("HTTP"):
-        return None  # timed out behind another request: busy
+        # Timed out. Queued behind real work when the caller says work may be
+        # running; a hard hang when the caller knows the pipe is empty. A server
+        # that has taken a request and produced no token in `probe_timeout` with
+        # nothing else in flight is not going to produce one.
+        return True if expect_idle else None
     return True  # the server answered and refused: genuinely wedged
 
 

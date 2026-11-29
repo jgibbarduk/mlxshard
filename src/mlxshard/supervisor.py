@@ -60,6 +60,16 @@ STARTUP_TIMEOUT = 300.0
 START_BUDGET = 2 * STARTUP_TIMEOUT + 60.0
 STOP_BUDGET = 120.0 + 30.0 + 1.0 + 20.0 + 10.0
 
+#: How long one liveness probe may take before the pair is called hung.
+#:
+#: A healthy pair answers a one-token completion in well under a second (measured
+#: 0.55-0.83 s TTFT through omp). This is deliberately short: a hung pair is
+#: unservable for the whole timeout, and the probe runs on the idle loop, so the
+#: cost of a false "hung" is a needless restart of a pair that was merely slow.
+#: 10 s is ~12x the measured fast case and still well under any real agent turn,
+#: which the `in_flight` check already excludes.
+REPAIR_PROBE_TIMEOUT = 10.0
+
 
 @dataclass
 class Idle:
@@ -250,14 +260,38 @@ class Supervisor:
             self._repair_if_collapsed()
 
     def _repair_if_collapsed(self) -> None:
-        """Restart a live-but-unhealthy sharded pair. Never raises."""
+        """Restart a live-but-unusable sharded pair. Never raises.
+
+        Two failure shapes, and only the second is visible to `/health`:
+
+        * **Collapsed** — rank 0 down or unhealthy. `_healthy_once` is False.
+        * **Hung** — `/health` still answers 200 but no token can be produced,
+          because rank 1 died or froze inside the generation collective. Rank 0
+          is fine; it simply never returns. Measured on this pair: rank 1
+          SIGSTOPped leaves `/health` at 200 while every completion hangs 30 s
+          and returns nothing, and **nothing in the supervisor noticed** — the
+          old check asked only `/health`, saw 200, and left the pair wedged
+          until something else happened to restart it.
+
+        The liveness probe is a one-token completion, which is the only honest
+        question to ask a generation server. `expect_idle` is what makes it
+        conclusive: `in_flight` is already checked below, so a probe that times
+        out with no request in flight is hung, not queued.
+        """
         if not self.running() or self._mode != "shard":
             return
-        if _healthy_once(self.upstream):
+        # A request may be in flight and a probe would queue behind it. The idle
+        # bookkeeping already knows, so ask it once, here, and pass the answer
+        # down rather than probing and guessing.
+        with self.idle.lock:
+            busy = bool(self.idle.in_flight)
+        if busy:
             return
-        # A request may be in flight, which makes the probe fail for a healthy
-        # pair. The idle bookkeeping already knows.
-        if self.idle.in_flight:
+        from .pair import is_wedged
+
+        if _healthy_once(self.upstream) and not is_wedged(
+            self.cluster, probe_timeout=REPAIR_PROBE_TIMEOUT, expect_idle=True
+        ):
             return
         try:
             self._kill()

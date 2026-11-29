@@ -1392,7 +1392,67 @@ class TestSupervisorRepairsACollapsedPair:
             sup_obj, "_kill", lambda: pytest.fail("must not restart a healthy pair")
         )
         monkeypatch.setattr(sup, "_healthy_once", lambda port: True)
+        # Health alone is not enough any more: a wedged pair answers /health 200.
+        # Pin the probe so this test asks about the repair GATE, not the network.
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
 
+        sup_obj._repair_if_collapsed()
+
+    def test_a_hung_pair_that_still_answers_health_is_restarted(self, monkeypatch):
+        """The failure `/health` cannot see: 200, and no token ever.
+
+        Measured on this pair: rank 1 SIGSTOPped leaves rank 0 answering /health
+        at 200 through its own loop while every completion hangs 30 s and returns
+        nothing. The old gate asked only `/health`, saw 200, and left the pair
+        wedged indefinitely.
+        """
+        from mlxshard import supervisor as sup
+
+        rebuilt: list = []
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_kill", lambda: rebuilt.append("kill"))
+        monkeypatch.setattr(sup_obj, "start", lambda: rebuilt.append("start") or True)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: True)
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: True)
+
+        sup_obj._repair_if_collapsed()
+        assert rebuilt == ["kill", "start"]
+
+    def test_the_repair_probe_asserts_the_server_is_idle(self, monkeypatch):
+        """`expect_idle` is what makes a timeout mean hung rather than busy."""
+        from mlxshard import supervisor as sup
+
+        seen: dict = {}
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: True)
+
+        def probe(*_a, **kwargs):
+            seen.update(kwargs)
+            return False
+
+        monkeypatch.setattr(pair, "is_wedged", probe)
+        sup_obj._repair_if_collapsed()
+        assert seen.get("expect_idle") is True, (
+            "without expect_idle a hung pair is indistinguishable from a busy one"
+        )
+
+    def test_a_request_in_flight_means_no_probe_at_all(self, monkeypatch):
+        """Probing during a real turn would queue behind it and look hung."""
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(
+            pair, "is_wedged", lambda *a, **k: pytest.fail("must not probe mid-turn")
+        )
+        monkeypatch.setattr(sup_obj, "_kill", lambda: pytest.fail("must not restart mid-turn"))
+        with sup_obj.idle.lock:
+            sup_obj.idle.in_flight = 1
         sup_obj._repair_if_collapsed()
 
     def test_a_single_mac_pair_is_never_repaired_by_this_path(self, monkeypatch):
@@ -2105,3 +2165,110 @@ class TestTheRunningServerChoosesTheCeiling:
             lambda: ["s", "--prefill-step-size", "auto"],
         )
         assert model_ops._effective_prefill_step("nonsense") == 256
+
+
+class TestDoctorAsksTheServerToGenerate:
+    """`/health`, `/v1/models` and a live ssh child all answered while the pair
+    was unservable. A generation server is only healthy if it generates.
+
+    Measured on this pair: rank 1 SIGSTOPped gave health 200, models 200, an
+    alive ssh child, and a 30 s hang on every completion. `doctor` printed six
+    green lines and exited 0.
+    """
+
+    def test_a_hung_pair_is_a_failure(self, monkeypatch, capsys):
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: True)
+        assert cli._check_can_generate() == 1
+        out = capsys.readouterr().out
+        assert "no token in 10s" in out
+        assert "rank 1 has died or frozen" in out
+        assert "mlxshard stop && mlxshard serve" in out
+        assert "mlxshard restart" not in out
+
+    def test_a_generating_pair_passes(self, monkeypatch, capsys):
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
+        assert cli._check_can_generate() == 0
+        assert "one token in reply" in capsys.readouterr().out
+
+    def test_nothing_serving_is_not_a_fault(self, monkeypatch, capsys):
+        """A stopped model is supposed to be stopped."""
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: False)
+        monkeypatch.setattr(
+            pair, "is_wedged", lambda *a, **k: pytest.fail("must not probe a stopped model")
+        )
+        assert cli._check_can_generate() == 0
+        assert "skipped" in capsys.readouterr().out
+
+    def test_a_busy_pair_is_not_called_hung(self, monkeypatch, capsys):
+        """`None` is the ambiguous answer and must not fail a live turn."""
+        from mlxshard import cli
+
+        monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: None)
+        assert cli._check_can_generate() == 0
+        assert "busy" in capsys.readouterr().out
+
+    def test_doctor_asks_it_only_when_idle(self, monkeypatch):
+        """`expect_idle` is the flag that turns a timeout into a verdict."""
+        from mlxshard import cli
+
+        seen: dict = {}
+
+        def probe(*_a, **kwargs):
+            seen.update(kwargs)
+            return False
+
+        monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
+        monkeypatch.setattr(pair, "is_wedged", probe)
+        cli._check_can_generate()
+        assert seen.get("expect_idle") is True
+
+
+class _R:
+    """Stand-in for api.Reply: only the two fields `is_wedged` reads."""
+
+    def __init__(self, *, completed: bool, error: str) -> None:
+        self.completed = completed
+        self.error = error
+
+
+class TestIsWedgedTellsHungFromBusy:
+    """The distinction only the caller can make.
+
+    A one-token probe that times out means "wedged" if nothing else could be
+    using the server, and "busy" if something could. Without the caller's
+    knowledge, a permanently frozen rank 1 answers `None` forever - which is
+    indistinguishable from a healthy busy pair, so nothing ever repairs it.
+    """
+
+    def _reply(self, monkeypatch, *, completed, error):
+        from mlxshard import pair as p
+
+        monkeypatch.setattr(p.api, "healthy", lambda *a, **k: True)
+        monkeypatch.setattr(p.api, "chat", lambda *a, **k: _R(completed=completed, error=error))
+        return p
+
+    def test_a_timeout_with_nothing_in_flight_is_hung(self, monkeypatch):
+        p = self._reply(monkeypatch, completed=False, error="TimeoutError: timed out")
+        assert p.is_wedged(expect_idle=True) is True
+
+    def test_the_same_timeout_is_merely_busy_when_work_may_be_running(self, monkeypatch):
+        p = self._reply(monkeypatch, completed=False, error="TimeoutError: timed out")
+        assert p.is_wedged(expect_idle=False) is None
+
+    def test_an_http_refusal_is_a_verdict_either_way(self, monkeypatch):
+        p = self._reply(monkeypatch, completed=False, error="HTTP 404: generation thread died")
+        assert p.is_wedged(expect_idle=True) is True
+        assert p.is_wedged(expect_idle=False) is True
+
+    def test_a_completed_reply_is_never_a_verdict(self, monkeypatch):
+        p = self._reply(monkeypatch, completed=True, error="")
+        assert p.is_wedged(expect_idle=True) is False
