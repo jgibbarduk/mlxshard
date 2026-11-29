@@ -30,6 +30,15 @@ That paragraph is why this plan needs more than "it is faster". What changed:
    does not have this package installed" was true; the agent is a stdlib-only
    module deployed by the same `sync` that already mirrors model directories,
    so it needs no `mlx-lm` and no packaging beyond copying `agent.py`.
+   **Correction (MLXS-20):** that last clause is now false for one path. The
+   agent module itself is still stdlib-only, but `sync --action token` sends a
+   program to the peer that does `from mlxshard import config, launchd, store`
+   — it resolves the peer's own `AGENT_TOKEN_FILE` and reuses the peer's own
+   `token_state` and atomic writer rather than re-implementing either. So the
+   peer needs the PACKAGE importable (the `.venv` install, or the repo's
+   `src/` on `PYTHONPATH`), not just `agent.py`. That is already true of any
+   pair running `mlxshard` on both Macs; a peer with only a copied `agent.py`
+   would answer reads and fail the token sync with a clear ImportError.
 4. **The remaining objection is honoured, not dodged.** The record's real point
    was that the *interface* was never the problem — supervision was. The agent
    therefore answers read-only questions and does **not** take over launching,

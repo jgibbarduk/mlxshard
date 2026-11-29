@@ -389,7 +389,7 @@ def _peer_host(shell: Shell) -> str:
     """
     from . import config
 
-    return config.AGENT_URL or shell.cluster.peer.rsplit("@", 1)[-1].strip()
+    return config.peer_agent_host(shell.cluster.peer)
 
 
 def _local_token() -> bytes | None:
@@ -497,6 +497,13 @@ def mirror_token(shell: Shell, *, dry_run: bool = False) -> int:
         log(f"token: the peer did not accept the new token — {health.error()}")
         return 1
     print(f"token mirrored to the peer ({host}) and its agent accepted it")
+    # Said HERE because this is the moment it becomes true. It is the one place
+    # in the tool that can assert it without guessing: before this command the
+    # peer holds no copy, after it the pair shares one credential.
+    print(
+        "the pair now shares one credential: a compromise of either Mac reaches "
+        "both control planes (per-host tokens are deferred)"
+    )
     return 0
 
 
@@ -569,10 +576,22 @@ def cmd_sync(
 
     present = peer_models(shell)
     if not present:
+        # The commonest cause is LOCAL, and saying otherwise sends an operator to
+        # the wrong machine: `Shell.probe` returns None before it ever dials when
+        # THIS Mac has no token file, so "the peer's agent is not installed" is a
+        # guess about a machine that was never contacted — and `sync token` then
+        # fails on the same missing local file.
+        from . import agentclient as _ac
+
+        if not _ac.installed():
+            log(
+                "this Mac has no agent token, so the read path never asked "
+                "the peer; fix: mlxshard agent install"
+            )
+            return 1
         log(
-            f"peer {CLUSTER_DEFAULT.peer} did not answer — the read path asks "
-            f"its node agent, which is not installed on the peer, or its token "
-            f"differs; fix: mlxshard sync --action token"
+            f"peer {CLUSTER_DEFAULT.peer} did not answer — its node agent is not "
+            f"installed, or its token differs; fix: mlxshard sync --action token"
         )
         return 1
 

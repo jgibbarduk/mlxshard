@@ -678,7 +678,7 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
 
         ceiling = (
             SHARD_PREFILL_CEILING_SMALL_STEP
-            if int(PREFILL_STEP_SIZE) <= 128
+            if _effective_prefill_step(PREFILL_STEP_SIZE) <= 128
             else SHARD_PREFILL_CEILING
         )
         budget = min(budget, ceiling)
@@ -690,6 +690,38 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
         # contended machine can still hold.
         budget = min(budget, CONTEXT_TARGET_TOKENS // 2)
     return max(1024, budget)
+
+
+def _effective_prefill_step(configured: str) -> int:
+    """The prefill step the model server is ACTUALLY running with.
+
+    The ceiling is a function of this number, and the configured value is not it:
+    `MLX_PREFILL_STEP` is read at import, so a server started before the export
+    (or by a different shell) runs at 256 while every later `context_budget` call
+    in this process believes 128. That direction is the dangerous one — it
+    advertises the 40k step-128 ceiling for a server whose measured wall is 32k,
+    which is exactly the "omp planned a turn the server refused" failure.
+
+    So ask the running server first and fall back to the configured value when
+    nothing is up (a gate or a registration before `serve` has no server to ask).
+    Indirected through a function so a test can pin it without a Mac.
+    """
+    try:
+        from .cli import _server_argv
+    except ImportError:  # pragma: no cover - only if cli grows a cycle
+        return int(configured)
+    argv = _server_argv()
+    if "--prefill-step-size" in argv:
+        at = argv.index("--prefill-step-size") + 1
+        if at < len(argv):
+            try:
+                return int(argv[at])
+            except ValueError:
+                pass
+    try:
+        return int(configured)
+    except ValueError:
+        return 256
 
 
 def _swap_pressure() -> float:

@@ -17,7 +17,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import agentclient
+from . import agentclient, config
 from .config import Cluster, CLUSTER_DEFAULT, RANK1_LOG, SERVER_PATTERN
 
 #: Where rank 1's output goes. `LOG_DIR` is created on write; the path itself is
@@ -338,7 +338,7 @@ class Shell:
             return None
         if not agentclient.installed():
             return None
-        host = cluster.peer.rsplit("@", 1)[-1].strip()
+        host = config.peer_agent_host(cluster.peer)
         problem = agentclient.target_problem(host)
         if problem:
             log(f"agent: {problem}")

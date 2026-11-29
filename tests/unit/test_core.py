@@ -1740,8 +1740,12 @@ class TestAShardedWindowCannotExceedWhatThePairProved:
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(ws_gib * 2**30))
         monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(weights_gib * 2**30))
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: swap)
-        # Pinned: the ambient MLX_PREFILL_STEP must not choose this test's answer.
+        # Pinned: the ambient MLX_PREFILL_STEP must not choose this test's answer,
+        # and neither may the running server. `context_budget` asks the live argv
+        # first (a server started before the export runs at a stale step), so an
+        # unpinned argv made this test pass or fail on the developer's machine.
         monkeypatch.setattr(model_ops.pair, "PREFILL_STEP_SIZE", "256")
+        monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
         return model_ops.context_budget("m", mode=mode)
 
     def test_a_sharded_window_is_capped_at_the_proven_figure(self, monkeypatch):
@@ -1869,6 +1873,9 @@ class TestALowerPrefillStepBuysALargerWindow:
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * 2**30))
         monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(9.68 * 2**30))
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.0)
+        # The running server also chooses the ceiling, so pin it: otherwise this
+        # test answers from whatever is serving on the developer's Mac.
+        monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: int(step))
         budget = model_ops.context_budget("m", mode="shard")
         monkeypatch.delenv("MLX_PREFILL_STEP", raising=False)
         importlib.reload(pair_mod)
@@ -1971,3 +1978,130 @@ class TestOneSpellingOfWhereTheCodeIs:
         assert str(agentcli._service_root()) == str(SRC_ROOT)
         env = pair._server_env(Cluster(), "single")
         assert env["PYTHONPATH"].split(":")[0] == str(SRC_ROOT)
+
+
+class TestPeerAgentHost:
+    """One spelling of "where is the peer's agent", like SRC_ROOT for the code.
+
+    Three call sites wrote `peer.rsplit("@", 1)[-1]` by hand and only ONE of them
+    consulted `MLX_AGENT_URL`. That asymmetry is the whole defect: a pair whose
+    peer name is an ssh alias (not a literal IP) depends on that variable, so
+    the read path ignored it while the token path honoured it - and the read
+    path is the one every cross-machine question takes.
+    """
+
+    def test_the_url_wins_when_set(self, monkeypatch):
+        import mlxshard.config as _c
+
+        monkeypatch.setattr(_c, "AGENT_URL", "alias.example:8422")
+        assert _c.peer_agent_host("james@10.99.0.2") == "alias.example:8422"
+
+    def test_a_user_at_host_loses_the_user(self):
+        import mlxshard.config as _c
+
+        assert _c.peer_agent_host("james@10.99.0.2") == "10.99.0.2"
+
+    def test_a_bare_literal_is_unchanged(self):
+        import mlxshard.config as _c
+
+        assert _c.peer_agent_host("10.99.0.2") == "10.99.0.2"
+
+    def test_an_empty_peer_falls_back_to_the_configured_one(self, monkeypatch):
+        import mlxshard.config as _c
+
+        monkeypatch.setattr(_c, "peer_config", lambda: "someone@10.99.0.9")
+        assert _c.peer_agent_host() == "10.99.0.9"
+
+    def test_no_peer_configured_is_an_empty_host(self, monkeypatch):
+        """Not the string "-" or an exception: callers check for falsy."""
+        import mlxshard.config as _c
+
+        monkeypatch.setattr(_c, "peer_config", lambda: "")
+        assert _c.peer_agent_host() == ""
+
+    def test_no_call_site_spells_it_by_hand(self):
+        """The guard: this derivation must be the only place the split lives."""
+        import ast
+        from pathlib import Path as _Path
+
+        src = _Path(pair.__file__).resolve().parent
+        hits = []
+        for f in sorted(src.glob("*.py")):
+            if f.name == "config.py":
+                continue
+            tree = ast.parse(f.read_text(), filename=str(f))
+            for node in ast.walk(tree):
+                # Only the `user@host` split: `.rsplit(".", 1)` on a filename
+                # and `.rsplit("/", 1)` on a repo id are unrelated, and a guard
+                # that flags them is friction, not protection.
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "rsplit"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "@"
+                ):
+                    hits.append(f"{f.name}:{node.lineno}")
+        assert not hits, "use config.peer_agent_host() so MLX_AGENT_URL is honoured: " + ", ".join(
+            hits
+        )
+
+
+@pytest.mark.live_prefill_step
+class TestTheRunningServerChoosesTheCeiling:
+    """The step that matters is the one the server runs, not the one configured.
+
+    `MLX_PREFILL_STEP` is read at import, so a process that computes a budget
+    after the export can believe 128 while the server it is registering was
+    started at 256. That direction advertises the 40k step-128 ceiling for a
+    pair whose measured wall is 32k - the exact "omp planned a turn the server
+    refused" failure this ceiling exists to prevent.
+    """
+
+    def test_the_live_argv_wins_over_the_configured_value(self, monkeypatch):
+        import mlxshard.cli as _cli
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(_cli, "_server_argv", lambda: [])
+        assert model_ops._effective_prefill_step("256") == 256
+
+    def test_a_running_server_at_128_lifts_the_ceiling(self, monkeypatch):
+        import mlxshard.cli as _cli
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(
+            _cli,
+            "_server_argv",
+            lambda: ["python", "-m", "mlx_lm.server", "--prefill-step-size", "128"],
+        )
+        assert model_ops._effective_prefill_step("256") == 128
+
+    def test_a_running_server_at_256_keeps_the_lower_ceiling(self, monkeypatch):
+        import mlxshard.cli as _cli
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(
+            _cli,
+            "_server_argv",
+            lambda: ["python", "-m", "mlx_lm.server", "--prefill-step-size", "256"],
+        )
+        assert model_ops._effective_prefill_step("128") == 256
+
+    def test_a_missing_flag_falls_back_to_the_configured_value(self, monkeypatch):
+        import mlxshard.cli as _cli
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(_cli, "_server_argv", lambda: ["python", "-m", "x"])
+        assert model_ops._effective_prefill_step("128") == 128
+
+    def test_a_non_numeric_setting_is_not_a_crash(self, monkeypatch):
+        import mlxshard.cli as _cli
+        from mlxshard import models as model_ops
+
+        monkeypatch.setattr(
+            _cli,
+            "_server_argv",
+            lambda: ["s", "--prefill-step-size", "auto"],
+        )
+        assert model_ops._effective_prefill_step("nonsense") == 256

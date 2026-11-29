@@ -125,8 +125,8 @@ class TestInstall:
         out = capsys.readouterr().out
         assert str(plist) in out
         assert "single-Mac mode" in out
-        # The settled one-token decision's consequence, said out loud.
-        assert "shared with the peer" in out
+        # No peer: nothing is shared, so no sharing warning is printed.
+        assert "sync --action token" not in out
 
     def test_a_permissive_token_refusal_is_a_failure(self, monkeypatch, capsys):
         def refuse(_r, _p):
@@ -249,13 +249,27 @@ class TestModelLifecycle:
 
 
 class TestToken:
-    def test_never_prints_the_bytes(self, token, capsys):
+    def test_never_prints_the_bytes(self, token, capsys, monkeypatch):
+        # Pinned to single-Mac: the warning text depends on whether a peer
+        # exists, and reading the developer's real config would make this test
+        # pass or fail on their machine, not on the code.
+        monkeypatch.setattr(config, "peer_config", lambda: "")
         assert agentcli.cmd_agent("token") == OK
         captured = capsys.readouterr()
         assert "test-token" not in captured.out + captured.err
         assert str(token) in captured.out
         assert "0o600" in captured.out
-        assert "shared with the peer" in captured.out
+        # Two states, two claims. `agent token` on a single Mac must not warn
+        # about a peer that does not exist; with a peer it must name the fix
+        # verb rather than assert a sharing that has not happened yet.
+        assert "sync --action token" not in captured.out
+
+    def test_a_peer_install_names_the_sync_verb(self, token, capsys, monkeypatch):
+        monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
+        assert agentcli.cmd_agent("token") == OK
+        out = capsys.readouterr().out
+        assert "mlxshard sync --action token" in out
+        assert "sync --action token" in out
 
     def test_an_empty_0600_token_is_refused_just_as_the_daemon_does(self, token, capsys):
         """The controller's reproduction: a diagnostic verb must not certify a

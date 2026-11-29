@@ -148,6 +148,23 @@ AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "net.dingous.mlxshard-agent")
 #: them become a silent empty peer. See plan row 6h.
 AGENT_URL = os.environ.get("MLX_AGENT_URL", "").strip()
 
+
+def peer_agent_host(peer: str = "") -> str:
+    """The address this Mac dials to reach the PEER's agent: the ONE spelling.
+
+    `MLX_AGENT_URL` wins when set (the ssh alias that is not a literal IP, and
+    so cannot be dialled); otherwise the peer's ssh target minus its `user@`.
+    Three call sites previously wrote `peer.rsplit("@", 1)[-1]` by hand, and only
+    one of them consulted `AGENT_URL` — so the alias a pair with a non-literal
+    peer name depends on was honoured on the token path and quietly ignored on
+    the read path, which is the failure the variable exists to prevent.
+
+    Derived rather than copied for the same reason as `SRC_ROOT`: each copy is
+    separately plausible, and they drift the day one gains a rule.
+    """
+    return AGENT_URL or (peer or peer_config()).rsplit("@", 1)[-1].strip()
+
+
 #: The one cluster config file, read by `peer_config()`. A daemon reads this
 #: rather than trusting the shell environment, because launchd does not run direnv.
 CLUSTER_CONFIG = CLUSTER / "config.json"

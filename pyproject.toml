@@ -97,6 +97,12 @@ testpaths = ["tests/unit"]
 # needed to run tests -- `uv run pytest` works from a clean checkout.
 addopts = "-ra"
 
+#: `tests/conftest.py` pins `models._effective_prefill_step` so a live server
+#: cannot decide another test's budget. A test ABOUT that function opts out.
+markers = [
+    "live_prefill_step: exercise the live-argv prefill-step reader (skips the suite pin)",
+]
+
 [tool.uv]
 # MLX is deliberately NOT a dependency. The tool launches servers from a separate
 # interpreter (resolved at runtime: MLX_PYTHON -> config -> ~/mlx-shard/.../venv312)

@@ -45,3 +45,33 @@ if SRC.is_dir():
 #: Set before mlxshard is imported, so `config.REGISTRY` is built from it.
 _REGISTRY = Path(tempfile.mkdtemp(prefix="mlxshard-tests-")) / "registry.json"
 os.environ.setdefault("MLX_REGISTRY", str(_REGISTRY))
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_live_server_in_unit_tests(request, monkeypatch):
+    """The running model server must not decide a test's answer.
+
+    `models.context_budget` asks the LIVE argv for `--prefill-step-size` (a server
+    started before the export runs at a stale step, so the live value is the
+    honest one in production). In tests it is poison: four assertions about the
+    32k-vs-40k ceiling started answering from whatever was serving on the
+    developer's Mac - green on an idle machine, red the moment a pair was up at
+    step 128, with a failure that read exactly like a code regression.
+
+    Pinned for the whole suite, not per test: the next assertion to compute a
+    budget would otherwise inherit the same machine dependence. A test that is
+    ABOUT the live value opts out with `@pytest.mark.live_prefill_step`.
+    """
+    if request.node.get_closest_marker("live_prefill_step"):
+        return
+    from mlxshard import models
+
+    def _configured(configured):
+        try:
+            return int(str(configured))
+        except ValueError:
+            return 256
+
+    monkeypatch.setattr(models, "_effective_prefill_step", _configured)

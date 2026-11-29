@@ -32,10 +32,32 @@ Action = Literal[*ACTIONS]
 #: Per-host tokens are deferred (`sync token` copies the one token); until then a
 #: compromised peer holds THIS Mac's control-plane credential. The tool must not
 #: stay silent about that — it is not something an operator can infer.
-_SHARED_TOKEN_WARNING = (
-    "the token is shared with the peer: a compromise of either Mac reaches "
-    "both control planes (per-host tokens are deferred)"
+_SHARED_TOKEN_NOTE = (
+    "the peer holds a copy of this token only after `mlxshard sync --action "
+    "token`; once it does, a compromise of either Mac reaches both control "
+    "planes (per-host tokens are deferred)"
 )
+
+
+def _token_warning() -> str:
+    """What to say about the token's reach, which depends on whether there is a peer.
+
+    Two states, because the first one is a fact about the install and the second
+    would be a fact about the PAIR — which this function cannot know:
+
+    * **No peer** -> nothing. A single-Mac install shares its token with nobody,
+      and a warning about a peer that does not exist is noise an operator learns
+      to skip.
+    * **Peer** -> the invariant, phrased so it is true both before and after
+      `sync token`. It must NOT assert "shared" (false on a fresh pair) or "not
+      shared" (false after a sync) — there is no local flag recording that, and
+      inventing one would be a second source of truth for a one-line message.
+      The consequence is therefore stated as conditional, and `sync token` states
+      it flatly at the moment it becomes true.
+    """
+    if not config.peer_config():
+        return ""
+    return _SHARED_TOKEN_NOTE
 
 
 def _service_root() -> Path:
@@ -116,7 +138,7 @@ def _install() -> int:
         return EXIT_FAIL
     print(f"installed {installed.plist}")
     print(f"token: {config.AGENT_TOKEN_FILE}")
-    print(_SHARED_TOKEN_WARNING)
+    print(_token_warning())
     peer = config.peer_config()
     print(f"peer: {peer or 'none (single-Mac mode)'}")
     return EXIT_OK
@@ -242,7 +264,7 @@ def _token() -> int:
         log(f"token: {path} (0o{mode:o}) — the daemon would refuse it: {reason}")
         return EXIT_FAIL
     print(f"token: {path} (0o{mode:o})")
-    print(_SHARED_TOKEN_WARNING)
+    print(_token_warning())
     return EXIT_OK
 
 
@@ -292,20 +314,32 @@ def agent_check() -> int:
         print("agent: loaded and answering — single-Mac mode")
         return 0
     # The LOCAL half answered. Ask the PEER directly, through `command` rather
-    # than `probe`: a 401/403 is a token problem, not an absent peer, and `probe`
+    # than `probe`: a rejected token is not an absent peer, and `probe`
     # deliberately collapses both to None for the read callers. Saying "rank 1
     # is down" when the peer merely rejects this token is the exact
     # misdiagnosis this feature exists to kill.
-    host = peer.rsplit("@", 1)[-1].strip()
+    #
+    # 401 and 403 are DIFFERENT faults and must not share a sentence: on
+    # `/health` a 401 comes only from `bearer_ok` (the token), while a 403 comes
+    # only from `_origin_ok`/`_host_ok` — `command` sends no Origin, so it is the
+    # Host allowlist. Telling an operator to sync a token cannot fix a Host
+    # rejection, and `sync token` would then fail confusingly on top of it.
+    host = config.peer_agent_host(peer)
     answer = agentclient.command("health", host=host)
-    if answer.status in (401, 403):
+    if answer.status == 401:
         # Named, but not counted as a problem: the LOCAL agent is healthy, and a
         # fresh pair has not run the token sync yet. Failing doctor here would
         # make every fresh pair look broken; `sync token` is the fix it names.
         print(
-            f"agent: loaded and answering; the peer agent answered "
-            f"{answer.status} — its token differs; fix: "
-            f"mlxshard sync --action token"
+            "agent: loaded and answering; the peer agent answered "
+            "401 — its token differs; fix: mlxshard sync --action token"
+        )
+        return 0
+    if answer.status == 403:
+        print(
+            f"agent: loaded and answering; the peer agent REFUSED this host "
+            f"({answer.error()}) — a Host/Origin check, not a token problem; "
+            f"the peer's agent needs {host!r} on its allowlist"
         )
         return 0
     if answer.unreachable:
