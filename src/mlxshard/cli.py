@@ -167,32 +167,47 @@ def _repo_kind(repo: str, revision: str, files=()) -> str:
     if video.is_video_files(files):
         return "video"
 
-    import json
+    fmt = _declared_format(repo, revision)
+    if fmt.startswith("inkling2-dspark"):
+        return "drafter"
+    if fmt.startswith("inkling2-packed"):
+        return "packed"
+    if tts.is_tts_files(files, _repo_config(repo, revision)):
+        return "tts"
+    return ""
 
+
+def _repo_json(repo: str, filename: str, revision: str) -> dict | None:
+    """One JSON file from the Hub repo, or None when it is absent or unreadable.
+
+    A missing file is the common case — most repos have no `manifest.json` — so it
+    is an ordinary answer rather than an error. `hf_hub_download` is imported here
+    rather than at module scope: it is the only Hub-touching code in this module,
+    and the import costs ~200 ms.
+    """
     from huggingface_hub import hf_hub_download
 
     try:
         manifest = json.loads(
             Path(hf_hub_download(repo, "manifest.json", revision=revision or None)).read_text()
         )
-    except Exception:  # noqa: BLE001 - no manifest is the common case
-        manifest = None
-    if isinstance(manifest, dict):
-        fmt = str(manifest.get("format") or "")
-        if fmt.startswith("inkling2-dspark"):
-            return "drafter"
-        if fmt.startswith("inkling2-packed"):
-            return "packed"
+    except Exception:  # noqa: BLE001 - a missing or malformed file is the common case
+        return None
 
-    try:
-        config = json.loads(
-            Path(hf_hub_download(repo, "config.json", revision=revision or None)).read_text()
-        )
-    except Exception:  # noqa: BLE001
-        config = None
-    if tts.is_tts_files(files, config):
-        return "tts"
-    return ""
+
+def _declared_format(repo: str, revision: str) -> str:
+    """The `format` string a packed checkpoint declares in its manifest, or "".
+
+    Both packed and drafter formats declare themselves here, which is why this one
+    file body is the only network read the kind discrimination needs.
+    """
+    manifest = _repo_json(repo, "manifest.json", revision)
+    return str(manifest.get("format") or "") if isinstance(manifest, dict) else ""
+
+
+def _repo_config(repo: str, revision: str) -> dict | None:
+    """The repo's `config.json`, for the voice-pack discriminator."""
+    return _repo_json(repo, "config.json", revision)
 
 
 def _pull_peer(plan) -> bool:
@@ -324,29 +339,19 @@ def cmd_history(db: str = "", model: str | None = None, limit: int = 40) -> int:
 
     path = Path(db) if db else BENCH_HISTORY
     rows = bench_history.summary(path, model=model)
-    if not rows:
-        rows = bench_history.query(path, model=model, limit=limit)
-        if not rows:
-            print(f"no measurements in {path} — run: task bench:matrix")
-            return EXIT_OK
-        print(
-            filled(
-                ("MODEL", "MODE", "CTX", "PREFILL", "DECODE", "WHEN"),
-                [
-                    (
-                        r["model"],
-                        r["mode"],
-                        str(r["ctx"]),
-                        f"{r['prefill_s']:.2f}s" if r["prefill_s"] else "-",
-                        f"{r['decode_tps']:.1f}" if r["decode_tps"] else "-",
-                        time.strftime("%Y-%m-%d %H:%M", time.localtime(r["measured_at"])),
-                    )
-                    for r in rows
-                ],
-            )
-        )
+    if rows:
+        _print_ratio_history(rows)
         return EXIT_OK
+    rows = bench_history.query(path, model=model, limit=limit)
+    if not rows:
+        print(f"no measurements in {path} — run: task bench:matrix")
+        return EXIT_OK
+    _print_run_history(rows)
+    return EXIT_OK
 
+
+def _print_ratio_history(rows: list[dict]) -> None:
+    """Per-model single-versus-shard ratios, one row per model."""
     print(
         filled(
             ("MODEL", "KIND", "DECODE single", "DECODE shard", "ratio", "PREFILL ratio"),
@@ -364,7 +369,26 @@ def cmd_history(db: str = "", model: str | None = None, limit: int = 40) -> int:
         )
     )
     print("\nratio > 1 favours sharding. MoE models keep ~0.7-0.8x decode.")
-    return EXIT_OK
+
+
+def _print_run_history(rows: list[dict]) -> None:
+    """Raw runs, newest first, for a model with no summary yet."""
+    print(
+        filled(
+            ("MODEL", "MODE", "CTX", "PREFILL", "DECODE", "WHEN"),
+            [
+                (
+                    r["model"],
+                    r["mode"],
+                    str(r["ctx"]),
+                    f"{r['prefill_s']:.2f}s" if r["prefill_s"] else "-",
+                    f"{r['decode_tps']:.1f}" if r["decode_tps"] else "-",
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(r["measured_at"])),
+                )
+                for r in rows
+            ],
+        )
+    )
 
 
 def _served_mode(rank1_up: bool) -> str:
@@ -393,8 +417,20 @@ def _served_mode(rank1_up: bool) -> str:
     return pair.SERVE_TENSOR if rank1_up else pair.SERVE_SINGLE
 
 
+#: Column order `ps` renders, kept here because `ps_table` takes rows positionally
+#: and `cmd_ps` builds them in a different module. One tuple, so the growth vector
+#: and the printed table cannot disagree about a widening.
+PS_COLUMNS = ("NAME", "SIZE", "CONTEXT", "SERVING", "PLAN", "STATUS")
+
+
 def cmd_ps(check: bool = False) -> int:
-    """What is actually running right now."""
+    """What is actually running right now.
+
+    Three states, and the middle one is the reason this is not a single table
+    build: nothing running, a live process that cannot serve, and a serving pair.
+    Each prints its own row, so the state is chosen once here and the row is built
+    in `_ps_row`.
+    """
     shell = Shell()
     rank0_up, rank1_up = pair.status(CLUSTER_DEFAULT, shell)
     # `rank0_up` is HTTP health, and a sharded pair reports 503 while rank 1 is
@@ -406,19 +442,9 @@ def cmd_ps(check: bool = False) -> int:
     if not rank0_up and not rank1_up and not any(alive):
         print(ps_table([]))
         return EXIT_OK
-    if not rank0_up and any(alive):
-        degraded = [
-            (
-                _served_model_name() or "(unknown)",
-                "-",
-                "-",
-                "-",
-                "-",
-                "rank 0 alive but not serving (health 503)"
-                + ("" if alive[1] else "; rank 1 is down"),
-            )
-        ]
-        print(ps_table(degraded, growth=_ps_growth(degraded)))
+    if not rank0_up:
+        row = _ps_row(rank0_up, rank1_up, alive, check=False)
+        print(ps_table([row], growth=_ps_growth([row])))
         return EXIT_OK
     name = _served_model_name()
     wedged = pair.is_wedged(CLUSTER_DEFAULT) if (rank0_up and check) else False
@@ -429,21 +455,15 @@ def cmd_ps(check: bool = False) -> int:
         if entry
         else (context_window(name) or "-")
     )
-    served = served_mode
     expected = pair.serve_plan(entry_path(entry)) if entry else ""
-    ps_rows = [
-        (
-            name,
-            human_size(_dir_bytes(model_dir(name))),
-            str(context),
-            served or "-",
-            expected or "-",
-            _ps_status(rank0_up, rank1_up, wedged),
-        )
-    ]
-    print(ps_table(ps_rows, growth=_ps_growth(ps_rows)))
-    _note_plan_mismatch(served, expected)
-    return EXIT_OK
+    return (
+        name,
+        human_size(_dir_bytes(model_dir(name))),
+        str(context),
+        served_mode or "-",
+        expected or "-",
+        _ps_status(rank0_up, rank1_up, wedged),
+    )
 
 
 def _ps_growth(rows: list[tuple[str, ...]]) -> list[int] | None:
@@ -451,8 +471,7 @@ def _ps_growth(rows: list[tuple[str, ...]]) -> list[int] | None:
     width = terminal_width()
     if not width or not rows:
         return None
-    header = ("NAME", "SIZE", "CONTEXT", "SERVING", "PLAN", "STATUS")
-    return fill_growth(column_widths([header, *rows]), width)
+    return fill_growth(column_widths([PS_COLUMNS, *rows]), width)
 
 
 def _note_plan_mismatch(served: str, expected: str) -> None:
@@ -639,33 +658,13 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND:
         return _use_one_shot(entry)
 
-    # Warn when the window is under what this agent needs, rather than refusing.
-    # Measured on this machine: omp's first request is ~31.5k tokens with its
-    # default MCP servers, ~18.1k with MCP trimmed to four, and 138 with
-    # `--no-tools`. So the window requirement is a function of the CLIENT's
-    # config, which this command cannot see and must not try to infer — GLM at
-    # 20,679 both fails (31.5k prompt) and works (18.1k prompt) depending on it.
-    #
-    # Refusing was wrong for exactly that reason: it blocked a working setup. The
-    # consequence of being over the window is severe enough to warn about, though:
-    # mlx_lm.server kills its generation thread on an over-window prompt and then
-    # answers 404 "generation thread died" until the pair restarts.
-    # Resolved before the warning, because the window depends on the mode: a
+    # The window is resolved before the warning because it depends on the mode: a
     # sharded model holds only its own stage and serves much more KV than the
     # whole-model figure. Measuring it single-Mac here warned about a 20,679
     # window on a pair that actually serves 48,000.
     path = _weights_path(entry)
     serving_mode = pair._serving_mode(path, mode)
-    servable = servable_context(entry, mode=serving_mode) or 0
-    if servable and servable < AGENT_PROMPT_FLOOR_TOKENS:
-        log(
-            f"warning: {name} serves a {servable}-token window. omp needs "
-            f"~31.5k by default and ~18.1k with its MCP servers trimmed; over the "
-            f"window the server dies and answers 404 until restarted."
-        )
-        log("  trim first: put the unused servers in mcp.json's disabledServers")
-        log("  or run with fewer tools: omp -p --no-tools --tools bash,read,write,edit,glob,grep")
-
+    _warn_if_window_short(name, entry, serving_mode)
     _report_and_clear_leaks()
     if pair.supervisor_running():
         # The supervisor already owns the client port and loads the model on
@@ -680,16 +679,50 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     if not started.ok:
         log(f"could not start: {started.detail}")
         return EXIT_FAIL
+    return _record_and_point_omp(entry, serving_mode, started=True)
 
-    # Recorded so the supervisor's idle eviction restarts THIS model. Without it
-    # the restart picked the alphabetically first verified registry entry, which
-    # after `use Qwen3...` was a different model entirely.
-    if not kinds.set_default(entry.kind, entry.name):
+
+def _warn_if_window_short(name: str, entry: ModelEntry, serving_mode: str) -> None:
+    """Warn when the served window is under what a coding agent needs.
+
+    A warning rather than a refusal. Measured on this machine: omp's first request
+    is ~31.5k tokens with its default MCP servers, ~18.1k with MCP trimmed to four,
+    and 138 with `--no-tools`. So the window requirement is a function of the
+    CLIENT's config, which this command cannot see and must not try to infer — GLM
+    at 20,679 both fails (31.5k prompt) and works (18.1k prompt) depending on it.
+
+    Refusing was wrong for exactly that reason: it blocked a working setup. The
+    consequence of being over the window is severe enough to warn about, though:
+    `mlx_lm.server` kills its generation thread on an over-window prompt and then
+    answers 404 "generation thread died" until the pair restarts.
+    """
+    servable = servable_context(entry, mode=serving_mode) or 0
+    if not servable or servable >= AGENT_PROMPT_FLOOR_TOKENS:
+        return
+    log(
+        f"warning: {name} serves a {servable}-token window. omp needs "
+        f"~31.5k by default and ~18.1k with its MCP servers trimmed; over the "
+        f"window the server dies and answers 404 until restarted."
+    )
+    log("  trim first: put the unused servers in mcp.json's disabledServers")
+    log("  or run with fewer tools: omp -p --no-tools --tools bash,read,write,edit,glob,grep")
+
+
+def _record_and_point_omp(entry: ModelEntry, serving_mode: str, *, started: bool) -> int:
+    """Record the default and point omp at it, after the model is live.
+
+    Shared by both paths that leave a model resident: a direct start and handing
+    the choice to the supervisor. The default is recorded because the supervisor's
+    idle eviction restarts THIS model; without it the restart picked the
+    alphabetically first verified registry entry, which after `use Qwen3...` was a
+    different model entirely.
+    """
+    if started and not kinds.set_default(entry.kind, entry.name):
         log("serving, but the default could not be recorded next to the registry")
     if not write_omp_entry(entry, mode=serving_mode):
         log("pair is running but omp config could not be updated")
         return EXIT_FAIL
-    print(f"serving {name} — omp provider '{PROVIDER}' now points at it")
+    print(f"serving {entry.name} — omp provider '{PROVIDER}' now points at it")
     return EXIT_OK
 
 
@@ -1246,15 +1279,8 @@ def cmd_rm(name: str) -> int:
             f"{(peer.stderr or peer.stdout or '').strip()[-200:] or f'exit {peer.returncode}'}"
         )
 
-    # A packed checkpoint's drafter lives beside it and is useless without it.
-    # `rmtree` on the model alone would leave 179 MB that `list` never shows.
-    if drafter and Path(drafter).is_dir():
-        try:
-            freed += _dir_bytes(Path(drafter))
-            shutil.rmtree(drafter)
-            print(f"deleted its drafter at {drafter}")
-        except OSError as exc:
-            log(f"could not delete the drafter at {drafter}: {exc}")
+    if drafter:
+        freed += _delete_drafter(drafter)
 
     models.pop(name, None)
     save_registry(models, removed=[name])
@@ -1262,7 +1288,7 @@ def cmd_rm(name: str) -> int:
     # just now. Without it the peer's copy is indistinguishable from one pulled
     # there directly, and nothing may delete that. Nothing to record when no peer
     # exists: a tombstone for a machine that will never be configured is noise.
-    if peer.returncode != 0 and not peer_absent:
+    if peer_failed:
         from . import sync
 
         sync.record_removed(entry.name)
