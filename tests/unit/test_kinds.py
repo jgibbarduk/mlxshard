@@ -403,6 +403,11 @@ def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
     monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(k) or Ok())
     monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
     monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+    # `cmd_use` records the default so the supervisor reloads THIS model. Unstubbed,
+    # that write lands in the developer's real `~/mlx-cluster/defaults.json` --
+    # measured: reaching this line rewrote it to Qwen3-8B and the supervisor then
+    # could not reload the GLM that had been serving.
+    monkeypatch.setattr(cli.kinds, "set_default", lambda kind, name: True)
     # This test is about the launch path, not supervisor handoff. Without the
     # patch it read the real machine: a supervisor running on the developer's Mac
     # (correctly detected since `SUPERVISOR_PATTERN` was fixed) took the handoff
