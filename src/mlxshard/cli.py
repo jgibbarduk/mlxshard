@@ -188,8 +188,8 @@ def _repo_json(repo: str, filename: str, revision: str) -> dict | None:
     from huggingface_hub import hf_hub_download
 
     try:
-        manifest = json.loads(
-            Path(hf_hub_download(repo, "manifest.json", revision=revision or None)).read_text()
+        return json.loads(
+            Path(hf_hub_download(repo, filename, revision=revision or None)).read_text()
         )
     except Exception:  # noqa: BLE001 - a missing or malformed file is the common case
         return None
@@ -446,8 +446,36 @@ def cmd_ps(check: bool = False) -> int:
         row = _ps_row(rank0_up, rank1_up, alive, check=False)
         print(ps_table([row], growth=_ps_growth([row])))
         return EXIT_OK
-    name = _served_model_name()
-    wedged = pair.is_wedged(CLUSTER_DEFAULT) if (rank0_up and check) else False
+    row = _ps_row(rank0_up, rank1_up, alive, check=check)
+    print(ps_table([row], growth=_ps_growth([row])))
+    _note_plan_mismatch(row[3] if row[3] != "-" else "", row[4] if row[4] != "-" else "")
+    return EXIT_OK
+
+
+def _ps_row(
+    rank0_up: bool, rank1_up: bool, alive: tuple[bool, bool], *, check: bool
+) -> tuple[str, str, str, str, str, str]:
+    """One NAME/SIZE/CONTEXT/SERVING/PLAN/STATUS row for the current pair state.
+
+    `rank0_up`/`rank1_up` are passed in rather than re-probed: `cmd_ps` already
+    asked, and a second `pair.status` is a whole extra ssh round trip to the peer
+    (30 s if it is asleep) for an answer already held. `alive` is
+    `(this Mac has a server, the peer has one)` from `pair.live_ranks`, and its
+    second element is what makes the degraded row say whether rank 1 is also gone.
+    `check` asks the one-token liveness probe, which costs a request and so is only
+    asked when the caller wants it and rank 0 is healthy.
+    """
+    name = _served_model_name() or "(unknown)"
+    if not rank0_up:
+        return (
+            name,
+            "-",
+            "-",
+            "-",
+            "-",
+            "rank 0 alive but not serving (health 503)" + ("" if alive[1] else "; rank 1 is down"),
+        )
+    wedged = pair.is_wedged(CLUSTER_DEFAULT) if check else False
     entry = load_registry().get(name)
     served_mode = _served_mode(rank1_up)
     context = (
@@ -1250,34 +1278,12 @@ def cmd_rm(name: str) -> int:
     drafter = packed.drafter_for(target)
     freed = 0
     try:
-        if target.is_symlink():
-            real = target.resolve()
-            # Dereference: the user asked for the bytes to go, and a dangling
-            # symlink left behind would still show in `list`.
-            freed = _dir_bytes(real)
-            shutil.rmtree(real)
-            target.unlink()
-            print(f"deleted symlinked weights at {real} ({human_size(freed)})")
-        elif target.exists():
-            freed = _dir_bytes(target)
-            shutil.rmtree(target)
-        else:
-            log(f"{target} does not exist; removing the registry entry only")
+        freed = _delete_here(target)
     except OSError as exc:
         log(f"could not delete {target}: {exc}")
         return EXIT_FAIL
 
-    peer = shell.remote(f"rm -rf {shlex.quote(str(target))}", timeout=120)
-    peer_absent = not CLUSTER_DEFAULT.peer_configured
-    if peer.returncode != 0 and not peer_absent:
-        # Reported, not swallowed. This used to be fire-and-forget, so a peer
-        # that was asleep or out of reach left its copy in place while `rm`
-        # printed "deleted" -- and `sync status` then said nothing was missing,
-        # because the peer's copy has no counterpart here to compare against.
-        log(
-            f"deleted here, but the peer still has its copy: "
-            f"{(peer.stderr or peer.stdout or '').strip()[-200:] or f'exit {peer.returncode}'}"
-        )
+    peer_failed = _delete_on_peer(shell, target)
 
     if drafter:
         freed += _delete_drafter(drafter)
@@ -1294,6 +1300,66 @@ def cmd_rm(name: str) -> int:
         sync.record_removed(entry.name)
     print(f"deleted '{entry.name}'" + (f" ({human_size(freed)} here)" if freed else ""))
     return EXIT_OK
+
+
+def _delete_here(target: Path) -> int:
+    """Remove the weights on this Mac, returning the bytes freed.
+
+    Weights are either a real directory or a symlink into another tool's store.
+    `shutil.rmtree` raises on a symlink, which the old code swallowed as
+    FileNotFoundError -- so `mlx rm` reported success while freeing nothing. Both
+    layouts are handled explicitly, and a symlink is dereferenced because the user
+    asked for the bytes to go and a dangling link would still show in `list`.
+    """
+    if target.is_symlink():
+        real = target.resolve()
+        freed = _dir_bytes(real)
+        shutil.rmtree(real)
+        target.unlink()
+        print(f"deleted symlinked weights at {real} ({human_size(freed)})")
+        return freed
+    if target.exists():
+        freed = _dir_bytes(target)
+        shutil.rmtree(target)
+        return freed
+    log(f"{target} does not exist; removing the registry entry only")
+    return 0
+
+
+def _delete_on_peer(shell: Shell, target: Path) -> bool:
+    """Remove the peer's copy, returning True when it is still there.
+
+    The failure is reported rather than swallowed. This used to be
+    fire-and-forget, so a peer that was asleep or out of reach left its copy in
+    place while `rm` printed "deleted" -- and `sync status` then said nothing was
+    missing, because the peer's copy has no counterpart here to compare against.
+    """
+    peer = shell.remote(f"rm -rf {shlex.quote(str(target))}", timeout=120)
+    if peer.returncode == 0 or not CLUSTER_DEFAULT.peer_configured:
+        return False
+    log(
+        f"deleted here, but the peer still has its copy: "
+        f"{(peer.stderr or peer.stdout or '').strip()[-200:] or f'exit {peer.returncode}'}"
+    )
+    return True
+
+
+def _delete_drafter(drafter: str) -> int:
+    """Remove a packed checkpoint's drafter, returning the bytes freed.
+
+    A drafter lives beside its model and is useless without it; `rmtree` on the
+    model alone would leave 179 MB that `list` never shows.
+    """
+    if not Path(drafter).is_dir():
+        return 0
+    try:
+        freed = _dir_bytes(Path(drafter))
+        shutil.rmtree(drafter)
+        print(f"deleted its drafter at {drafter}")
+        return freed
+    except OSError as exc:
+        log(f"could not delete the drafter at {drafter}: {exc}")
+        return 0
 
 
 # --------------------------------------------------------------------------
