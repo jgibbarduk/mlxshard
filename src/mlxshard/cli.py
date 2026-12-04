@@ -699,7 +699,7 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
         # demand from the recorded default. Starting rank 0 here binds the same
         # port and dies with "Address already in use", which reads as a 420 s
         # "pair did not generate". Hand the choice to the supervisor instead.
-        if not write_omp_entry(entry, mode=serving_mode):
+        if not write_omp_entry(entry, mode=serving_mode, context=context):
             log("omp config could not be updated")
             return EXIT_FAIL
         return _hand_to_supervisor(entry)
@@ -707,7 +707,7 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     if not started.ok:
         log(f"could not start: {started.detail}")
         return EXIT_FAIL
-    return _record_and_point_omp(entry, serving_mode, started=True)
+    return _record_and_point_omp(entry, serving_mode, started=True, context=context)
 
 
 def _warn_if_window_short(name: str, entry: ModelEntry, serving_mode: str) -> None:
@@ -736,7 +736,9 @@ def _warn_if_window_short(name: str, entry: ModelEntry, serving_mode: str) -> No
     log("  or run with fewer tools: omp -p --no-tools --tools bash,read,write,edit,glob,grep")
 
 
-def _record_and_point_omp(entry: ModelEntry, serving_mode: str, *, started: bool) -> int:
+def _record_and_point_omp(
+    entry: ModelEntry, serving_mode: str, *, started: bool, context: int | None = None
+) -> int:
     """Record the default and point omp at it, after the model is live.
 
     Shared by both paths that leave a model resident: a direct start and handing
@@ -747,7 +749,7 @@ def _record_and_point_omp(entry: ModelEntry, serving_mode: str, *, started: bool
     """
     if started and not kinds.set_default(entry.kind, entry.name):
         log("serving, but the default could not be recorded next to the registry")
-    if not write_omp_entry(entry, mode=serving_mode):
+    if not write_omp_entry(entry, mode=serving_mode, context=context):
         log("pair is running but omp config could not be updated")
         return EXIT_FAIL
     print(f"serving {entry.name} — omp provider '{PROVIDER}' now points at it")

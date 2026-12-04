@@ -13,7 +13,7 @@ from .registry import ModelEntry, context_window
 from .shell import log
 
 
-def write_omp_entry(entry: ModelEntry, *, mode: str = "") -> bool:
+def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> bool:
     """Point omp's provider at the running pair.
 
     The id is always `default_model`: mlx_lm.server treats any other string as a
@@ -27,14 +27,24 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "") -> bool:
     measured: `use` put 20,679 into omp's config for GLM while `ps` reported the
     48,000 the sharded pair actually serves, so omp planned turns the server
     would refuse.
+
+    `context` is an explicit window from `--context`, and it WINS over the derived
+    one. That flag was documented as "expected prompt tokens" but only ever
+    reached `pair.start`; every write of this entry recomputed from swap instead,
+    so a user who asked for 40000 silently got 24000 back. Measured 2026-12-04:
+    swap sat at 0.91-0.97 for hours because macOS does not shrink its swap file,
+    which pinned the derived window at `CONTEXT_TARGET_TOKENS // 2` and made the
+    flag inert. An explicit request is the user overriding that policy; it is not
+    this function's place to discard it.
     """
+    window = context if context else omp_context_window(entry, mode=mode)
     block = (
         f"    {PROVIDER}:\n"
         f"        baseUrl: http://127.0.0.1:{CLUSTER_DEFAULT.api_port}/v1\n"
         f"        api: openai-completions\n"
         f"        auth: none\n"
         f"        models:\n"
-        f"            - contextWindow: {omp_context_window(entry, mode=mode)}\n"
+        f"            - contextWindow: {window}\n"
         f"              id: default_model\n"
         f"              name: {entry.name}{_mode_label(_model_path(entry), mode=mode)}\n"
         f"              maxTokens: 8192\n"
