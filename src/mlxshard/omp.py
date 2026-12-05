@@ -64,6 +64,52 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = 
     return True
 
 
+def advertised_window(name: str) -> int:
+    """The contextWindow omp is currently told this model has, or 0 when unset.
+
+    Read from the entry rather than recomputed, so `mlxshard ps`, `list` and `show`
+    report the number the client is actually planning against. Returns 0 when the
+    entry is absent, names a different model, or carries no window, and the caller
+    then falls back to deriving one.
+    """
+    try:
+        text = OMP_MODELS.read_text(encoding="utf-8")
+    except OSError:
+        return 0
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == f"{PROVIDER}:":
+            start = index
+            break
+    if start is None:
+        return 0
+    window = 0
+    names_this = False
+    # Scope to ONE provider: another provider's block is indented too, so a bare
+    # indentation check runs straight through it. Measured 2026-12-04: `mlx-shard`
+    # is not last in models.yml, so the loop kept reading the ollama block and
+    # returned 131072 -- some other provider's last window.
+    base_indent = len(lines[start]) - len(lines[start].lstrip())
+    for line in lines[start + 1 :]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent <= base_indent:
+            break
+        key = stripped.removeprefix("- ").strip()
+        if key.startswith("contextWindow:"):
+            try:
+                window = int(key.split(":", 1)[1].strip())
+            except ValueError:
+                return 0
+        elif key.startswith("name:"):
+            # `name: GLM-... (2 Macs, sharded)` -> the registry name.
+            names_this = key[len("name:") :].strip().split(" (")[0].strip() == name
+    return window if names_this else 0
+
+
 def _replace_provider_block(text: str, block: str) -> tuple[str, bool]:
     """Swap the provider's YAML block, keeping every other provider intact."""
     lines = text.splitlines(keepends=True)

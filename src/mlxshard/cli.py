@@ -575,7 +575,7 @@ def _registered_name_for(served_path: Path) -> str:
 
 
 def servable_context(entry: ModelEntry, *, mode: str = "") -> int:
-    """The prompt window this machine can actually serve for `entry`.
+    """The prompt window this machine advertises for `entry`.
 
     One answer, shared with omp: `mlxshard ps` previously printed the config's
     trained window (262,144) while `mlxshard use` told omp the servable one (48,000),
@@ -585,7 +585,18 @@ def servable_context(entry: ModelEntry, *, mode: str = "") -> int:
     of the weights on this Mac, so its KV headroom is much larger than the
     whole-model figure. Passing the plan's mode is what stops `list` from
     claiming the biggest model has the smallest window.
+
+    The value written to omp's provider entry wins when it exists. Recomputing
+    here is how the two drifted apart again: `use --context 40000` writes 40000,
+    but this function derived 24000 from live swap, so `ps` printed 24000 for a
+    pair omp had been told to plan 40000 turns against. An explicit window is a
+    recorded decision, not something to re-derive behind the user's back.
     """
+    from .omp import advertised_window
+
+    advertised = advertised_window(entry.name)
+    if advertised:
+        return advertised
     return omp_context_window(entry, mode=mode)
 
 
