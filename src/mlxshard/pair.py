@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -1351,6 +1352,10 @@ class Leak:
     where: str  # "this Mac" or "peer"
     #: Seconds the process has been alive, when it could be measured.
     age: float = 0.0
+    #: Absolute start stamp (`ps -o lstart=`), when it could be measured. `age`
+    #: is relative and cannot tell a reused pid from the original process; this
+    #: can, which is what makes compare-and-kill safe (see `kill_leaks`).
+    lstart: str = ""
     detail: str = ""
 
 
@@ -1407,13 +1412,16 @@ def _supervisor_children() -> set[int]:
     return owned
 
 
-def _local_server_pids() -> list[tuple[int, float]]:
-    """PIDs and ages of local model-serving processes.
+def _local_server_pids() -> list[tuple[int, float, str]]:
+    """PIDs, ages and start stamps of local model-serving processes.
 
     `pgrep -f` matches any command line containing the pattern, and the peer
     launcher's `ssh ... export PATH=... mlx_lm.server` matches it while being an
     ssh client rather than a server. Measured here 2026-11-29: the list held two
     ssh processes beside the real server. Only python processes count.
+
+    The start stamp is captured because `age` is relative: only an absolute stamp
+    can prove, at kill time, that a pid still names the process it named here.
     """
     out = subprocess.run(
         ["pgrep", "-f", SERVER_PATTERN],
@@ -1421,7 +1429,7 @@ def _local_server_pids() -> list[tuple[int, float]]:
         text=True,
         check=False,
     ).stdout
-    pids: list[tuple[int, float]] = []
+    pids: list[tuple[int, float, str]] = []
     for token in out.split():
         pid = int(token)
         comm = subprocess.run(
@@ -1438,7 +1446,7 @@ def _local_server_pids() -> list[tuple[int, float]]:
             text=True,
             check=False,
         ).stdout.strip()
-        pids.append((pid, _parse_etime(age)))
+        pids.append((pid, _parse_etime(age), _process_lstart(pid)))
     return pids
 
 
@@ -1459,6 +1467,22 @@ def _parse_etime(text: str) -> float:
     else:
         return 0.0
     return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _process_lstart(pid: int) -> str:
+    """`ps -o lstart=` for `pid`: the absolute start stamp, or "" if unreadable.
+
+    `age` is relative, so it cannot tell the original process from an unrelated
+    one that inherited its pid. This stamp can, which is what makes
+    `kill_leaks`' compare-and-kill safe: a changed (or unreadable) stamp means
+    "not the process we found" and no signal is sent.
+    """
+    return subprocess.run(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
 
 
 def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None) -> list[Leak]:
@@ -1495,19 +1519,31 @@ def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None
         if not api.healthy(cluster):
             return leaks
         own = _supervisor_children()
-        for pid, age in _local_server_pids():
+        for pid, age, lstart in _local_server_pids():
             if pid in own:
                 continue
             leaks.append(
-                Leak(pid=pid, where="this Mac", age=age, detail="orphaned beside a live supervisor")
+                Leak(
+                    pid=pid,
+                    where="this Mac",
+                    age=age,
+                    lstart=lstart,
+                    detail="orphaned beside a live supervisor",
+                )
             )
         return leaks
 
     serving = api.healthy(cluster)
     if not serving:
-        for pid, age in _local_server_pids():
+        for pid, age, lstart in _local_server_pids():
             leaks.append(
-                Leak(pid=pid, where="this Mac", age=age, detail="not answering on its API")
+                Leak(
+                    pid=pid,
+                    where="this Mac",
+                    age=age,
+                    lstart=lstart,
+                    detail="not answering on its API",
+                )
             )
         if shell.peer_running():
             leaks.append(Leak(pid=0, where="peer", detail="peer worker still running"))
@@ -1525,14 +1561,64 @@ def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None
     return leaks
 
 
+def _kill_leaked_process(pid: int, lstart: str, *, grace: float = 5.0) -> None:
+    """SIGTERM then SIGKILL the process group of one leaked pid, if identity holds.
+
+    Compare-and-kill: `lstart` was captured when the leak was identified. A
+    different, or now unreadable, start stamp means the pid has been reused by an
+    unrelated process, so nothing is signalled.
+
+    The ladder is SIGTERM, wait `grace`, then SIGKILL, matching `_stop_process` in
+    supervisor.py and systemd's KillSignal/FinalKillSignal pair. A leaked server
+    gets the chance to release the ring port and flush its log before it is
+    hard-killed; only a server that ignores the term escalates. Measured
+    behaviour of `mlx_lm.server` is to exit on SIGTERM in well under a second.
+
+    The GROUP is signalled, not just the pid, because a leaked `server_shim` can
+    hold the real server as a child; killing the parent alone would leave the
+    child holding the ring port. A server that lost its own session would share
+    the supervisor's group, though, and signalling that group is suicide, so that
+    case signals the one pid instead.
+    """
+    if not lstart or _process_lstart(pid) != lstart:
+        return
+    try:
+        pgid = os.getpgid(pid)
+        own_group = pgid == os.getpgrp()
+
+        def send(sig: int) -> None:
+            if own_group:
+                os.kill(pid, sig)
+            else:
+                os.killpg(pgid, sig)
+
+        send(signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            time.sleep(0.1)
+            if _process_lstart(pid) != lstart:
+                return  # gone, or replaced; either way the leak is not there
+        send(signal.SIGKILL)
+    except ProcessLookupError:
+        # Gone between the start-time check and the signal: the outcome the
+        # caller wanted, so it is not an error.
+        return
+
+
 def kill_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None) -> list[Leak]:
-    """Kill every leaked server, returning what was found. Idempotent."""
+    """Kill the leaked servers `find_leaks` found, returning what was found.
+
+    Exactly the LOCAL pids, by number, never a blanket `pkill -f`: the pattern
+    also matches a live, healthy server, and an unrelated process whose command
+    line merely contains it. A peer leak (`pid=0`) and a ring-port leak
+    (`pid=0`) are reported in the return value and never auto-killed — the peer
+    is a different machine the owner did not cede to this command.
+    """
     shell = shell or Shell(cluster)
     leaks = find_leaks(cluster, shell=shell)
-    if not leaks:
-        return []
-    shell.local(["pkill", "-9", "-f", SERVER_PATTERN])
-    shell.peer_kill()
+    for leak in leaks:
+        if leak.pid > 0:
+            _kill_leaked_process(leak.pid, leak.lstart)
     return leaks
 
 

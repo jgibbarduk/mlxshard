@@ -202,6 +202,10 @@ class Service:
     #: `None` omits the key (the supervisor's plist predates it and stays
     #: byte-identical); the agent states launchd's default of 10 explicitly.
     throttle_interval: int | None = None
+    #: Seconds launchd waits after SIGTERM before SIGKILL. `None` omits the key.
+    #: Stated for the supervisor because its teardown can legitimately exceed
+    #: launchd's 20 s default, and a SIGKILL mid-cleanup orphans the model.
+    exit_timeout: int | None = None
 
     def __hash__(self) -> int:
         """Hash by label: `env` is a dict, which `frozen=True` alone cannot hash.
@@ -229,11 +233,15 @@ def render(service: Service) -> bytes:
     }
     if service.throttle_interval is not None:
         payload["ThrottleInterval"] = service.throttle_interval
+    if service.exit_timeout is not None:
+        payload["ExitTimeOut"] = service.exit_timeout
     return plistlib.dumps(payload)
 
 
 def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECONDS) -> Service:
     """The supervisor's service: start at login, do not crash-loop a model load."""
+    from .supervisor import EXIT_TIMEOUT
+
     return Service(
         label=LABEL,
         plist=_launch_agents() / f"{LABEL}.plist",
@@ -242,6 +250,7 @@ def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECOND
         program=[str(python), "-m", "mlxshard.supervisor", "--idle", str(idle_seconds)],
         working_dir=repo,
         env={"PYTHONPATH": str(repo)},
+        exit_timeout=EXIT_TIMEOUT,
     )
 
 

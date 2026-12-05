@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import signal
 import socket
 import subprocess
 import sys
@@ -35,7 +37,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import control
 from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
@@ -59,6 +61,12 @@ STARTUP_TIMEOUT = 300.0
 #:        (30) + `time.sleep(1)` + `terminate/wait(20)` + possible `kill/wait(10)`.
 START_BUDGET = 2 * STARTUP_TIMEOUT + 60.0
 STOP_BUDGET = 120.0 + 30.0 + 1.0 + 20.0 + 10.0
+
+#: What launchd's `ExitTimeOut` must be for this job. Derived from `STOP_BUDGET`
+#: plus a minute of margin, because launchd SIGKILLs the job when it expires: the
+#: default 20 s cuts off a teardown that can legitimately take 181 s, and killing
+#: the supervisor mid-cleanup is what orphaned the model in the first place.
+EXIT_TIMEOUT = int(STOP_BUDGET) + 60
 
 #: How long one liveness probe may take before the pair is called hung.
 #:
@@ -105,6 +113,75 @@ class Idle:
                 # every five minutes instead of never.
                 return False
             return (now or time.monotonic()) - self.last_activity >= self.seconds
+
+
+def _signal_model(process: subprocess.Popen, sig: int, *, pgid: int | None = None) -> None:
+    """Send one signal to the model's process GROUP, falling back to the child.
+
+    `Shell.spawn` starts the model with `start_new_session=True`, so it leads its
+    own group and `Popen.terminate()` reaches only the direct child: a
+    `server_shim` wrapping the real server would leave the server alive. A
+    process already gone, or one this user may not signal, degrades to the
+    `Popen` verb rather than raising. This deliberately never touches the ssh
+    child holding rank 1 — that lives in the SUPERVISOR's group on purpose (see
+    `Shell.remote_detached`) and is removed by `pair.stop`'s shard path.
+
+    A test double without a `pid` uses the `Popen` verb, which is the whole of
+    what a double can model.
+    """
+    # `pgid` is passed in by `_stop_process` when it captured one before the
+    # first signal, so the SIGKILL escalation still reaches a grandchild whose
+    # leader has already been reaped (`getpgid` on a reaped pid raises).
+    if pgid is None:
+        pid = getattr(process, "pid", None)
+        if pid is not None:
+            try:
+                pgid = os.getpgid(pid)
+            except (ProcessLookupError, PermissionError):
+                pgid = None
+    if pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    if sig == signal.SIGTERM:
+        process.terminate()
+    else:
+        process.kill()
+
+
+def _stop_process(process: subprocess.Popen) -> None:
+    """SIGTERM the model's group, wait a bounded time, then SIGKILL it.
+
+    Never raises. This runs from `stop()`, which is the last thing
+    `serve_forever`'s `finally` does, so an exception here would replace the
+    process exit status during shutdown and turn a clean stop into a crash. A
+    model wedged in an uninterruptible state is exactly when a second
+    `TimeoutExpired` would escape, which is exactly when shutdown matters.
+
+    The group id is captured BEFORE the first signal: once the direct child is
+    reaped, `os.getpgid` raises `ProcessLookupError` and the SIGKILL escalation
+    could no longer reach a surviving grandchild.
+    """
+    pid = getattr(process, "pid", None)
+    pgid = None
+    if pid is not None:
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, PermissionError):
+            pgid = None
+    _signal_model(process, signal.SIGTERM, pgid=pgid)
+    try:
+        process.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        _signal_model(process, signal.SIGKILL, pgid=pgid)
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            # The model will not die. Say so and let the caller continue: a
+            # supervisor that cannot unload is bad, one that cannot exit is worse.
+            return
 
 
 class Supervisor:
@@ -220,12 +297,7 @@ class Supervisor:
                 pass
         if process is None:
             return
-        process.terminate()
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=10)
+        _stop_process(process)
 
     def evict(self) -> None:
         """Unload the model. Safe to call when nothing is running."""
@@ -259,6 +331,31 @@ class Supervisor:
                 continue
             self._repair_if_collapsed()
 
+    def _probe_cluster(self) -> Cluster:
+        """The cluster the liveness probe must dial: the worker, not this proxy.
+
+        `self.cluster.api_base` is this supervisor's own listener. A probe there
+        is served by `handle_connection`, which wraps it in `idle.begin()` /
+        `idle.end()`, so every 5 s tick re-armed the 300 s idle clock and a
+        sharded model was never evicted. `api_port` is the one field `api_base`
+        derives from, so re-targeting it needs no second HTTP helper and no
+        signature change.
+        """
+        return replace(self.cluster, api_port=self.upstream)
+
+    def _pair_usable(self) -> bool:
+        """One liveness check against the upstream: healthy AND producing a token.
+
+        The probe-and-decide seam of the repair, extracted so `_repair_if_collapsed`
+        keeps its budget. It never touches `idle`, which is what makes a probe
+        unable to keep the model alive.
+        """
+        from .pair import is_wedged
+
+        return _healthy_once(self.upstream) and not is_wedged(
+            self._probe_cluster(), probe_timeout=REPAIR_PROBE_TIMEOUT, expect_idle=True
+        )
+
     def _repair_if_collapsed(self) -> None:
         """Restart a live-but-unusable sharded pair. Never raises.
 
@@ -273,28 +370,34 @@ class Supervisor:
           old check asked only `/health`, saw 200, and left the pair wedged
           until something else happened to restart it.
 
-        The liveness probe is a one-token completion, which is the only honest
-        question to ask a generation server. `expect_idle` is what makes it
-        conclusive: `in_flight` is already checked below, so a probe that times
-        out with no request in flight is hung, not queued.
+        The liveness probe is a one-token completion against `self.upstream`,
+        which is the only honest question to ask a generation server.
+        `expect_idle` is what makes it conclusive: `in_flight` is already
+        checked below, so a probe that times out with no request in flight is
+        hung, not queued.
+
+        The lock is released across the probe (up to 10 s) so arriving client
+        requests are not stalled behind it, then re-taken for the decision and
+        held across the `in_flight` re-read AND the kill. A request that started
+        during the probe is seen by the re-read and spared; one that starts
+        afterwards blocks on `begin()` until the kill finishes, then replays
+        through `start()` on the existing `handle_connection` contract.
         """
         if not self.running() or self._mode != "shard":
             return
-        # A request may be in flight and a probe would queue behind it. The idle
-        # bookkeeping already knows, so ask it once, here, and pass the answer
-        # down rather than probing and guessing.
         with self.idle.lock:
-            busy = bool(self.idle.in_flight)
-        if busy:
+            if self.idle.in_flight:
+                return
+        if self._pair_usable():
             return
-        from .pair import is_wedged
-
-        if _healthy_once(self.upstream) and not is_wedged(
-            self.cluster, probe_timeout=REPAIR_PROBE_TIMEOUT, expect_idle=True
-        ):
-            return
+        with self.idle.lock:
+            if self.idle.in_flight:
+                return
+            try:
+                self._kill()
+            except Exception:  # noqa: BLE001 - a repair must not kill the supervisor
+                pass
         try:
-            self._kill()
             self.start()
             self._repairs += 1
         except Exception:  # noqa: BLE001 - a repair must not kill the supervisor
@@ -602,6 +705,30 @@ def _write_response(
         pass
 
 
+def _install_sigterm(supervisor: Supervisor) -> object | None:
+    """Catch SIGTERM so launchd's stop runs the cleanup, not an abrupt exit.
+
+    The handler does the minimum a signal handler may: set the event. That is
+    enough here because the accept loop wakes every second (`settimeout(1.0)`),
+    sees `_stopping`, and falls through to its `finally: supervisor.stop()`,
+    which tears the model down. Python's default SIGTERM action exits without
+    running `finally`, and `Shell.spawn`'s `start_new_session=True` puts the
+    model outside launchd's process-group sweep, so the model was orphaned.
+
+    Returns the handler it replaced, or None when nothing was installed: a
+    `signal.signal` call is only legal on the main thread, and tests run
+    `serve_forever` on a worker thread, where installing is neither possible nor
+    needed (the caller sets `_stopping` itself).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return None
+
+    def _on_sigterm(_signum, _frame) -> None:
+        supervisor._stopping.set()
+
+    return signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def serve_forever(
     supervisor: Supervisor,
     *,
@@ -631,6 +758,7 @@ def serve_forever(
 
     if idle_seconds is not None:
         supervisor.idle.seconds = idle_seconds
+    previous_sigterm = _install_sigterm(supervisor)
     threading.Thread(target=supervisor.idle_loop, daemon=True).start()
     shown = "[::1]" if ":" in host else host
     print(
@@ -659,6 +787,8 @@ def serve_forever(
     finally:
         listener.close()
         supervisor.stop()
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
     return 0
 
 

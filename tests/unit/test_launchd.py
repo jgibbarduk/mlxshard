@@ -52,6 +52,8 @@ _GOLDEN_SUPERVISOR = """<?xml version="1.0" encoding="UTF-8"?>
 \t\t<key>PYTHONPATH</key>
 \t\t<string>{repo}</string>
 \t</dict>
+\t<key>ExitTimeOut</key>
+\t<integer>{exit_timeout}</integer>
 \t<key>KeepAlive</key>
 \t<false/>
 \t<key>Label</key>
@@ -98,12 +100,33 @@ def no_launchctl(monkeypatch):
 
 class TestSupervisorBytesUnchanged:
     def test_rendered_supervisor_is_byte_identical(self):
+        from mlxshard import supervisor as sup
+
         rendered = launchd.render(launchd.supervisor(Path("/repo"), Path("/python"), 300)).decode()
-        expected = _GOLDEN_SUPERVISOR.format(repo="/repo", python="/python", log=launchd.LOG)
+        expected = _GOLDEN_SUPERVISOR.format(
+            repo="/repo", python="/python", log=launchd.LOG, exit_timeout=sup.EXIT_TIMEOUT
+        )
         assert rendered == expected
 
     def test_supervisor_policy_is_still_keepalive_false(self):
         assert launchd.supervisor(Path("/repo"), Path("/python")).keep_alive is False
+
+    def test_exit_time_out_outlasts_the_longest_cleanup(self):
+        """launchd SIGKILLs at ExitTimeOut (default 20 s); STOP_BUDGET is 181 s.
+
+        A SIGKILL mid-teardown is exactly what orphaned the model, so the job
+        must be allowed to finish: the plist value is STRICTLY greater than the
+        worst-case stop, not equal to it.
+        """
+        from mlxshard import supervisor as sup
+
+        payload = plistlib.loads(launchd.render(launchd.supervisor(Path("/r"), Path("/p"))))
+        assert payload["ExitTimeOut"] > sup.STOP_BUDGET
+
+    def test_the_agent_does_not_get_an_exit_timeout(self):
+        """Only the job with a model to tear down needs the longer grace."""
+        payload = plistlib.loads(launchd.render(launchd.agent(Path("/r"), Path("/p"))))
+        assert "ExitTimeOut" not in payload
 
     def test_supervisor_omits_throttle_interval(self):
         """The key was never in the supervisor plist; adding it would move bytes."""

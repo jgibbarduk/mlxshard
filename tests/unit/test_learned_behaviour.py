@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import signal
 import sys
 import time
 from pathlib import Path
@@ -307,18 +308,35 @@ class TestLeakGuard:
         """A long-lived server that answers its API is the intended state."""
         monkeypatch.setattr(pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(pair.api, "healthy", lambda cluster: True)
-        monkeypatch.setattr(pair, "_local_server_pids", lambda: [(123, 99999.0)])
+        monkeypatch.setattr(
+            pair, "_local_server_pids", lambda: [(123, 99999.0, "Mon Jan 1 00:00:00 2024")]
+        )
         monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
         assert pair.find_leaks(Cluster(), shell=_QuietShell()) == []
 
     def test_an_orphan_that_does_not_answer_is_a_leak(self, monkeypatch):
         monkeypatch.setattr(pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
-        monkeypatch.setattr(pair, "_local_server_pids", lambda: [(123, 30.0)])
+        monkeypatch.setattr(
+            pair, "_local_server_pids", lambda: [(123, 30.0, "Mon Jan 1 00:00:00 2024")]
+        )
         monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
         leaks = pair.find_leaks(Cluster(), shell=_QuietShell())
         assert [leak.pid for leak in leaks] == [123]
         assert leaks[0].age == 30.0
+
+    def test_find_leaks_carries_the_start_stamp_for_compare_and_kill(self, monkeypatch):
+        """`age` is relative and cannot prove a pid was not reused; the stamp can."""
+        monkeypatch.setattr(pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
+        monkeypatch.setattr(
+            pair,
+            "_local_server_pids",
+            lambda: [(123, 30.0, "Mon Jan  1 00:00:00 2024")],
+        )
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
+        leaks = pair.find_leaks(Cluster(), shell=_QuietShell())
+        assert leaks[0].lstart == "Mon Jan  1 00:00:00 2024"
 
     def test_a_held_ring_port_is_reported_even_with_no_local_pid(self, monkeypatch):
         """The port is the symptom that actually breaks the next start."""
@@ -356,6 +374,158 @@ class TestLeakGuard:
         assert killed == []
 
 
+class TestKillLeaksTargetsOnlyWhatItFound:
+    """`kill_leaks` used a blanket `pkill -9 -f SERVER_PATTERN` plus an
+    unconditional peer kill, discarding the exact pids `find_leaks` computed.
+
+    The pattern also matches a live, healthy server and any unrelated process
+    whose command line merely contains it, so the blanket kill could take down a
+    working pair. Pitchfork #877 is the real incident: a stale pid was reassigned
+    to an unrelated agent and force-killed.
+    """
+
+    def _record(self, monkeypatch):
+        signalled: list[tuple[int, str]] = []
+        monkeypatch.setattr(
+            pair,
+            "_kill_leaked_process",
+            lambda pid, lstart, **k: signalled.append((pid, lstart)),
+        )
+        return signalled
+
+    def test_only_the_local_pids_are_signalled_and_the_peer_is_not(self, monkeypatch):
+        signalled = self._record(monkeypatch)
+        leaked = [
+            pair.Leak(pid=101, where="this Mac", lstart="Mon Jan 1 00:00:00 2024"),
+            pair.Leak(pid=202, where="this Mac", lstart="Tue Jan 2 00:00:00 2024"),
+            pair.Leak(pid=0, where="peer", detail="peer worker still running"),
+            pair.Leak(pid=0, where="port 5555", detail="ring port held"),
+        ]
+        monkeypatch.setattr(pair, "find_leaks", lambda *a, **k: leaked)
+        shell = _RecordingShell()
+        assert pair.kill_leaks(Cluster(), shell=shell) == leaked
+        assert signalled == [
+            (101, "Mon Jan 1 00:00:00 2024"),
+            (202, "Tue Jan 2 00:00:00 2024"),
+        ], "a pid 0 peer/ring-port leak must never be signalled"
+        assert shell.commands == [], "a blanket pkill/peer_kill must never run"
+
+    def test_a_server_not_found_is_never_signalled(self, monkeypatch):
+        """A healthy server is not a leak, so it never reaches the kill path."""
+        signalled = self._record(monkeypatch)
+        monkeypatch.setattr(pair, "find_leaks", lambda *a, **k: [])
+        assert pair.kill_leaks(Cluster(), shell=_QuietShell()) == []
+        assert signalled == []
+
+    def test_a_found_server_is_signalled(self, monkeypatch):
+        """Regression pin: the old code found pids and ignored them entirely."""
+        signalled = self._record(monkeypatch)
+        monkeypatch.setattr(
+            pair,
+            "find_leaks",
+            lambda *a, **k: [
+                pair.Leak(pid=101, where="this Mac", lstart="Mon Jan 1 00:00:00 2024")
+            ],
+        )
+        pair.kill_leaks(Cluster(), shell=_QuietShell())
+        assert signalled == [(101, "Mon Jan 1 00:00:00 2024")]
+
+
+def _ladder(monkeypatch, stamp_after: str | None):
+    """Record the signals one `_kill_leaked_process` sends, without real waits."""
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(pair.os, "getpgid", lambda pid: 4242)
+    monkeypatch.setattr(pair.os, "getpgrp", lambda: 1)
+    monkeypatch.setattr(pair.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    monkeypatch.setattr(pair.time, "sleep", lambda seconds: None)
+    clock = {"t": 0.0}
+
+    def monotonic():
+        clock["t"] += 1.0
+        return clock["t"]
+
+    monkeypatch.setattr(pair.time, "monotonic", monotonic)
+    reads = {"n": 0}
+
+    def lstart(pid):
+        reads["n"] += 1
+        # First read is the identity check, later reads are the wait loop's polls.
+        return "stamp" if read_ok(reads["n"]) else stamp_after
+
+    def read_ok(n: int) -> bool:
+        return stamp_after is None or n == 1
+
+    monkeypatch.setattr(pair, "_process_lstart", lstart)
+    pair._kill_leaked_process(101, "stamp", grace=3.0)
+    return sent
+
+
+def test_the_kill_ladder_terms_then_hard_kills(monkeypatch):
+    """A leaked server gets SIGTERM and a bounded grace before SIGKILL."""
+    sent = _ladder(monkeypatch, stamp_after=None)
+    assert sent[0] == (4242, signal.SIGTERM)
+    assert sent[-1] == (4242, signal.SIGKILL)
+    assert sent.count((4242, signal.SIGKILL)) == 1
+
+
+def test_the_ladder_stops_once_the_process_is_gone(monkeypatch):
+    """If the pid changes identity (or vanishes) during the grace, no SIGKILL."""
+    sent = _ladder(monkeypatch, stamp_after="reused")
+    assert sent == [(4242, signal.SIGTERM)]
+
+
+def test_a_reused_pid_never_receives_a_signal(monkeypatch):
+    """Compare-and-kill: a changed start stamp means "not our process"."""
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(pair, "_process_lstart", lambda pid: "Tue Jan 2 00:00:00 2024")
+    monkeypatch.setattr(pair.os, "getpgid", lambda pid: 4242)
+    monkeypatch.setattr(pair.os, "getpgrp", lambda: 1)
+    monkeypatch.setattr(pair.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    pair._kill_leaked_process(101, "Mon Jan 1 00:00:00 2024")
+    assert sent == []
+
+
+def test_an_unmeasurable_start_stamp_means_no_kill(monkeypatch):
+    sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(pair.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+    pair._kill_leaked_process(101, "")
+    assert sent == []
+
+
+def test_the_group_is_signalled_so_a_shim_child_dies_too(monkeypatch):
+    """A leaked `server_shim` can hold the real server as a child; only the group
+    reaches the child that holds the ring port."""
+    sent = _ladder(monkeypatch, stamp_after=None)
+    assert {pgid for pgid, _ in sent} == {4242}
+
+
+def test_a_leak_inside_the_supervisors_own_group_kills_only_the_pid(monkeypatch):
+    """Signalling the supervisor's own group would kill the supervisor."""
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(pair, "_process_lstart", lambda pid: "stamp")
+    monkeypatch.setattr(pair.os, "getpgid", lambda pid: 77)
+    monkeypatch.setattr(pair.os, "getpgrp", lambda: 77)
+    monkeypatch.setattr(pair.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(pair.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        pair.os, "killpg", lambda pgid, sig: pytest.fail("never signal our own group")
+    )
+    pair._kill_leaked_process(101, "stamp", grace=0.0)
+    assert killed == [(101, signal.SIGTERM), (101, signal.SIGKILL)]
+
+
+def test_a_process_that_vanished_before_the_signal_is_not_an_error(monkeypatch):
+    monkeypatch.setattr(pair, "_process_lstart", lambda pid: "stamp")
+    monkeypatch.setattr(pair.os, "getpgid", lambda pid: 4242)
+    monkeypatch.setattr(pair.os, "getpgrp", lambda: 1)
+
+    def gone(pgid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(pair.os, "killpg", gone)
+    pair._kill_leaked_process(101, "stamp", grace=0.0)
+
+
 class _QuietShell:
     def local(self, *a, **k):
         return type("P", (), {"returncode": 0, "stdout": ""})()
@@ -372,6 +542,18 @@ class _PeerUpShell(_QuietShell):
         return True
 
 
+class _RecordingShell(_QuietShell):
+    def __init__(self):
+        self.commands: list = []
+
+    def local(self, cmd, **k):
+        self.commands.append(list(cmd))
+        return type("P", (), {"returncode": 0, "stdout": ""})()
+
+    def peer_kill(self, *a, **k):
+        self.commands.append(["peer_kill"])
+
+
 class _RefusingShell(_QuietShell):
     """Shell that fails any command, so a launch would be visible as a failure."""
 
@@ -380,6 +562,38 @@ class _RefusingShell(_QuietShell):
 
     def spawn(self, *a, **k):
         raise AssertionError("shard precheck must not launch a rank")
+
+
+@pytest.mark.parametrize(
+    ("ps_calls", "expected"),
+    [
+        (
+            {"comm": "python3.12", "etime": "00:42", "lstart": "Mon Jan  1 00:00:00 2024"},
+            [(7, 42.0, "Mon Jan  1 00:00:00 2024")],
+        ),
+        (
+            # Not a python process: the ssh holder matches the pattern too.
+            {"comm": "ssh", "etime": "00:42", "lstart": "Mon Jan  1 00:00:00 2024"},
+            [],
+        ),
+    ],
+)
+def test_local_server_pids_capture_the_start_stamp(monkeypatch, ps_calls, expected):
+    """The stamp is the identity a compare-and-kill needs; `etime` is relative."""
+
+    def fake_run(argv, **kwargs):
+        if argv[0] == "pgrep":
+            out = "7"
+        elif "comm=" in argv:
+            out = ps_calls["comm"]
+        elif "etime=" in argv:
+            out = ps_calls["etime"]
+        else:
+            out = ps_calls["lstart"]
+        return type("R", (), {"stdout": out + "\n", "returncode": 0})()
+
+    monkeypatch.setattr(pair.subprocess, "run", fake_run)
+    assert pair._local_server_pids() == expected
 
 
 def test_etime_parsing_covers_every_ps_shape():

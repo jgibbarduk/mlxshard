@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import socket
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -965,6 +967,37 @@ class TestPsShowsServedAndPlannedModes:
         assert "note:" not in capsys.readouterr().err
 
 
+def test_stop_process_never_raises_when_the_model_will_not_die(monkeypatch):
+    """A wedged model must not turn a clean shutdown into a crash.
+
+    `_stop_process` runs from `stop()`, the last thing `serve_forever`'s
+    `finally` does. If the second `wait` timed out and escaped, a model stuck in
+    an uninterruptible state would replace the process exit status during
+    shutdown, which is exactly the case where exit status matters.
+    """
+    import subprocess
+
+    from mlxshard import supervisor as sup
+
+    class Wedged:
+        pid = 4242
+        returncode = None
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="model", timeout=timeout or 0)
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(sup.os, "getpgid", lambda pid: 4242, raising=False)
+    monkeypatch.setattr(sup.os, "killpg", lambda pgid, sig: None, raising=False)
+
+    sup._stop_process(Wedged())  # must return, not raise
+
+
 # --------------------------------------------------------------------------
 # Terminal width: fill it without breaking the alignment between sections
 # --------------------------------------------------------------------------
@@ -1478,6 +1511,386 @@ class TestSupervisorRepairsACollapsedPair:
         monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
 
         sup_obj._repair_if_collapsed()
+
+
+class TestRepairProbesTheWorker:
+    """The repair probe must dial the model (upstream), never this proxy.
+
+    Probed through `cluster.api_base`, the request was served by
+    `handle_connection`, which wraps every forwarded request in
+    `idle.begin()/end()`. Both write `last_activity`, so the 300 s clock was
+    re-armed every 5 s tick and a sharded model was never evicted.
+    """
+
+    def test_the_probe_cluster_points_at_the_upstream_port(self):
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=8421)
+        probe = sup_obj._probe_cluster()
+        assert probe.api_port == 8421
+        assert probe.api_base == "http://127.0.0.1:8421"
+
+    def test_a_healthy_worker_behind_a_closed_client_port_is_usable(self, monkeypatch):
+        """Regression pin: the probe asked the supervisor's own port, so it saw
+        the proxy (or a closed port) and restarted a perfectly healthy pair."""
+        from mlxshard import supervisor as sup
+
+        seen: list[Cluster] = []
+
+        def wedged(cluster, *, probe_timeout, expect_idle):
+            seen.append(cluster)
+            return False
+
+        monkeypatch.setattr(pair, "is_wedged", wedged)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: port == 8421)
+        sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=8421)
+
+        assert sup_obj._pair_usable() is True
+        assert [c.api_port for c in seen] == [8421], "the probe dialled the proxy"
+
+    def test_a_probe_does_not_advance_the_idle_clock(self, monkeypatch):
+        """The clock is only touched by real client traffic."""
+        from mlxshard import supervisor as sup
+
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: True)
+        sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=8421)
+        before = 1000.0
+        with sup_obj.idle.lock:
+            sup_obj.idle.last_activity = before
+
+        assert sup_obj._pair_usable() is True
+        with sup_obj.idle.lock:
+            assert sup_obj.idle.last_activity == before
+
+    def test_an_idle_pair_still_evicts_after_probe_ticks(self, monkeypatch):
+        """Integration: real `_pair_usable` against a fake worker, then the same
+        tick's `should_evict` must say yes once the window has passed. This is
+        the eviction the proxy-probe made impossible."""
+        import time as _time
+
+        from mlxshard import supervisor as sup
+
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: True)
+        sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=8421, idle_seconds=0.01)
+        with sup_obj.idle.lock:
+            sup_obj.idle.last_activity = _time.monotonic() - 1.0
+
+        for _ in range(3):
+            assert sup_obj._pair_usable() is True
+        assert sup_obj.idle.should_evict() is True, "a probe tick kept the model alive"
+
+    def test_idle_zero_still_means_never_evict_even_after_a_probe(self, monkeypatch):
+        from mlxshard import supervisor as sup
+
+        monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: True)
+        sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=8421, idle_seconds=0)
+        assert sup_obj._pair_usable() is True
+        assert sup_obj.idle.should_evict() is False
+
+
+class TestTheIdleLoopEvictsWhileRepairProbes:
+    """Integration through the real tick, with only the network faked.
+
+    The proxy port here is a stand-in for `handle_connection`: any request that
+    reaches it touches the idle clock, which is the A1 mechanism. The real
+    `idle_loop`, `_repair_if_collapsed`, `_pair_usable` and `pair.is_wedged` run
+    against a fake worker on `upstream`. Probed through the proxy, the repair
+    would re-arm the clock every tick and the model would never be evicted.
+    """
+
+    def test_repair_ticks_do_not_stop_eviction(self, monkeypatch):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from mlxshard import supervisor as sup
+
+        class _Upstream(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _send(self, body: bytes):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):  # noqa: N802
+                self._send(b'{"ok": true}')
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                self._send(b'{"choices": [{"message": {"content": "hi"}}]}')
+
+        sup_obj_holder: list[sup.Supervisor] = []
+        proxy_hits: list[int] = []
+
+        class _Proxy(BaseHTTPRequestHandler):
+            """Stands in for `handle_connection`: a request here touches idle."""
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):  # noqa: N802
+                proxy_hits.append(1)
+                sup_obj_holder[0].idle.touch()
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_POST = do_GET
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            client = probe.getsockname()[1]
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = ThreadingHTTPServer(("127.0.0.1", client), _Proxy)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            sup_obj = sup.Supervisor(
+                Cluster(api_port=client),
+                upstream_port=upstream.server_address[1],
+                idle_seconds=0.2,
+            )
+            sup_obj._mode = "shard"
+            sup_obj_holder.append(sup_obj)
+            killed = threading.Event()
+            # The real `_kill` runs `pair.stop` -> `pkill -9 -f SERVER_PATTERN`.
+            # Neither may ever happen in CI, so the teardown is stubbed here.
+            monkeypatch.setattr(sup_obj, "running", lambda: True)
+            monkeypatch.setattr(sup_obj, "_kill", lambda: killed.set())
+            monkeypatch.setattr(sup_obj, "start", lambda: True)
+            started_activity = sup_obj.idle.last_activity
+
+            loop = threading.Thread(target=sup_obj.idle_loop, kwargs={"interval": 0.01})
+            loop.start()
+            try:
+                assert killed.wait(10), "a probe kept re-arming the idle clock"
+            finally:
+                sup_obj._stopping.set()
+                loop.join(5)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+        assert proxy_hits == [], "the repair probe dialled the proxy, not the worker"
+        assert sup_obj.idle.last_activity == started_activity, "a probe advanced the clock"
+
+
+class TestRepairRechecksInFlightUnderTheLock:
+    """A request arriving during the 10 s probe must not be killed.
+
+    The first `in_flight` read releases the lock across the probe; the second,
+    taken with the lock held across the kill, is the decision.
+    """
+
+    def _supervisor(self, monkeypatch, usable):
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._mode = "shard"
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_pair_usable", usable)
+        return sup_obj
+
+    def test_a_request_arriving_during_the_probe_spares_the_pair(self, monkeypatch):
+        sup_obj = None
+        killed: list[str] = []
+
+        def begins_a_request():
+            # A client request starts inside the probe window.
+            with sup_obj.idle.lock:
+                sup_obj.idle.in_flight += 1
+            return False
+
+        sup_obj = self._supervisor(monkeypatch, begins_a_request)
+        monkeypatch.setattr(sup_obj, "_kill", lambda: killed.append("kill"))
+        sup_obj._repair_if_collapsed()
+        assert killed == [], "a request that began during the probe was killed"
+
+    def test_a_request_is_spared_even_when_the_probe_says_hung(self, monkeypatch):
+        """The re-read decides, not the probe's verdict."""
+        sup_obj = None
+        killed: list[str] = []
+
+        def begins_a_request():
+            with sup_obj.idle.lock:
+                sup_obj.idle.in_flight += 1
+            return False
+
+        sup_obj = self._supervisor(monkeypatch, begins_a_request)
+        monkeypatch.setattr(sup_obj, "_kill", lambda: killed.append("kill"))
+        monkeypatch.setattr(sup_obj, "start", lambda: True)
+        sup_obj._repair_if_collapsed()
+        assert killed == []
+
+    def test_the_real_probe_sees_a_request_that_starts_mid_timeout(self, monkeypatch):
+        """Integration: the REAL `_pair_usable` against a worker whose completion
+        hangs. A request calls `idle.begin()` inside that probe window, and the
+        re-read under the lock must spare the pair."""
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from mlxshard import supervisor as sup
+
+        probe_started = threading.Event()
+        release = threading.Event()
+
+        class _Hanging(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                self.rfile.read(length)
+                probe_started.set()  # the completion probe is now in flight
+                release.wait(10)  # never answers within the probe budget
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Hanging)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        killed: list[str] = []
+        try:
+            monkeypatch.setattr(sup, "REPAIR_PROBE_TIMEOUT", 5.0)
+            sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=server.server_address[1])
+            sup_obj._mode = "shard"
+            monkeypatch.setattr(sup_obj, "running", lambda: True)
+            monkeypatch.setattr(sup_obj, "_kill", lambda: killed.append("kill"))
+            monkeypatch.setattr(sup_obj, "start", lambda: True)
+
+            repair = threading.Thread(target=sup_obj._repair_if_collapsed)
+            repair.start()
+            assert probe_started.wait(5), "the probe never reached the worker"
+            # A client request arrives while the probe is blocked mid-timeout.
+            sup_obj.idle.begin()
+            release.set()
+            repair.join(10)
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+
+        assert killed == [], "the re-read did not see the request that arrived mid-probe"
+        assert sup_obj.idle.in_flight == 1
+
+    def test_a_request_after_the_re_read_blocks_until_the_kill_finishes(self, monkeypatch):
+        """After the decision, `begin()` waits on `idle.lock`; it does not race
+        the kill. The lock is held across the whole `_kill()`."""
+        import threading
+
+        in_kill = threading.Event()
+        release_kill = threading.Event()
+        lock_held: list[bool] = []
+
+        def kill():
+            in_kill.set()
+            # While `_kill` runs, the idle lock must still be held: a request
+            # calling `begin()` cannot get past it.
+            if sup_obj.idle.lock.acquire(blocking=False):
+                sup_obj.idle.lock.release()
+                lock_held.append(False)
+            else:
+                lock_held.append(True)
+            assert release_kill.wait(5), "test harness deadlock"
+
+        sup_obj = self._supervisor(monkeypatch, lambda: False)
+        monkeypatch.setattr(sup_obj, "_kill", kill)
+        monkeypatch.setattr(sup_obj, "start", lambda: True)
+
+        repair = threading.Thread(target=sup_obj._repair_if_collapsed)
+        repair.start()
+        assert in_kill.wait(5), "repair never reached the kill"
+
+        arrived = threading.Thread(target=sup_obj.idle.begin)
+        arrived.start()
+        # The arriving request cannot have incremented yet: the lock is held.
+        assert arrived.is_alive(), "a request slipped in during the kill"
+        release_kill.set()
+        repair.join(5)
+        arrived.join(5)
+        assert lock_held == [True], "the kill did not hold the idle lock"
+        assert sup_obj.idle.in_flight == 1
+
+
+class TestSigtermRunsTheCleanup:
+    """launchd sends SIGTERM; the default action exits without `finally`.
+
+    Run in a CHILD process because a signal handler is main-thread-only, and
+    because the whole point is that a real SIGTERM to a real serving supervisor
+    leaves no model behind and exits 0.
+    """
+
+    SCRIPT = """
+import os, subprocess, sys
+from mlxshard import config, supervisor as sup
+
+client = int(sys.argv[1])
+sleeper = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(300)"], start_new_session=True
+)
+print("SLEEPER", sleeper.pid, flush=True)
+s = sup.Supervisor(config.Cluster(api_port=client), idle_seconds=0)
+s._process = sleeper
+s._mode = "single"
+sys.exit(sup.serve_forever(s, idle_seconds=0))
+"""
+
+    def test_sigterm_removes_the_model_and_exits_zero(self, tmp_path):
+        import os
+        import subprocess
+        import sys
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            client = probe.getsockname()[1]
+
+        env = dict(os.environ)
+        src = str(Path(__file__).resolve().parents[2] / "src")
+        env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", self.SCRIPT, str(client)],
+            stdout=subprocess.PIPE,
+            # DEVNULL, not PIPE: the sleeper inherits this fd, so a pipe here
+            # stays open after the supervisor dies and a read of it would hang.
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=env,
+        )
+        try:
+            sleeper = None
+            for line in proc.stdout:
+                if line.startswith("SLEEPER "):
+                    sleeper = int(line.split()[1])
+                if "supervisor on" in line:
+                    break
+            assert sleeper, "child never reported its sleeper"
+            proc.terminate()  # SIGTERM, exactly what launchd sends
+            rc = proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert rc == 0, f"SIGTERM exited {rc}, not 0: the cleanup never ran"
+        for _ in range(100):
+            try:
+                os.kill(sleeper, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        pytest.fail(f"model child {sleeper} was orphaned by SIGTERM")
 
 
 class TestUnquantizableKVCachesAreExcluded:
