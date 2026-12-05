@@ -1,4 +1,4 @@
-# Bug hunt plan — mlxshard — 2026-12-05
+# Bug hunt plan: mlxshard: 2026-12-05
 
 Read-only investigation. No fixes during the hunt; fixes become epics afterwards.
 
@@ -23,13 +23,13 @@ Three refactoring-eligible complexity items, all recorded as *shape*, not bugs:
 
 Flow areas, from the file summaries:
 
-1. **Pair lifecycle** — `pair.py` (StartResult:140, Leak:1347, start:857,
+1. **Pair lifecycle**: `pair.py` (StartResult:140, Leak:1347, start:857,
    rank0_command:573, rank1_command:709, is_wedged:1221, swap_used_fraction:339)
    and `supervisor.py` (Supervisor:110, Idle:75, _repair_if_collapsed:262,
    should_evict:99, evict:230, serve_forever:605).
-2. **Client protocol** — `api.py` (Reply:22, chat:48, healthy:98, _post:37,
+2. **Client protocol**: `api.py` (Reply:22, chat:48, healthy:98, _post:37,
    wait_port:107) plus `agentclient.py` (`command`:258) and the node agent.
-3. **Context window arithmetic** — `models.py` (`context_budget`, the swap-halving
+3. **Context window arithmetic**: `models.py` (`context_budget`, the swap-halving
    rule), `omp.py` (`write_omp_entry`, `advertised_window`), and the `ps`/`list`
    reporting path in `cli.py`.
 
@@ -49,7 +49,7 @@ Each is a concrete instance of a class worth hunting: **silent no-ops**,
 
 ## Hypotheses per group
 
-**Group A — pair lifecycle / supervisor**
+**Group A: pair lifecycle / supervisor**
 - A1: process state read from a probe that can be stale or wrong (e.g. `pgrep -f`
   matching ssh wrappers) leads to a wrong decision, not just a wrong report.
 - A2: the supervisor can leave a server running while believing it evicted it.
@@ -57,14 +57,14 @@ Each is a concrete instance of a class worth hunting: **silent no-ops**,
 - A4: a repair path restarts a rank that is actually healthy, or vice versa.
 - A5: idle accounting (`Idle.touch`/`should_evict`) drops a request in flight.
 
-**Group B — client protocol / agent**
+**Group B: client protocol / agent**
 - B1: an error path returns a `Reply` that reads as success.
 - B2: timeouts treated as failures cause a retry that duplicates a side effect.
 - B3: the agent's auth/token path accepts, or leaks, more than intended.
 - B4: `wait_port` succeeds against a foreign listener.
 - B5: the streaming/single-shot contract differs between the two call paths.
 
-**Group C — context window arithmetic**
+**Group C: context window arithmetic**
 - C1: the advertised window and the enforced window can disagree.
 - C2: swap/headroom arithmetic divides by zero or uses a stale measured value.
 - C3: the config writer produces a file another reader cannot parse (the

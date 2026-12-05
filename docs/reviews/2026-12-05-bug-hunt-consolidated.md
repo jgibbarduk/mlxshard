@@ -1,8 +1,8 @@
 # Bug hunt consolidated: mlxshard, 2026-12-05
 
 Hunt scope: `src/mlxshard/`, groups A/B/C. Index at HEAD `aa4d7c4`.
-Status: **B and C complete and reviewed; A still writing.** A's findings are not in
-this doc and are tracked as outstanding.
+Status: **all three groups delivered and reviewed.** B and C reviewed by
+code-reviewer and architect-reviewer; A verified by me against the source.
 
 Counting rule: one row per **owning seam**, not per finding. Where GroupB and
 GroupC described the same root cause twice, the seam row names both IDs and counts
@@ -21,6 +21,26 @@ re-reads of the ones I introduced.
 | B1+B2+B6 | S1 transport catch set | **crash** | `IncompleteRead`, `BadStatusLine`, header `ValueError`, `UnicodeDecodeError` escape "never raises" contracts | catch sites `api.py:44,68,72,103`, `agentclient.py:337`, `supervisor.py:466-486` (the shape defect at `api.py:81` is separate). Reproduced on loopback sockets |
 | B3 | S2 token bytes | **security/correctness** | `token_state` certifies CR/LF and non-UTF-8 tokens as "ok", so the agent serves while every client crashes | `launchd.py:84-96`, consumed at `agent.py:609,434` |
 | B7 | import-time env parsing in `config.py` (own seam; absent from the group-reviews map, so add it there as S12) | **crash** | unguarded `int(env)` kills any import that loads `config.py`; four sites | `config.py:142,229,247,312` |
+
+### GroupA additions (delivered 1h10m, 14 findings, 4 corroborated live)
+
+These arrived after the first consolidation and change the P0 set: two of them
+mean the supervisor cannot do its job at all.
+
+| id | seam | severity | what breaks | evidence |
+|---|---|---|---|---|
+| **A1** | S13 supervisor idle | **correctness (eviction never fires)** | `is_wedged(self.cluster)` probes the supervisor's own client port 8420, not the model's 8421, so every 5s repair probe re-arms the 300s idle clock. A sharded model is never evicted. | `supervisor.py:292-294`, `pair.py:1247`, `config.py:486`. Verified: `api_base` is `127.0.0.1:{api_port}`, and `self.upstream` is `api_port + 1`. Log shows 55,128 probe POSTs |
+| **A2b** | S13 supervisor lifecycle | **crash (orphaned model)** | no SIGTERM handler plus `start_new_session=True`, so `bootout`/`kill` orphans the loaded model on 8421 | `supervisor.py:648-662`, `shell.py:265` |
+| **A5** | S13 supervisor cleanup | **data-loss (kills healthy pair)** | `kill_leaks` reports specific pids then runs a blanket `pkill -9 -f SERVER_PATTERN` and peer-kills; it never kills the pids it found | `pair.py:1528-1536`. Verified by reading the body |
+| **A3** | S7 process probe | **correctness (commands no-op)** | `SUPERVISOR_PATTERN` is unescaped, so the `.` matches `/`: any editor with `src/mlxshard/supervisor.py` open reads as a live supervisor, and `use`/`serve` silently skip their work | `pair.py:72`, used at `:1373`, `:1388`. Proven: `vim src/mlxshard/supervisor.py` matches the pattern. **Introduced in commit `c4eda17`** |
+| A4 | S13 | correctness | every `/health` read cold-starts 15.7 GiB, because health is proxied to a port the supervisor loads on demand | `supervisor.py:510-529`, `api.py:98` |
+| A6 | S13 | correctness | `in_flight` TOCTOU across the 10s probe can kill a busy pair | `supervisor.py:286-298` |
+| A7 | S13 | correctness | `_mode != "shard"` gate leaves single-Mac wedges unrepaired | `supervisor.py:281-282` |
+| A8 | S1 | security | unbounded `Content-Length` on an unauthenticated port | `supervisor.py:565-577` |
+| A12/A13 | S7 | usability | `head -1` of pgrep can select the ssh wrapper; `live_ranks` counts it as a server | `pair.py:170-185`, `:1288-1296`, reproduced |
+
+Two of these are mine: **A3** came from `c4eda17` (my supervisor-pattern fix), and
+**C4** came from `514b2ab`. Both were "fixes" that traded one silent bug for another.
 
 ## P1: correctness
 
@@ -78,7 +98,13 @@ contract cannot diverge · all user-influenced shell words are quoted.
 
 ## Epic sequencing (one seam owner per file)
 
-1. **S6** (`omp.py`, `cli.py`): C4 first, plus C16's validation and the
+0. **S13** (`supervisor.py`): A1 and A5 first. A1 means the supervisor never evicts
+   in shard mode, which is the whole reason it exists. A5 means "kill the leaks" is a
+   blanket pkill that can take down a healthy pair. Both are single-file and
+   independent of the context work.
+1. **S7** (`pair.py`): A3, the unescaped dot that silently no-ops `use`/`serve`
+   whenever an editor has `supervisor.py` open. Mine, from `c4eda17`.
+2. **S6** (`omp.py`, `cli.py`): C4 first, plus C16's validation and the
    `advertised_window` read-path bound. It is the bug behind today's peer kills:
    40,000 failed in the same sweep as a 38,011 pass, and 34,000 failed at prefill
    step 256 while 34,011 passed at step 128. The step-128 ceiling holds only because
@@ -102,9 +128,14 @@ contract cannot diverge · all user-influenced shell words are quoted.
    `pair.swap_used_fraction` (`pair.py:339`), a GroupA file, so it is GroupA-gated
    rather than free to start.
 
-## Outstanding
+## GroupA review status
 
-GroupA (`pair.py`, `supervisor.py`, `launchd.py`, `shell.py`) has not delivered its
-findings doc. Given `pair.py` and `supervisor.py` are two of the repo's four lowest-scoring files and
-carry the 2-bug-fix history, that group is the largest coverage gap in this hunt and
-is not done.
+GroupA delivered 14 findings after the first consolidation. I verified its four
+highest-severity claims directly against the source: **A1** (`is_wedged` probes 8420
+not 8421, proven by reading `api_base` and `self.upstream`), **A3** (the unescaped dot
+matches a path, proven with a shell test), **A5** (blanket `pkill` instead of the
+reported pids, visible in the function body), **A2b** (no SIGTERM handler).
+
+It was not re-reviewed by a second agent. That is the one review step this hunt did
+not complete, so the fix phase should require a regression test for A1 and A5 before
+either is believed fixed.

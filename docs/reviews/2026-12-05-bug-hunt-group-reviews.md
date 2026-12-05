@@ -1,4 +1,4 @@
-# Bug hunt consolidation — architecture review (2026-12-05)
+# Bug hunt consolidation: architecture review (2026-12-05)
 
 Read-only consolidation of `2026-12-05-bug-hunt-groupB-findings.md` (B1–B8) and
 `2026-12-05-bug-hunt-groupC-findings.md` (C1–C17). Not a re-verification of every
@@ -10,17 +10,17 @@ groups missed within their own file sets.
 
 | Seam (owner module) | Findings |
 |---|---|
-| S1 — HTTP body/exception contract: transport catch set | B1, B2 (api/healthy half), B2 (agentclient send half), B6 (supervisor.forward arm), B8 |
-| S2 — Bearer token bytes: generation, certification, presentation | B2 (`_token` half), B3 (sole fix site: `launchd.token_state`) |
-| S3 — Name/path authority in `config.model_dir` | B5, C12 |
-| S4 — YAML block writer/parser in `omp.py` | C1, C2, C10, C16 |
-| S5 — Context-window arithmetic (`models.py` pricing) | C5, C6, C14 |
-| S6 — Explicit context plumbing (flag → server → omp) | C4, C8, C9, C13, C16 (flag-validation arm) |
-| S7 — Process identity / argv reporting (`cli.py` probe) | C11, C17 |
-| S8 — Serve-default selection (`cli.cmd_serve`) | C7 |
-| S9 — Doctor/exit-code contract (`agentcli.agent_check`) | B4 |
-| S10 — Peer-pull file selection (`cli._pull_peer`) | C3 |
-| S11 — Swap-pressure parser (`pair.swap_used_fraction`) | C15 |
+| S1: HTTP body/exception contract: transport catch set | B1, B2 (api/healthy half), B2 (agentclient send half), B6 (supervisor.forward arm), B8 |
+| S2: Bearer token bytes: generation, certification, presentation | B2 (`_token` half), B3 (sole fix site: `launchd.token_state`) |
+| S3: Name/path authority in `config.model_dir` | B5, C12 |
+| S4: YAML block writer/parser in `omp.py` | C1, C2, C10, C16 |
+| S5: Context-window arithmetic (`models.py` pricing) | C5, C6, C14 |
+| S6: Explicit context plumbing (flag → server → omp) | C4, C8, C9, C13, C16 (flag-validation arm) |
+| S7: Process identity / argv reporting (`cli.py` probe) | C11, C17 |
+| S8: Serve-default selection (`cli.cmd_serve`) | C7 |
+| S9: Doctor/exit-code contract (`agentcli.agent_check`) | B4 |
+| S10: Peer-pull file selection (`cli._pull_peer`) | C3 |
+| S11: Swap-pressure parser (`pair.swap_used_fraction`) | C15 |
 
 Notes on the deliberate overlaps (each is counted once at its fix site, listed there only):
 
@@ -42,7 +42,7 @@ Notes on the deliberate overlaps (each is counted once at its fix site, listed t
    where it blows up. Count as **one** finding (`launchd.token_state`).
 3. **B5 + C12 are the same seam** (`config.model_dir` vs `entry.path`):
    GroupB found the guard hole (`.`/`./`), GroupC found the bypassed authority
-   (raw `entry.name` at four call sites). Different symptoms, same root —
+   (raw `entry.name` at four call sites). Different symptoms, same root : 
    `model_dir` is not the single resolver; fix as **one** change (guard `.` and
    route every caller through `entry_path`).
 4. **C4 + C6 + C16 share the entry point** (`--context` handling), but C6 is a
@@ -65,7 +65,7 @@ Notes on the deliberate overlaps (each is counted once at its fix site, listed t
    B8's 200-with-a-dict probe, but nobody flagged the `name:` value B2's
    repro (`b"\xff\xfe"`) and B3's relay produce: both swallow errors via
    `handle_error`/bare FIN (agentcli.py:180-191, agent.py:579-583), so a
-   corrupted peer looks "unreachable" rather than malformed — masking, not
+   corrupted peer looks "unreachable" rather than malformed: masking, not
    surfacing, the fault the doctor (B4) should count.
 2. **`advertised_window`'s parse of a hand-edited `contextWindow`** (GroupC's
    files, `omp.py`): C10 covers the multi-entry scoping bug, but the parser
@@ -76,14 +76,14 @@ Notes on the deliberate overlaps (each is counted once at its fix site, listed t
    (GroupC's `formatting.py`): none of the group's 17 findings actually cite a
    `formatting.py` line, yet C5 (wrong `per_token`) and C6/C14 (mode-blind
    `servable_context`) both feed a row cell whose column header says CONTEXT
-   with no way to tell the reader which mode priced it — a usability gap, not a
+   with no way to tell the reader which mode priced it: a usability gap, not a
    crash; recorded as an opportunity, not a defect (see next list).
 
 ## Opportunities, not bugs
 
-- **C17** (`pgrep_count` dead code) — correctly self-flagged as maintainability,
+- **C17** (`pgrep_count` dead code): correctly self-flagged as maintainability,
   not a defect; the consolidation treats this as cleanup attached to the S7 fix.
-- **Missed item 3 above** (CONTEXT column provenance in `formatting.py`) — a
+- **Missed item 3 above** (CONTEXT column provenance in `formatting.py`): a
   UX/opportunity to surface which mode priced the window; not proposed as a
   GroupC defect because `formatting.py` contains no computation.
 - **B1's `IncompleteRead` note in B6** describes an observability improvement

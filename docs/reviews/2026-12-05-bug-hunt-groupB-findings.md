@@ -1,4 +1,4 @@
-# Bug hunt — Group B (client protocol / agent) — 2026-12-05
+# Bug hunt: Group B (client protocol / agent): 2026-12-05
 
 Scope: `src/mlxshard/api.py`, `src/mlxshard/agentclient.py`,
 `src/mlxshard/agentcli.py`, `src/mlxshard/config.py`; `src/mlxshard/supervisor.py`
@@ -6,7 +6,7 @@ read only where `api.py`/`agentclient.py` are consumed. Read-only: no source
 edits, no services started or stopped. Every `file:line` below was read in the
 file at HEAD `aa4d7c4`. Crash claims were reproduced against the real modules
 with local sockets on loopback (tool interpreter CPython 3.15.2; the serving
-interpreter is 3.12 — the `http.client` rules cited are identical in both).
+interpreter is 3.12: the `http.client` rules cited are identical in both).
 
 Schema: `id, file:line, description, severity, confidence, evidence, repro/verification`.
 Finding IDs (`B1`, `B2`, …) are this document's identifiers and are **independent
@@ -17,7 +17,7 @@ of the plan's hypothesis labels** (`B1`–`B6`), which are referred to as
 
 ## Findings, most severe first
 
-### B1 — `api.chat` crashes instead of returning `ok=False` when the body is truncated or a field is the wrong shape
+### B1: `api.chat` crashes instead of returning `ok=False` when the body is truncated or a field is the wrong shape
 **file:line** `src/mlxshard/api.py:44-45` (bare `urlopen(...).read()`), reached from
 `src/mlxshard/api.py:68`; the violated contract is `src/mlxshard/api.py:56`
 ("Never raises; failures return `ok=False`").
@@ -43,7 +43,7 @@ bytes read, 18 more expected)`; body `{"choices":["x"]}` → `RAISED AttributeEr
 So `mlxshard run`, `mlxshard test` and `pair._await_generation` traceback on a
 mid-stream death instead of getting the documented `Reply`.
 
-### B2 — `agentclient.command` (and `api.healthy`) crash on malformed peer data instead of returning the "unreachable" `Result`
+### B2: `agentclient.command` (and `api.healthy`) crash on malformed peer data instead of returning the "unreachable" `Result`
 **file:line** `src/mlxshard/agentclient.py:315` (Bearer header from raw token text),
 `src/mlxshard/agentclient.py:353-356` (trusts `json.loads` gives an object);
 `src/mlxshard/api.py:100-104` for `healthy`.
@@ -64,10 +64,10 @@ token containing `\n`/`\r`/NUL, and no clause catches `ValueError`. `_token()`
 b'Bearer abc\ndef'`; holding `b"\xff\xfe not utf8"` → `RAISED UnicodeDecodeError`.
 `api.healthy` against a socket answering `garbage\r\n\r\n` → `RAISED BadStatusLine
 garbage`. Surfacing sites: `sync.py:482,496` and every `agentcli` verb
-(`agentcli.py:176,198,210,226,297,328`) — so `mlxshard agent status` and
+(`agentcli.py:176,198,210,226,297,328`): so `mlxshard agent status` and
 `mlxshard sync --action token` traceback instead of reporting a token fault.
 
-### B3 — `token_state` certifies a token no client can present: CR/LF or non-UTF-8 bytes pass "ok"
+### B3: `token_state` certifies a token no client can present: CR/LF or non-UTF-8 bytes pass "ok"
 **file:line** `src/mlxshard/launchd.py:84-96`, consumed by `agent.py:609-611`
 (start) and `agentclient._token` (agentclient.py:177-182).
 **severity** security / correctness (agent comes up half-broken; every client crashes)
@@ -83,7 +83,7 @@ as "unreachable".
 **repro/verification** `launchd.token_state(tok)` on `b"abc\ndef"` → `('ok','')`;
 on `b"\xff\xfe…"` → `('ok','')`; then B2's repros fire on the first client call.
 
-### B4 — `agentcli.agent_check` returns 0 ("healthy") for a configured peer that is unreachable or rejects this Mac
+### B4: `agentcli.agent_check` returns 0 ("healthy") for a configured peer that is unreachable or rejects this Mac
 **file:line** `src/mlxshard/agentcli.py:329-348`
 **severity** correctness (a fault reported as success)
 **confidence** high
@@ -94,14 +94,14 @@ prints the Host-refusal line and `return 0` (agentcli.py:338-344); and
 A configured peer whose agent is asleep, refuses the Host, or rejects the token
 contributes **zero** to doctor's problem count. The local half returns 1 for
 `unreachable` (agentcli.py:298-300); the peer half returning 0 is the
-asymmetry. The final `print("agent: loaded and answering — peer {peer}")`
+asymmetry. The final `print("agent: loaded and answering: peer {peer}")`
 (agentcli.py:348) is reached for any status not 401/403, including 500.
 **repro/verification** Read agentcli.py:288-348; stub `agentclient.command` to
 return `Result(None, None, refused=True)` for the peer host → `agent_check()`
 returns 0. Compare agentcli.py:298 (local, returns 1) with agentcli.py:345
 (peer, returns 0).
 
-### B5 — `model_dir` guard misses a bare `.` / `./`, so `rm` and `sync prune` can target the shared models root
+### B5: `model_dir` guard misses a bare `.` / `./`, so `rm` and `sync prune` can target the shared models root
 **file:line** `src/mlxshard/config.py:403-407`; delete sites `src/mlxshard/cli.py:1286`
 and `cli.py:1350`, `src/mlxshard/sync.py:291`.
 **severity** data-loss (latent: needs a registry/tombstone/pull name of `.`)
@@ -119,7 +119,7 @@ is latent (medium), not observed.
 print(model_dir('.'))"` prints the models root; read cli.py:1286 and sync.py:291.
 A `not candidate.parts` guard in `model_dir` closes it for every caller.
 
-### B6 — supervisor `forward` and `api.chat` both assume a complete, unchunked body; SSE and a mid-body death are mis-answered
+### B6: supervisor `forward` and `api.chat` both assume a complete, unchunked body; SSE and a mid-body death are mis-answered
 **file:line** `src/mlxshard/supervisor.py:466-486` (`forward`), `src/mlxshard/api.py:44-45`.
 **severity** correctness
 **confidence** medium
@@ -127,7 +127,7 @@ A `not candidate.parts` guard in `model_dir` closes it for every caller.
 `except`** (supervisor.py:475-486); `handle_connection`'s blanket `except
 Exception` (supervisor.py:528-536) turns any failure into `503 "model unavailable:
 {exc}"`. For `"stream": true` the upstream sends `text/event-stream` with **no**
-`Content-Length` (server.py:1229-1231), so `read()`-to-EOF is correct — but a
+`Content-Length` (server.py:1229-1231), so `read()`-to-EOF is correct: but a
 generation-thread death mid-stream becomes a 503 that drops the partial bytes,
 and an `IncompleteRead` from a short body is re-labelled "model unavailable",
 losing the cause. On the `api.py` side B1 already shows the same body is fatal
@@ -136,7 +136,7 @@ rather than a `Reply`.
 `[INFERENCE]` on the live proxy path (needs a live server); the code genuinely
 has no `except` in `forward` and defers all error text to the outer handler.
 
-### B7 — `config` parses numeric env overrides with an unguarded `int(...)`, so a mistyped variable kills every import
+### B7: `config` parses numeric env overrides with an unguarded `int(...)`, so a mistyped variable kills every import
 **file:line** `src/mlxshard/config.py:142` (`AGENT_PORT`), `config.py:229`
 (`API_PORT`), `config.py:312` (`LAMQ_CONTEXT`).
 **severity** crash
@@ -144,13 +144,13 @@ has no `except` in `forward` and defers all error text to the outer handler.
 **evidence** `AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8422"))` etc.,
 unguarded. Since `config` is imported by `agent`, `supervisor`, `cli` and
 `launchd`, one bad value turns every command and both launchd jobs into an import
-traceback — and launchd restarts the agent on every non-zero exit (KeepAlive
+traceback: and launchd restarts the agent on every non-zero exit (KeepAlive
 `{SuccessfulExit: false}`), giving a crash loop instead of a message. The module
 already has the forgiving pattern elsewhere (`ModePolicy.from_env`, config.py:537-550).
 **repro/verification** `MLX_AGENT_PORT=abc python -c "import mlxshard.config"` →
 `ValueError: invalid literal for int() with base 10: 'abc'` at config.py:142.
 
-### B8 — `agentcli._status` calls any 200-with-a-dict "loaded and answering"
+### B8: `agentcli._status` calls any 200-with-a-dict "loaded and answering"
 **file:line** `src/mlxshard/agentcli.py:176-191`
 **severity** usability
 **confidence** low
@@ -164,7 +164,7 @@ weak probe signal, not a defect to fix blindly.
 
 ## DISPROVEN hypotheses (with evidence)
 
-- **Hypothesis B1 (an error path returns a `Reply` readable as success)** —
+- **Hypothesis B1 (an error path returns a `Reply` readable as success)** : 
   *disproven for `api.py`.* Every failure branch builds `Reply(False, …)`
   (api.py:71,73,77-79) and `healthy()` returns a bool. The actual defect on this
   axis is the opposite: error paths **raise** (findings B1/B2) rather than return
@@ -174,7 +174,7 @@ weak probe signal, not a defect to fix blindly.
   "a well-formed choice came back" (api.py:26-28). No path makes `ok` true for a
   non-2xx.
 
-- **Hypothesis B2 (timeout → retried → duplicated side effect)** — *disproven.*
+- **Hypothesis B2 (timeout → retried → duplicated side effect)**: *disproven.*
   Every retry loop in scope was enumerated (`api.wait_port`'s poll, no side
   effect; `agent._drain_body`'s read loop). Each verb is issued exactly once:
   `agentcli.py:198,210,226`, `agent.py:427`, `sync.py:482,496`. `mirror_token`'s
@@ -182,9 +182,9 @@ weak probe signal, not a defect to fix blindly.
   peer write (sync.py:482-489). No automatic duplicate write/spawn exists.
 
 - **Hypothesis B3 (agent auth accepts more than intended / unsafe compare /
-  logs a secret / reachable without auth)** — *core auth disproven as broken.*
+  logs a secret / reachable without auth)**: *core auth disproven as broken.*
   The agent binds `0.0.0.0:8422` (`agent.py:616`); the **only** authorization is
-  the bearer token — Origin (`_origin_ok`, agent.py:247-250) and Host
+  the bearer token: Origin (`_origin_ok`, agent.py:247-250) and Host
   (`_host_ok`, agent.py:226-245) are DNS-rebinding guards, and `_loopback` is
   defence-in-depth for `/shutdown` only (agent.py:378-384). The compare is
   `hmac.compare_digest` over bytes with an explicit empty-presented refusal
@@ -197,31 +197,31 @@ weak probe signal, not a defect to fix blindly.
   (agent.py:484-489). **Exact exposure:** TCP 8422 on all interfaces, auth = one
   shared bearer token per cluster; a leaked token is full control plane on both
   Macs (the tool warns about this at agentcli.py:31-39). The holes that do exist
-  are finding B3 above (a token `token_state` mis-certifies — a client break, not
+  are finding B3 above (a token `token_state` mis-certifies: a client break, not
   an auth bypass). No `compare_digest` timing attack is feasible here.
 
-- **Hypothesis B4 (`wait_port` succeeds against a foreign listener)** —
+- **Hypothesis B4 (`wait_port` succeeds against a foreign listener)** : 
   *disproven as a live defect; the function is dead code.* `api.wait_port`
   (api.py:107-116) does `connect_ex` and returns True for any listener, which is
-  the hypothesised weakness — but it has **zero production callers** (`rg
+  the hypothesised weakness: but it has **zero production callers** (`rg
   wait_port` hits only api.py:107, the plan doc, and
   `tests/unit/test_core.py:318,437`). Live code uses `_await_listener` (lsof
-  `-sTCP:LISTEN`, never connects — pair.py:1299-1310) and `_port_free` (pair.py:1331-1340),
-  both correct. `test_core.py:437` still stubs the dead `wait_port` — the leftover
+  `-sTCP:LISTEN`, never connects: pair.py:1299-1310) and `_port_free` (pair.py:1331-1340),
+  both correct. `test_core.py:437` still stubs the dead `wait_port`: the leftover
   the docstring at test_core.py:314-320 describes; it masks nothing live because
   nothing calls it. `[INFERENCE]`: delete it.
 
 - **Hypothesis B5 (single-shot vs streaming disagree on completion/finish_reason)**
-  — *disproven.* There is one client path: `api.chat` sends `"stream": False`
+ : *disproven.* There is one client path: `api.chat` sends `"stream": False`
   (api.py:62), and there is no streaming client in `src/` (`rg stream` finds only
   this flag and `supervisor.forward`'s comment). The supervisor's proxy relays
   SSE verbatim but is not a `Reply` consumer, so there is no second contract.
   `finish_reason` is handled once (api.py:84,93).
 
-- **Hypothesis B6 (subprocess argv from registry/user data not shell-quoted)** —
+- **Hypothesis B6 (subprocess argv from registry/user data not shell-quoted)** : 
   *disproven for the launch paths in scope.* `rank1_command` `shlex.join`s the
   flag tail (pair.py:740); `pair.stop`/`peer_kill` single-quote `SERVER_PATTERN`
-  (pair.py:243, shell.py:389-391 — a constant with no metacharacters);
+  (pair.py:243, shell.py:389-391: a constant with no metacharacters);
   `sync.prune_peer` and `cli._delete_on_peer` `shlex.quote` the path
   (sync.py:291, cli.py:1350); `write_hostfile` quotes both content and path
   (pair.py:776-780). Commands do reach a peer shell via `ssh … full`
@@ -230,14 +230,14 @@ weak probe signal, not a defect to fix blindly.
   `rank1_command` are unquoted but take `$HOME/…` and `ifconfig`-derived input
   (pair.py:788-795), not arbitrary text. Not a finding.
 
-- **Extra negative result — client/server endpoint seam** — *verified consistent.*
+- **Extra negative result: client/server endpoint seam**: *verified consistent.*
   Every `agentclient._ENDPOINTS` value is served (`GET_ENDPOINTS ∪
   POST_ENDPOINTS ∪ {/control}`), checked programmatically; no unserved question
   and no orphan route. `command` hard-fails an unknown question rather than
-  inventing a path (agentclient.py:304-311) — the class that produced the
+  inventing a path (agentclient.py:304-311): the class that produced the
   `address`→`/addresses` 404 is closed.
 
-- **Extra negative result — the "partial commit" class** — *not present.* All
+- **Extra negative result: the "partial commit" class**: *not present.* All
   module-level names referenced by `agentcli`/`agentclient`/`api`/`config` exist
   (checked by attribute enumeration after import); the modules compile clean
   (`python -m compileall src/mlxshard`).

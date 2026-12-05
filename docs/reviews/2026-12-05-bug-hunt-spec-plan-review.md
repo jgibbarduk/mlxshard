@@ -1,4 +1,4 @@
-# Plan review — `docs/plans/2026-12-05-bug-hunt-plan.md` — 2026-12-05
+# Plan review: `docs/plans/2026-12-05-bug-hunt-plan.md`: 2026-12-05
 
 Reviewer: PlanReview (architect-reviewer). Read-only; the plan itself was not edited.
 Index verified at HEAD `aa4d7c4` (`git rev-parse` = `aa4d7c42911e0ba8330a3d5386e77d9ce36d92fe`).
@@ -54,7 +54,7 @@ authority for the rest).
 | `supervisor.py` hotspot | health table: 7.24, hotspot context confirmed | ✓ |
 | `api.py` no hotspot signal | `repowise context src/mlxshard/api.py` shows only a Docs row, no Signals | ✓ |
 | "62 analyzable files" | health distribution sums to 62 (50+4+5+2+1); perf coverage says 61/62 | ✓ |
-| "35 file pages" | not directly checkable from any tool I ran — `[INFERENCE]` plausible, low stakes | unverified |
+| "35 file pages" | not directly checkable from any tool I ran: `[INFERENCE]` plausible, low stakes | unverified |
 | swap-halving rule in `context_budget` | `models.py:686-691`: `_swap_pressure() >= pair.SWAP_DANGER` → `budget = min(budget, CONTEXT_TARGET_TOKENS // 2)`; `SWAP_DANGER = 0.80` at `pair.py:67` | ✓ |
 
 ### 1.3 Known-bad history claims vs code evidence
@@ -75,29 +75,29 @@ authority for the rest).
 Nothing in the plan's file:line or grounding numbers is wrong. The problems are
 ownership and scope:
 
-**P1 — `agent.py` is promised but unowned (severity of plan defect: blocking).**
+**P1: `agent.py` is promised but unowned (severity of plan defect: blocking).**
 Flow area 2 says the client-protocol area is `api.py` + `agentclient.py` "and the
 node agent". The code node agent is `src/mlxshard/agent.py` (626 lines: token
 holder, Host/Origin guards, POST verbs, supervisor forwarding). Group B's file
-list is `api.py, agentclient.py, agentcli.py, config.py` — `agent.py` is in no
+list is `api.py, agentclient.py, agentcli.py, config.py`: `agent.py` is in no
 group. Hypothesis B3 ("the agent's auth/token path accepts, or leaks, more than
 intended") cannot be answered from B's set: the enforcement half of the token
 path lives in `agent.py` (`_Token` load/reload at `85-116`, `_admit` ordering at
 `266-283`, MAX_WORKERS semaphore, `/shutdown` loopback gate) and the comparison
 predicate lives in `launchd.py` (`bearer_ok:115`), which is Group A's file.
 
-**P2 — `sync.py` is grounded but unowned (blocking for one grounded item).**
+**P2: `sync.py` is grounded but unowned (blocking for one grounded item).**
 The plan's own grounding section names `sync.mirror_token` (429) as one of the
-three refactoring-eligible complexity items, and `sync.py` is 741 lines — the
-fourth-largest module — yet no group owns it. Either scope it out explicitly or
+three refactoring-eligible complexity items, and `sync.py` is 741 lines: the
+fourth-largest module: yet no group owns it. Either scope it out explicitly or
 hand it to a group; as written it is silently dropped.
 
-**P3 — hypothesis/group mismatches to reword (not blocking, but the hunt will
+**P3: hypothesis/group mismatches to reword (not blocking, but the hunt will
 trip on them).**
 - B5 ("streaming/single-shot contract differs between the two call paths"): the
   two paths are `api.chat` (`api.py:48`, Group B) and `supervisor.forward`
   (`supervisor.py:466`, which buffers the response fully and strips
-  `Content-Length`/`Transfer-Encoding` as hop headers — Group A's file). B5 as
+  `Content-Length`/`Transfer-Encoding` as hop headers: Group A's file). B5 as
   stated is half-A, half-B.
 - A1 (probe matches the wrong process): the guard lives in BOTH group A's
   `pair.py:1413` (python-filter) AND group C's `cli.py:1154-1181`
@@ -108,7 +108,7 @@ trip on them).**
   as the secret, `store.write_bytes_atomic`) is split across A-owned
   `launchd.py`/`store.py` and unowned `agent.py`.
 
-**P4 — "35 file pages": unverifiable.** `repowise health`/`context` expose file
+**P4: "35 file pages": unverifiable.** `repowise health`/`context` expose file
 counts (62 analyzable; 74 in inventory excluded) but not "35 pages". Low stakes.
 
 ---
@@ -122,9 +122,9 @@ writes only its own findings doc, so there is no write conflict.
 
 | group | needs to read (owner) | why |
 |---|---|---|
-| A | `cli.py` (C) — `pgrep_count`/`_server_argv`/`_is_server_process` | A1's ssh-wrapper class has a second, independent guard here |
-| B | `supervisor.py` (A) — `forward:466`, `handle_connection:489` | B5's second call path; also `agent.py` (nobody) for B3 |
-| C | `registry.py` (nobody) — `context_window:169` | C1's "enforced/trained window" half is read here, not in C's files |
+| A | `cli.py` (C): `pgrep_count`/`_server_argv`/`_is_server_process` | A1's ssh-wrapper class has a second, independent guard here |
+| B | `supervisor.py` (A): `forward:466`, `handle_connection:489` | B5's second call path; also `agent.py` (nobody) for B3 |
+| C | `registry.py` (nobody): `context_window:169` | C1's "enforced/trained window" half is read here, not in C's files |
 
 **Hypothesis answerability per group:**
 - Group A: A2–A5 fully answerable inside `pair.py`/`supervisor.py`/`shell.py`.
@@ -132,7 +132,7 @@ writes only its own findings doc, so there is no write conflict.
 - Group B: B1, B4 fully answerable (`Reply`/`chat` error shaping at
   `api.py:22-96`; `wait_port` connect-only contract at `api.py:107-116`).
   B2 and B3 only partially: no retry/serialization exists in `api.py` or
-  `agentclient.py` (neither `_post` nor `command` retries — `[INFERENCE]` the
+  `agentclient.py` (neither `_post` nor `command` retries: `[INFERENCE]` the
   duplicated-side-effect risk, if any, lives in `agent.py:_supervisor_verb` /
   `agentcli._lifecycle`, outside B's files). B3's accept/leak half is not in B's
   file set.
@@ -142,7 +142,7 @@ writes only its own findings doc, so there is no write conflict.
   (`_effective_prefill_step` at `models.py:695` is the existing instance of the
   "measures one thing" class).
 
-**Missed high-risk areas given the health data — yes, one:**
+**Missed high-risk areas given the health data: yes, one:**
 `repowise` ranks `sync.py` third-worst (5.54, CCN 25, the highest CCN in the
 table), and it is the ONLY one of the four lowest-scoring files left unassigned
 (`cli.py` 3.72 → C, `pair.py` 4.67 → A, `sync.py` 5.54 → nobody,
@@ -151,7 +151,7 @@ exchange with the peer under rotation) is also squarely a B-class correctness
 surface. The plan's grounding quotes the finding and then assigns nothing to it.
 
 Other unowned files, by descending risk: `agent.py` (626), `kinds.py` (285,
-writes `defaults.json` — the exact known-bad surface), `registry.py` (281),
+writes `defaults.json`: the exact known-bad surface), `registry.py` (281),
 `store.py` (193, the atomic-write primitive every writer leans on),
 `control.py` (101, the supervisor's auth path), `packed.py` (169),
 `discover.py` (316), `proc.py` (54). Roughly 4,250 of 12,114 production lines
@@ -161,10 +161,10 @@ writes `defaults.json` — the exact known-bad surface), `registry.py` (281),
 
 ## 4. Plan assertions the code does not support
 
-1. **"…and the node agent" (flow area 2, Group B's scope)** — the node agent
+1. **"…and the node agent" (flow area 2, Group B's scope)**: the node agent
    (`agent.py`) is real code but is not in any group's file list. Contradiction
    between the plan's narrative and its group table (P1).
-2. **Hypothesis A5 wording — "idle accounting (`Idle.touch`/`should_evict`)
+2. **Hypothesis A5 wording: "idle accounting (`Idle.touch`/`should_evict`)
    drops a request in flight."** The code already guards the obvious case:
    `supervisor.py:99-105` returns False while `in_flight > 0`, and
    `handle_connection` wraps forward in `idle.begin()/end()`
@@ -175,10 +175,10 @@ writes `defaults.json` — the exact known-bad surface), `registry.py` (281),
 3. **Hypothesis B2 assumes a retry exists.** Neither `api._post` (`api.py:37`)
    nor `agentclient.command` (`agentclient.py:258`) retries anything; both are
    single-shot by construction. If the class is to be hunted, its home is the
-   agent→supervisor verb forwarding (`agent.py:402-459`) — again outside B's
+   agent→supervisor verb forwarding (`agent.py:402-459`): again outside B's
    file list. Not wrong, just mis-targeted (P3).
 4. **C5's motivating instance ("RSS lies for MLX") is already gone from the
-   code** — no `ps` RSS read survives in `src/`; `ps` reports on-disk model
+   code**: no `ps` RSS read survives in `src/`; `ps` reports on-disk model
    bytes and Metal working-set ceilings via `mx.device_info()` / the MLX probe.
    The class (a probe measuring one thing and reporting another) still has live
    instances (`_effective_prefill_step` stale-env window at `models.py:695-725`,
@@ -189,26 +189,26 @@ writes `defaults.json` — the exact known-bad surface), `registry.py` (281),
 
 ## 5. Disproven hypotheses about the plan itself
 
-- **"The plan forgot `cli.py`, the worst-scoring file"** — disproven;
+- **"The plan forgot `cli.py`, the worst-scoring file"**: disproven;
   `cli.py` is Group C's, and C's hypotheses target its ps/list path
   (`servable_context:577`, `_context_cell:295`, `_check_duplicate_servers:1131`).
-- **"The hotspot pair (`pair.py`, `supervisor.py`) is unassigned"** — disproven;
+- **"The hotspot pair (`pair.py`, `supervisor.py`) is unassigned"**: disproven;
   both are Group A, and all 13 symbols the plan cites in them resolve.
-- **"The grounding numbers are stale or wrong"** — disproven; every number in
+- **"The grounding numbers are stale or wrong"**: disproven; every number in
   §1.2 matches live `repowise health` / `repowise context` output at `aa4d7c4`.
-- **"Two groups share a file"** — disproven; the three lists are disjoint, and
+- **"Two groups share a file"**: disproven; the three lists are disjoint, and
   the findings-doc write targets are distinct per group.
 
 ## 6. Verdict
 
 **Correct-then-proceed.** The plan's factual layer (lines, symbols, health data,
-history) is fully accurate — verified claim-by-claim above, zero errors in ~30
+history) is fully accurate: verified claim-by-claim above, zero errors in ~30
 file:line citations. Before the groups start, apply two corrections:
 
 1. Assign `agent.py` to Group B (it completes flow area 2 and makes B3, B4, B5
    answerable in-set), and have the security-auditor's token-side review read
    Group A's `launchd.py` alongside it.
-2. Assign `sync.py` to a group (or an explicit out-of-scope note) — it is the
+2. Assign `sync.py` to a group (or an explicit out-of-scope note): it is the
    only grounded, top-4-worst-score file with no owner.
 
 Optionally reword B2 (its subject is agent→supervisor forwarding, not the
