@@ -66,6 +66,17 @@ TOKEN_MODE = 0o600
 DEFAULT_IDLE_SECONDS = 300
 
 
+#: How long one `launchctl` round trip may take before launchd is called wedged.
+#:
+#: `print`/`bootstrap`/`bootout` are synchronous RPCs into a local daemon; a
+#: healthy one answers in tens of milliseconds, so this is a hang detector with
+#: ~3 orders of magnitude of headroom rather than a work budget. 30 s is the
+#: bound the rest of the control plane already gives a possibly-wedged remote
+#: (`pair`'s `pkill`/`pgrep` probes), so a stuck daemon is bounded the same way
+#: everywhere and `doctor` reports it instead of hanging.
+LAUNCHCTL_TIMEOUT = 30.0
+
+
 class TokenRefused(RuntimeError):
     """An existing token is too permissive to keep and too precious to replace."""
 
@@ -438,7 +449,7 @@ def _bootout(label: str) -> None:
 
 
 def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedProcess:
-    """One launchctl call; a missing binary is a returncode, not a traceback.
+    """One launchctl call; a missing or wedged launchctl is a returncode, not a traceback.
 
     Output is captured by DEFAULT, because `bootstrap` prints a job summary that
     used to be swallowed and would otherwise be dumped into `mlxshard autostart
@@ -448,14 +459,34 @@ def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedPro
     `FileNotFoundError` for it. Synthesising a non-zero result keeps `doctor`
     and `agent status` from tracebacking on a Linux box — the caller's
     "not loaded / refused" path then says so in its own words.
+
+    Every verb used here (`print`, `bootstrap`, `bootout`) is a round trip to
+    launchd that answers in milliseconds, so `LAUNCHCTL_TIMEOUT` is a hang
+    detector rather than a work budget: past it the daemon itself is wedged and
+    no amount of waiting helps. A `TimeoutExpired` becomes the same shape of
+    non-zero result, so no caller learns a second failure mode. (A `kickstart`
+    would be the exception — it waits for the job to start — and should pass its
+    own bound rather than inherit this one.)
     """
+    argv = ["launchctl", *args]
     try:
         return subprocess.run(
-            ["launchctl", *args], capture_output=capture_text, text=capture_text, check=False
+            argv,
+            capture_output=capture_text,
+            text=capture_text,
+            check=False,
+            timeout=LAUNCHCTL_TIMEOUT,
         )
     except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127, "", "launchctl: command not found")
+    except subprocess.TimeoutExpired:
+        # 124 is what `timeout(1)` reports, so a shell caller reads the same thing.
+        verb = args[0] if args else "launchctl"
         return subprocess.CompletedProcess(
-            ["launchctl", *args], 127, "", "launchctl: command not found"
+            argv,
+            124,
+            "",
+            f"launchctl {verb}: timed out after {LAUNCHCTL_TIMEOUT:g}s",
         )
 
 

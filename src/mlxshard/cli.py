@@ -1153,16 +1153,6 @@ def _server_argv(api_port: int | None = None) -> list[str]:
     return answer
 
 
-def pgrep_count(pattern: str) -> int:
-    """How many processes match a pattern. 0 when pgrep finds none."""
-    import subprocess
-
-    out = subprocess.run(
-        ["pgrep", "-f", pattern], capture_output=True, text=True, check=False
-    ).stdout
-    return len([line for line in out.splitlines() if line.strip()])
-
-
 def cmd_autostart(action: str = "status", idle: int = launchd.DEFAULT_IDLE_SECONDS) -> int:
     """Install, remove or report the boot-time supervisor."""
     from . import agentcli, launchd
