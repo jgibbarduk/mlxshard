@@ -1,0 +1,156 @@
+/* Starlight theme, built from the same four mascot colours as the landing page
+ * (`src/styles/tokens.css` is the source of truth; these are its Starlight
+ * equivalents, because Starlight themes itself through `--sl-color-*`).
+ *
+ * Only the dark theme is defined. Starlight's default is a light theme with a
+ * dark override; a docs site for a machine-room tool that ships one aesthetic
+ * should not hand a reader a white page at midnight, so the light selectors are
+ * pinned to the dark values instead of being left to drift.
+ */
+
+:root,
+:root[data-theme='light'],
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --sl-color-bg: #0e1116;
+  --sl-color-bg-nav: #090c10;
+  --sl-color-bg-sidebar: #090c10;
+  --sl-color-bg-inline-code: #1c232d;
+  --sl-color-bg-accent: #f5b544;
+
+  /* Gray ramp: warm brown, not neutral grey. 1 = lightest text, 6 = deepest. */
+  --sl-color-white: #f5e9d6;
+  --sl-color-gray-1: #f5e9d6;
+  --sl-color-gray-2: #cfd8e2;
+  --sl-color-gray-3: #9aa7b5;
+  --sl-color-gray-4: #71808f;
+  --sl-color-gray-5: #33404f;
+  --sl-color-gray-6: #232c38;
+  --sl-color-gray-7: #151a22;
+  --sl-color-black: #090c10;
+
+  --sl-color-hairline: #232c38;
+  --sl-color-hairline-light: #33404f;
+  --sl-color-hairline-shade: #151a22;
+
+  --sl-color-text: #cfd8e2;
+  --sl-color-text-accent: #f5b544;
+  --sl-color-text-invert: #0e1116;
+
+  /* Accent ramp, from the fur's mid amber up to a text-safe highlight. */
+  --sl-color-accent-low: #2b2110;
+  --sl-color-accent: #c98a1c;
+  --sl-color-accent-high: #f5b544;
+
+  /* Semantic colours collapse onto the one accent plus the status trio, so a
+   * stray asides type cannot introduce a hue the mascot never had. */
+  --sl-color-blue: #c98a1c;
+  --sl-color-blue-low: #2a1e0c;
+  --sl-color-blue-high: #f5b544;
+  --sl-color-purple: #c98a1c;
+  --sl-color-purple-low: #2a1e0c;
+  --sl-color-purple-high: #f5b544;
+  --sl-color-orange: #f5b544;
+  --sl-color-orange-low: #2a1e0c;
+  --sl-color-orange-high: #f6efe2;
+  --sl-color-green: #8fd9a8;
+  --sl-color-green-low: #16241c;
+  --sl-color-green-high: #bdebcb;
+  --sl-color-red: #f2796a;
+  --sl-color-red-low: #33140f;
+  --sl-color-red-high: #ffb3a7;
+
+  --sl-font: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --sl-font-mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sl-content-width: 46rem;
+}
+
+/* Body text sits one step warmer and lighter than Starlight's default; code
+ * and tables keep the mono face so numbers line up in columns. */
+.sl-markdown-content {
+  font-size: 1rem;
+  line-height: 1.68;
+}
+
+/* Links in prose are amber, underlined. The contrast hue on this site is the ink
+ * itself (navy), which a link cannot be — it would vanish into the ground — so
+ * the affordance is the underline rather than a second hue. */
+.sl-markdown-content a:not(:where(.not-content *)) {
+  color: var(--sl-color-accent-high);
+  text-underline-offset: 0.18em;
+  text-decoration-color: rgba(245, 181, 68, 0.42);
+}
+
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+  text-decoration-color: currentColor;
+}
+
+/* Inline code: readable against prose without a second background token. */
+.sl-markdown-content :not(pre) > code {
+  background: #1c232d;
+  border: 1px solid #232c38;
+  padding: 0.12em 0.36em;
+  border-radius: 5px;
+  font-size: 0.875em;
+}
+
+/* Tables: the same chrome as the landing page's benchmark tables. */
+.sl-markdown-content table {
+  font-size: 0.9rem;
+}
+
+.sl-markdown-content th {
+  font-family: var(--sl-font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #71808f;
+}
+
+/* The hero on a splash page (the docs index) uses the amber gradient. */
+.hero {
+  background:
+    radial-gradient(620px 320px at 12% -40%, rgba(245, 181, 68, 0.12), transparent 70%),
+    transparent;
+  padding-block: 1.5rem 0.5rem;
+}
+
+/* Search and site-title chrome. */
+button[data-open-button] {
+  border-color: #232c38;
+}
+
+.header {
+  border-bottom-color: #232c38;
+}
+
+.sidebar-pane {
+  border-inline-end-color: #232c38;
+}
+
+/* Active sidebar item: amber text on the raised surface, plus a left rule. */
+.sidebar-content a[aria-current='page'] {
+  background: #1c232d;
+  color: #f5b544;
+  box-shadow: inset 2px 0 0 #f5b544;
+}
+
+/* Asides: keep Starlight's geometry, retint the borders. */
+.starlight-aside {
+  border-radius: 10px;
+}
+
+/* Splash hero: Starlight's default h1 is sized for a page title, but the splash
+   title is a headline that wraps at any normal width. Cap it so the tagline and
+   the actions stay above the fold. */
+.hero h1 {
+  font-size: clamp(2rem, 3.4vw, 2.75rem);
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+}
+
+.hero .tagline {
+  font-size: 1.0625rem;
+  color: var(--sl-color-gray-3);
+}

@@ -1,0 +1,129 @@
+---
+title: Install
+description: Set up one Mac end to end — serving venv, node agent, autostart, then doctor.
+---
+import { Aside, Steps, FileTree } from '@astrojs/starlight/components';
+
+
+## Before you start
+
+| Requirement | Why |
+|---|---|
+| macOS, Apple Silicon | MLX needs Metal; there is no fallback |
+| Python 3.11+ | the tool's own interpreter floor |
+| `uv` | builds the serving venv and installs the tool |
+| ~15 GB free per model | weights are large and are not deleted for you |
+
+## One command
+
+<Steps>
+
+1. Install the tool. This puts `shardly` (and `mlxshard`) on your `PATH`.
+
+   ```sh
+   uv tool install git+https://gitlab.com/devbytesuk/shardly
+   ```
+
+   From a checkout, which is what contributors want — edits take effect with no
+   reinstall:
+
+   ```sh
+   git clone https://gitlab.com/devbytesuk/shardly && cd shardly
+   uv tool install -e .
+   ```
+
+   The package is not on PyPI yet; `uv tool install mlxshard` will fail until it
+   is published.
+
+2. Set the Mac up.
+
+   ```sh
+   shardly install
+   ```
+
+3. Read the report. `install` finishes by running `doctor`, which exits non-zero if
+   anything is wrong.
+
+</Steps>
+
+`install` does four things, in order:
+
+| Step | What it creates |
+|---|---|
+| serving venv | `~/mlxshard/.venv`, from `runtime-requirements.lock` — the interpreter that runs MLX |
+| node agent | the LaunchAgent and `~/mlx-cluster/agent.token` |
+| autostart | the supervisor LaunchAgent, which loads a model on the first request |
+| doctor | the checks, and their verdict |
+
+Every step is idempotent. Re-running `install` repairs a partial install rather than
+duplicating one, and the venv is skipped when its interpreter already answers.
+
+## Look before you leap
+
+`--dry-run` prints the plan and writes nothing:
+
+```sh
+shardly install --dry-run
+```
+
+## Change the idle timeout
+
+The supervisor unloads the model after five idle minutes by default. To never unload it:
+
+```sh
+shardly install --idle 0
+```
+
+Or change it on the autostart agent alone:
+
+```sh
+shardly autostart --action install --idle 900
+```
+
+<Aside type="caution" title="The venv step needs PyPI">
+  `install` builds the serving venv from `runtime-requirements.lock`. If that fails, the
+  long form is two commands, and the error it prints is the one to act on:
+
+  ```sh
+  uv venv --python 3.12 ~/mlxshard/.venv
+  uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
+  ```
+</Aside>
+
+## What is on disk afterwards
+
+<FileTree>
+- ~/mlxshard/
+  - .venv/ the serving interpreter: MLX, mlx_lm, mflux
+- ~/mlx-cluster/
+  - models/ one directory per model
+  - logs/ one file per process
+  - registry.json what is known and what it proved
+  - config.json the peer, if you set one
+  - agent.token mode 0600
+- ~/Library/LaunchAgents/
+  - local.mlxshard.supervisor.plist
+  - net.dingous.mlxshard-agent.plist
+</FileTree>
+
+## Verify
+
+```sh
+shardly doctor
+```
+
+```
+servers: none leaked
+memory: 72% of swap allocated
+agent: loaded and answering — peer me@10.99.0.2
+generate: one token in reply
+```
+
+A healthy single-Mac install has no peer, so `agent` reports what it finds rather than
+failing. If `doctor` exits `1`, it names the check that failed — see
+[Troubleshooting](/docs/troubleshooting/).
+
+## Next
+
+- [Pull a model](/docs/models/pull/)
+- [Set up the second Mac](/docs/two-macs/setup/)

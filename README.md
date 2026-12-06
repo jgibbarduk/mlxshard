@@ -7,6 +7,9 @@
 **mlxshard** is a local model server with a small command surface, for coding
 agents.
 
+**[Documentation and install guide → shardly.dev](https://shardly.dev)** — the same
+tool under its brand name. `shardly` and `mlxshard` are one binary.
+
 ![Topology: a coding agent talks HTTP to the supervisor on :8420, which starts
 mlx_lm.server rank 0 on :8421; rank 1 on a peer Mac joins over the Thunderbolt ring
 only when a model is too large for one Mac](docs/assets/topology.svg)
@@ -23,10 +26,15 @@ Requires macOS on Apple Silicon, Python 3.11 or newer, and [uv](https://docs.ast
 One command sets up a Mac: it builds the serving venv, installs the node agent,
 installs the boot-time supervisor, and finishes by running `doctor`.
 
+The package is not on PyPI yet, so install from the repository:
+
 ```sh
-uv tool install -e .          # puts mlxshard on PATH
-mlxshard install              # venv, agent, autostart, then doctor
+uv tool install git+https://gitlab.com/devbytesuk/shardly   # puts shardly on PATH
+shardly install                                             # venv, agent, autostart, doctor
 ```
+
+`shardly` and `mlxshard` are the same binary. Installing from a checkout instead
+(`uv tool install -e .`) makes edits take effect with no reinstall.
 
 `mlxshard install --dry-run` prints the plan and writes nothing. Each step is
 idempotent, so re-running it repairs a partial install rather than duplicating

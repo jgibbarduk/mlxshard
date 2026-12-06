@@ -1,0 +1,73 @@
+---
+title: Files and paths
+description: Everything the tool creates, and what each file is for.
+---
+import { Aside, FileTree } from '@astrojs/starlight/components';
+
+
+<FileTree>
+- ~/mlxshard/
+  - .venv/ the serving interpreter: MLX, mlx_lm, mflux, the speech runtime
+- ~/mlx-cluster/
+  - models/ one directory per model, same absolute path on both Macs
+  - logs/ one file per process
+  - registry.json what is known, and what each model proved
+  - config.json the peer, and any overrides
+  - hosts.json the ring's addresses, rewritten on every start
+  - agent.token mode 0600, shared between the pair
+  - benchmarks.db history for `shardly history`
+  - removed.json tombstones, so a deleted model is not re-listed
+- ~/Pictures/mlxshard/ generated images
+- ~/Music/mlxshard/ generated speech
+- ~/Movies/mlxshard/ generated video
+- ~/Library/LaunchAgents/
+  - local.mlxshard.supervisor.plist
+  - net.dingous.mlxshard-agent.plist
+- ~/.omp/agent/
+  - models.yml the `mlx-shard` provider block
+- ~/.config/zed/
+  - settings.json the `mlx` provider, when Zed is used
+</FileTree>
+
+## The registry
+
+`~/mlx-cluster/registry.json` maps a model name to what is known about it:
+
+```json
+{
+  "Qwen3-Coder-30B-A3B-Instruct-3bit": {
+    "repo": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit",
+    "path": "/Users/you/mlx-cluster/models/Qwen3-Coder-30B-A3B-Instruct-3bit",
+    "verified_at": "2026-11-27T03:41:02",
+    "gates": { "load": "pass", "generate": "pass", "tools": "pass",
+               "context": "pass", "memory": "pass" }
+  }
+}
+```
+
+It is a plain JSON file, and it is the only record of what a model proved. `list` reads
+it; `test` writes it; `use` refuses anything without a passing entry.
+
+<Aside type="caution" title="Hand-editing it does not verify a model">
+  Setting `verified_at` by hand makes `use` accept a model that never ran its gates. The
+  gates are the tool; the file is only the receipt.
+</Aside>
+
+## hosts.json is rewritten, not trusted
+
+The Thunderbolt link uses link-local addresses (`169.254.x` / `10.99.x`) that change
+between boots. `hosts.json` is regenerated from the live interfaces on every start. A
+stale address in it produces `Couldn't bind socket (error: 49)`, which reads like a missing
+cable but is a stale file.
+
+## The model path must match on both Macs
+
+Both ranks are launched with the same `--model` string, and that path travels through the
+model's collective. A model at a different path on the peer does not fail cleanly — it
+hangs. `MLX_PEER_ROOT` is the only supported difference, and a local symlink is how a
+single Mac makes the shared path resolve.
+
+## Next
+
+- [Environment variables](/docs/reference/env/)
+- [How it serves](/docs/reference/how-it-serves/)

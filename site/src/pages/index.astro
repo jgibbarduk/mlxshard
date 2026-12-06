@@ -1,0 +1,345 @@
+---
+// The landing page. Hand-authored rather than Starlight's splash template:
+// a splash page is a doc page with a hero, and this needs a different rhythm.
+// A static route outranks Starlight's `[...slug]`, so no config is needed to win
+// the `/` path — just don't put an `index.md` in the docs collection.
+import '../styles/landing.css';
+import logo from '../assets/logo-mark.svg';
+import mascot from '../assets/mascot.png';
+
+// Not on PyPI yet, so the install line points at the repository. Replace
+// with the plain package name the day it is published.
+const install = `uv tool install git+https://gitlab.com/devbytesuk/shardly
+shardly install`;
+
+const facts = [
+  ['60', 'tok/s', 'decode on one M4 Pro', 'Qwen3-Coder-30B, 3-bit'],
+  ['1.32×', '', 'prefill when sharded', '4,500-token prompt, two Macs'],
+  ['24k', 'tokens', 'served context', 'sized to the KV cache that fits'],
+  ['5', 'gates', 'before a model is usable', 'load, generate, tools, context, memory'],
+];
+
+const benchmarks = [
+  { model: 'Qwen3-Coder-30B-A3B', single: '59.79', shard: '48.34', ratio: '0.81×', kind: 'decode, 600 tok' },
+  { model: 'GLM-4.7-Flash-4bit', single: '51.81', shard: '36.64', ratio: '0.71×', kind: 'decode, 600 tok' },
+  { model: 'Qwen3-Coder-30B-A3B', single: '8.29s', shard: '6.27s', ratio: '1.32×', kind: 'prefill, 4,500 tok' },
+  { model: 'GLM-4.7-Flash-4bit', single: '12.30s', shard: '10.07s', ratio: '1.22×', kind: 'prefill, 4,500 tok' },
+];
+
+const docs = [
+  ['Install', 'One command per Mac', '/docs/install/'],
+  ['Quickstart', 'Pull, test, use', '/docs/quickstart/'],
+  ['The gates', 'What "verified" means', '/docs/models/gates/'],
+  ['Two Macs', 'Peer setup and the ring', '/docs/two-macs/setup/'],
+  ['Context windows', 'Why 24k, not 262k', '/docs/models/context/'],
+  ['omp', 'Point the agent at it', '/docs/clients/omp/'],
+  ['CLI', 'Every command', '/docs/reference/cli/'],
+  ['Troubleshooting', 'When it will not answer', '/docs/troubleshooting/'],
+];
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>shardly — one MLX model on your Mac, or across two</title>
+    <meta
+      name="description"
+      content="shardly pulls MLX weights, proves the model can serve a coding agent, runs it behind an OpenAI-compatible endpoint, and points your editor at it. One Mac is a complete install; a second Mac is used only for models too large for one."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="canonical" href="https://shardly.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="shardly — one MLX model on your Mac, or across two" />
+    <meta
+      property="og:description"
+      content="Local model serving for coding agents on Apple Silicon. Pull, verify, serve, and point your agent at it."
+    />
+    <meta property="og:url" content="https://shardly.dev/" />
+    <meta property="og:image" content="https://shardly.dev/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0b0c0e" />
+    <script type="application/ld+json" set:html={JSON.stringify({
+      '@context': 'https://schema.org',
+      '@type': 'SoftwareApplication',
+      name: 'shardly',
+      applicationCategory: 'DeveloperApplication',
+      operatingSystem: 'macOS (Apple Silicon)',
+      description:
+        'Local MLX model server with verification gates, an OpenAI-compatible endpoint, and optional two-Mac pipeline sharding.',
+      url: 'https://shardly.dev/',
+      license: 'https://opensource.org/licenses/MIT',
+      offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+      codeRepository: 'https://gitlab.com/devbytesuk/shardly',
+    })} />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-in">
+        <a class="brand" href="/"><img src={logo.src} alt="" width="26" height="26" /> shardly</a>
+        <nav class="nav-links">
+          <a href="/docs/">Docs</a>
+          <a href="/docs/two-macs/benchmarks/">Benchmarks</a>
+          <a class="nav-star" href="https://gitlab.com/devbytesuk/shardly">GitLab</a>
+          <a class="nav-cta" href="/docs/install/">Install</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <div class="wrap hero">
+        <div>
+          <span class="eyebrow">Apple Silicon · MLX · MIT</span>
+          <h1>A model too big for one Mac is still <em>your</em> model.</h1>
+          <p class="lede">
+            <strong>shardly</strong> runs MLX models locally behind an OpenAI-compatible
+            endpoint, on one Mac or <strong>pipeline-sharded across two</strong> — and refuses to
+            hand your coding agent a model it has not proven can serve one.
+          </p>
+
+          <div class="install">
+            <div class="install-bar">
+              <span>terminal</span>
+              <button class="copy" data-copy={install} type="button">copy</button>
+            </div>
+            <pre><span class="c"># the tool itself: no MLX, no torch, ~2 dependencies</span>
+<span class="p">$</span> uv tool install git+https://gitlab.com/devbytesuk/shardly
+<span class="p">$</span> shardly install   <span class="c"># venv, agent, autostart, doctor</span></pre>
+          </div>
+
+          <div class="hero-actions">
+            <a href="/docs/quickstart/">Quickstart →</a>
+            <a href="/docs/models/gates/">What the gates prove →</a>
+            <a href="https://gitlab.com/devbytesuk/shardly">Source</a>
+          </div>
+        </div>
+
+        <div class="hero-art">
+          <img src={mascot.src} alt="A small otter holding a glowing processor" width="443" height="713" />
+        </div>
+      </div>
+
+      <div class="wrap">
+        <div class="facts">
+          {facts.map(([big, unit, label, sub]) => (
+            <div>
+              <b>{big}<span>{unit ? ` ${unit}` : ''}</span></b>
+              <small>{label}</small>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <section>
+        <div class="wrap">
+          <p class="kicker">Three commands</p>
+          <h2>Pull it. Prove it. Use it.</h2>
+          <p class="section-lede">
+            Downloading weights is the easy half. The other half is knowing the model will answer
+            an agent's first request, which is 30,000 tokens of tool schemas before you type
+            anything. <code>test</code> settles that before <code>use</code> can be reached.
+          </p>
+
+          <div class="grid3">
+            <div class="card">
+              <span class="num">01</span>
+              <h3><code>shardly pull</code></h3>
+              <p>
+                Fetches MLX weights to <code>~/mlx-cluster/models</code>, on both Macs when a peer
+                is set. Idempotent, and refuses when the disk is short rather than filling it.
+              </p>
+            </div>
+            <div class="card">
+              <span class="num">02</span>
+              <h3><code>shardly test</code></h3>
+              <p>
+                Runs the gates on whichever machines will actually serve it: load, generate, a real
+                tool call, a context-sized prompt, and per-rank memory with KV headroom.
+              </p>
+            </div>
+            <div class="card">
+              <span class="num">03</span>
+              <h3><code>shardly use</code></h3>
+              <p>
+                Starts the server on a verified model and rewrites the provider block in your
+                agent's config. It refuses a model that has not passed.
+              </p>
+            </div>
+          </div>
+
+          <div class="term" style="margin-top:22px">
+            <div class="term-bar"><i></i><i></i><i></i></div>
+            <pre><span class="sig">$</span> <span class="cmd">shardly list</span>
+NAME                              SIZE     PLAN      CONTEXT                    VERIFIED
+Qwen3-Coder-30B-A3B-Instruct-3bit 13.4 GB  single    24000 (trim agent prompt)  yes
+GLM-4.7-Flash-MLX-4bit            16.9 GB  pipeline  24000 (trim agent prompt)  yes
+
+<span class="sig">$</span> <span class="cmd">shardly doctor</span>
+servers: none leaked
+memory: 72% of swap allocated
+agent: loaded and answering — peer me@10.99.0.2
+generate: <span class="good">one token in reply</span></pre>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <div class="wrap">
+          <p class="kicker">Two Macs, one model</p>
+          <h2>Sharding is for the models that do not fit, not the ones that do.</h2>
+          <p class="section-lede">
+            A 16.9 GB checkpoint does not load into a 16 GiB Mac. Sharded across a 24 GiB and a
+            16 GiB machine it runs — costing about a fifth of decode speed, because every token
+            crosses the link, and gaining it back on prompt processing.
+          </p>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr><th>Model</th><th>Measure</th><th>Single Mac</th><th>Sharded</th><th>Ratio</th></tr>
+              </thead>
+              <tbody>
+                {benchmarks.map((b) => (
+                  <tr>
+                    <td class="mono">{b.model}</td>
+                    <td>{b.kind}</td>
+                    <td class="num">{b.single}</td>
+                    <td class="num">{b.shard}</td>
+                    <td class="num"><span class={b.ratio.startsWith('1') ? 'best' : ''}>{b.ratio}</span></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p style="color:var(--faint);font-size:13px;margin:12px 0 0">
+            Measured on an M4 Pro 24 GiB paired with an M4 16 GiB, over Thunderbolt.{' '}
+            <a href="/docs/two-macs/benchmarks/" style="border-bottom:1px solid var(--border-bright)">Full benchmark notes →</a>
+          </p>
+        </div>
+      </section>
+
+      <section>
+        <div class="wrap grid2">
+          <div>
+            <p class="kicker">Verification</p>
+            <h2>“It loaded” is not “it works”.</h2>
+            <p class="section-lede" style="margin-bottom:0">
+              A sharded pair whose second rank has died still answers <code>/health</code> with 200
+              and still lists <code>/v1/models</code>. Only a completion tells you it is broken.
+              That is why <code>doctor</code> generates a token instead of probing a route.
+            </p>
+          </div>
+          <div class="table-scroll">
+            <table>
+              <thead><tr><th>Gate</th><th>Proves</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">load</td><td>Every rank loads the same weights and joins the ring</td></tr>
+                <tr><td class="mono">generate</td><td>A real completion returns text and a stop reason</td></tr>
+                <tr><td class="mono">tools</td><td>A tool call parses into <code>tool_calls</code></td></tr>
+                <tr><td class="mono">context</td><td>An agent-sized prompt completes at the served window</td></tr>
+                <tr><td class="mono">memory</td><td>Per-rank weights fit Metal with room for KV cache</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <div class="wrap">
+          <p class="kicker">The honest part</p>
+          <h2>Context windows are a lie you can measure.</h2>
+          <p class="section-lede">
+            A model advertising 262,000 tokens served 20,679 on this pair, because weights take most
+            of the Metal working set and attention memory binds before the KV cache does.{' '}
+            <code>shardly list</code> reports the window each model really holds here, and{' '}
+            <code>use</code> warns when an agent needs more.
+          </p>
+          <div class="grid3">
+            <div class="card">
+              <h3>Advertised</h3>
+              <p><code>262,144</code> tokens — what the checkpoint's config says.</p>
+            </div>
+            <div class="card">
+              <h3>Served</h3>
+              <p><code>24,000</code> — 8-bit KV with small prefill steps, past the swap guard halved.</p>
+            </div>
+            <div class="card">
+              <h3>Required</h3>
+              <p><code>~30,000</code> — an agent's tool schemas, before it reads your prompt.</p>
+            </div>
+          </div>
+          <p style="color:var(--faint);font-size:13px;margin:16px 0 0">
+            The gap is the client's to close: trimming MCP servers from 12 to 4 took omp's first
+            request from 31,565 tokens to 18,105 on identical weights.{' '}
+            <a href="/docs/clients/prompt-size/" style="border-bottom:1px solid var(--border-bright)">The measurements →</a>
+          </p>
+        </div>
+      </section>
+
+      <section>
+        <div class="wrap">
+          <p class="kicker">Documentation</p>
+          <h2>Start where you are.</h2>
+          <div class="docs-grid">
+            {docs.map(([title, sub, href]) => (
+              <a href={href}><b>{title}</b><span>{sub}</span></a>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <div class="wrap">
+          <div class="shard-note">
+            <img src={mascot.src} alt="shardly mascot" width="443" height="713" />
+            <div>
+              <p>
+                <strong>The otter.</strong> Otters hold hands so they do not drift apart. Rank 0
+                and rank 1 hold the same collective for the same reason: if they drift, generation
+                hangs instead of failing loudly.
+              </p>
+              <p>Drawn locally, with the image model shardly serves.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot-in">
+        <div>
+          <span class="foot-brand"><img src={logo.src} alt="" width="20" height="20" /> shardly</span>
+          <p style="margin:8px 0 0">MIT licensed. Built for macOS on Apple Silicon.</p>
+        </div>
+        <nav>
+          <a href="/docs/">Docs</a>
+          <a href="/docs/reference/cli/">CLI</a>
+          <a href="https://gitlab.com/devbytesuk/shardly">GitLab</a>
+          <a href="https://gitlab.com/devbytesuk/shardly/-/issues">Issues</a>
+        </nav>
+      </div>
+    </footer>
+
+    <script>
+      // Copy the install block. No framework: one delegated listener.
+      document.addEventListener('click', async (event) => {
+        const button = event.target instanceof Element && event.target.closest('.copy');
+        if (!(button instanceof HTMLButtonElement)) return;
+        const text = button.dataset.copy ?? '';
+        try {
+          await navigator.clipboard.writeText(text);
+          button.dataset.copied = '';
+          button.textContent = 'copied';
+          setTimeout(() => {
+            delete button.dataset.copied;
+            button.textContent = 'copy';
+          }, 1600);
+        } catch {
+          // Clipboard permission denied: select the block so the reader can copy it.
+          const pre = button.closest('.install')?.querySelector('pre');
+          if (pre) getSelection()?.selectAllChildren(pre);
+        }
+      });
+    </script>
+  </body>
+</html>

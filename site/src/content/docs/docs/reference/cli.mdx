@@ -1,0 +1,250 @@
+---
+title: CLI
+description: Every command and its flags, generated from the tool's own help output.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+Both `shardly` and `mlxshard` are the same binary. The site uses `shardly`; the package
+and the Python module are still called `mlxshard`.
+
+## At a glance
+
+| Command | Does |
+|---|---|
+| `pull <repo>` | download weights, to both Macs when a peer is set |
+| `list` | models, their plan, and the window each can serve |
+| `discover` | MLX models on the Hub this pair could serve |
+| `show <name>` | one model's details and gate results |
+| `test <name>` | run the gates |
+| `use <name>` | serve a verified model and point the agent at it |
+| `serve [name]` | start the server, agent config untouched |
+| `ps` | what is running; `--check` also proves it can generate |
+| `run <prompt>` | one completion |
+| `rm <name>` | delete a model everywhere |
+| `stop` | stop both ranks and clear leaked servers |
+| `doctor` | leaked servers, swap, ports, agent, and a real generation |
+| `image` / `say` / `video` | one-shot media runtimes |
+| `install` | venv, agent, autostart, then doctor |
+| `peer` | copy this project to the second Mac |
+| `sync` | models and agent token between the Macs |
+| `agent` / `autostart` | the two LaunchAgents |
+| `editors` | point an editor at the running model |
+| `history` | recorded benchmark ratios |
+
+Everything below is the same list with flags.
+
+## Models
+
+### pull
+
+`pull <repo>` downloads an MLX model from Hugging Face, to the peer too when one is set.
+
+| Flag | Meaning |
+|---|---|
+| `--name` | local name; default is the repository's last segment |
+
+### list / ls
+
+Models known to the cluster, with architecture and proof state.
+
+| Column | Meaning |
+|---|---|
+| `NAME` | local name |
+| `SIZE` | on-disk size |
+| `ARCH` | the model's architecture, as MLX sees it |
+| `KIND` | text, image, speech, video, packed |
+| `LAYERS` | layer count, for text models |
+| `PLAN` | what `use` would decide: `single`, `pipeline`, `tensor`, `no-peer`, `unsupported` |
+| `CONTEXT` | the window this machine can actually serve |
+| `VERIFIED` | whether the gates passed, and when |
+
+### discover
+
+MLX models on the Hub this pair could serve. Read-only.
+
+| Flag | Meaning |
+|---|---|
+| `--sort` | `downloads` (default) or `recent` |
+| `--limit` | how many Hub entries to examine (default 40) |
+| `--since` | `YYYY-MM-DD`; drop repos last modified earlier |
+| `--json` | emit raw rows |
+
+### show
+
+Kind, runtime, repo, revision, path, context, and each gate's result.
+
+### test
+
+The gates for that model's kind.
+
+| Flag | Meaning |
+|---|---|
+| `--mode` | force `single` or `shard` |
+| `--context` | expected prompt tokens; sharding is chosen above `MLX_MODE_MIN_CONTEXT` |
+
+### use
+
+Restart the server on a verified model and rewrite the agent config.
+
+| Flag | Meaning |
+|---|---|
+| `--mode` | force `single` or `shard` |
+| `--context` | expected prompt tokens |
+
+### serve
+
+Start the server without touching the agent config.
+
+| Flag | Meaning |
+|---|---|
+| `--mode` | force `single` or `shard` |
+| `--context` | expected prompt tokens |
+
+### rm
+
+Delete the model everywhere, after stopping the server. Refuses while it is running.
+
+## Running
+
+### ps
+
+Which ranks are up, and whether the running mode matches the plan.
+
+| Flag | Meaning |
+|---|---|
+| `--check` | also confirm the server can generate. Slow; a request in flight makes it look like a failure, so it is opt-in |
+
+### run
+
+One completion against the running model.
+
+| Flag | Meaning |
+|---|---|
+| `--max-tokens` | output budget (default 1024) |
+
+### stop
+
+Stop every server, including ones that outlived an earlier command.
+
+### doctor
+
+Report leaked servers, swap pressure, port state and autostart. Exits `1` on a problem.
+
+## Media
+
+### image
+
+Generate one image with mflux and print where it went.
+
+| Flag | Meaning |
+|---|---|
+| `-o`, `--output` | destination PNG; default `~/Pictures/mlxshard/<name>.png` |
+| `--size` | `WxH`; 1024×1024 default, 512×512 is ~4× faster |
+| `--seed` | `-1` picks one and puts it in the filename, so a result is reproducible |
+| `--steps` | denoising steps; 8 is what the Turbo weights are distilled for |
+| `--model` | registered image model; default is the one `use` selected |
+| `--json` | emit the child's payload |
+
+### say
+
+Read one text aloud with Libra-TTS and write a 24 kHz WAV.
+
+| Flag | Meaning |
+|---|---|
+| `-o`, `--output` | destination; default `~/Music/mlxshard/<name>.wav` |
+| `--voice` | `nina` (default), `sofia`, `aliya`, `maya`, `omar`, `jon`, `bob`, `sam` |
+| `--seed` | same text and seed produce the same audio |
+| `--model` | registered speech model |
+| `--json` | emit the child's payload |
+
+### video
+
+Render one LTX-2.5 clip with sound.
+
+| Flag | Meaning |
+|---|---|
+| `-o`, `--output` | destination mp4; default `~/Movies/mlxshard/<name>.mp4` |
+| `--size` | `WxH`; 768×448 (480p) default, which is what fits a 24 GB Mac |
+| `--frames` | `0` lets the pack's DurationHead choose the length |
+| `--seed` | `-1` picks one and puts it in the filename |
+| `--model` | registered video model |
+| `--json` | emit the child's payload |
+
+## Setup
+
+### install
+
+Set this Mac up end to end: serving venv, node agent, autostart, then `doctor`.
+
+| Flag | Meaning |
+|---|---|
+| `--dry-run` | report what would be created, write nothing |
+| `--idle` | seconds before the supervisor unloads (default 300) |
+
+Idempotent. Re-running repairs a partial install rather than duplicating one.
+
+### peer
+
+Run **on the second Mac** to copy this project there over the link. Needs only `rsync`
+and `ssh`.
+
+| Flag | Meaning |
+|---|---|
+| `--action` | `bootstrap` |
+| `--source` | the other Mac, as an ssh target |
+| `--dry-run` | report what would be copied |
+
+### sync
+
+| Flag | Meaning |
+|---|---|
+| `--action` | `status` (default), `pull`, `mirror`, `prune`, `audit`, `token` |
+| `--models` | names to act on; default is every model the peer is missing |
+| `--dry-run` | show what would happen |
+
+### agent
+
+| Flag | Meaning |
+|---|---|
+| `--action` | `install`, `uninstall`, `status`, `reload`, `shutdown`, `token`, `start`, `stop` |
+
+`shutdown` is loopback-only, and takes no `--peer` target.
+
+### autostart
+
+| Flag | Meaning |
+|---|---|
+| `--action` | `install`, `remove`, `status` |
+| `--idle` | seconds without a request before unloading (default 300) |
+
+### supervisor
+
+Serve and unload the model after idle seconds unused. This is what the LaunchAgent runs;
+you rarely invoke it by hand.
+
+### editors
+
+| Flag | Meaning |
+|---|---|
+| `--action` | `status` (default), `zed` |
+
+### history
+
+Benchmark history and single-versus-shard mode ratios.
+
+| Flag | Meaning |
+|---|---|
+| `--db` | alternate database path |
+| `--model` | filter to one model |
+| `--limit` | rows (default 40) |
+
+### discover, show and run
+
+Covered above. `shardly --help` prints the same list; `shardly <command> --help` prints
+one command's flags.
+
+<Aside type="note" title="Exit codes">
+  `0` success, `1` a user-facing failure, `130` interrupted. The CLI never raises a
+  traceback at the terminal; it prints the error and returns a code.
+</Aside>

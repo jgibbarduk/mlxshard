@@ -1,0 +1,77 @@
+---
+title: Benchmarks
+description: Decode and prefill, single versus sharded, across context lengths. Every number here is measured, including the retracted ones.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+Measured on an **M4 Pro 24 GiB** paired with an **M4 16 GiB**, over Thunderbolt. Each row
+is the median of 2 samples. Regenerate with `task bench:matrix`.
+
+<Aside type="note" title="How to read this">
+  **Read the prefill columns as the finding.** Decode ratios for dense models are noisy:
+  a 1.33× decode win for Qwen3-14B at n=2 turned into 0.95× at n=8. MoE decode losses are
+  far outside that band and consistent across every context size, so they are real.
+</Aside>
+
+## The result in one sentence
+
+Among models that can shard at all, MoE models lose about 20–30% of decode to sharding
+while gaining 13–32% of prefill. Dense models do not shard usefully.
+
+## Qwen3-Coder-30B-A3B-Instruct-3bit
+
+MoE · `qwen3_moe` · 48 layers · 12.4 GiB
+
+| ctx | single prefill | shard prefill | ratio | single decode | shard decode | ratio |
+|---|---|---|---|---|---|---|
+| 200 | 0.36s | 0.43s | 0.84× | 60.03 | 47.36 | 0.79× |
+| 600 | 0.95s | 0.90s | 1.06× | 59.79 | 48.34 | 0.81× |
+| 1500 | 2.32s | 2.01s | 1.15× | 59.20 | 47.38 | 0.80× |
+| 4500 | 8.29s | 6.27s | **1.32×** | 59.47 | 46.59 | 0.78× |
+
+## GLM-4.7-Flash-4bit
+
+MoE · `glm4_moe_lite` · 47 layers · 15.7 GiB
+
+| ctx | single prefill | shard prefill | ratio | single decode | shard decode | ratio |
+|---|---|---|---|---|---|---|
+| 200 | 0.38s | 0.49s | 0.78× | 51.21 | 36.49 | 0.71× |
+| 600 | 1.21s | 1.07s | 1.13× | 51.81 | 36.64 | 0.71× |
+| 1500 | 2.97s | 2.58s | 1.15× | 51.70 | 36.44 | 0.70× |
+| 4500 | 12.30s | 10.07s | **1.22×** | 51.07 | 35.89 | 0.70× |
+
+## Why MoE loses decode
+
+A 30B-A3B MoE activates roughly 3B parameters per token, so its decode is already cheap
+per layer. Splitting it across two Macs adds a Thunderbolt round trip per stage without
+removing much work. That is the whole mechanism, and it is why the loss is a flat ~20%
+across every context size instead of growing with prompt length.
+
+## Qwen3-14B-4bit — a retraction
+
+This model was first reported at 1.62–2.22× prefill and 1.33× decode when sharded. **Those
+numbers are wrong and the row is retracted.** `qwen3` implements no `pipeline()`, so the
+arm that produced them could not have started: rank 1 raises `The model does not support
+pipelining but a pipeline_group was provided` while rank 0 answers HTTP 503 indefinitely.
+
+Re-measured tensor-parallel on the same pair: **0.31× decode** (7.5 vs 22.5 tok/s) and
+**~1.0× prefill**. Sharding it is a net loss, so it is served single-Mac.
+
+<Aside type="caution" title="The lesson, generalised">
+  A model that loads is not necessarily a model that runs. Weights at 70% of the Metal
+  working set decoded at **0.92 tok/s** on the 24 GiB Pro while the same model sharded ran
+  at **9.95 tok/s**. And a benchmark whose shard arm cannot serve requests will happily
+  print numbers.
+</Aside>
+
+## Reproducing
+
+```sh
+task bench:matrix --repeat 2                 # every cached model, both modes
+task bench:compare MODEL=<name>              # restart single then sharded, write a table
+shardly history                              # the recorded history, from benchmarks.db
+```
+
+`shardly history` reads `~/mlx-cluster/benchmarks.db` and prints the single-versus-shard
+ratios for models already measured, which is faster than re-running them.

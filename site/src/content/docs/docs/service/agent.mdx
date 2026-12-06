@@ -1,0 +1,89 @@
+---
+title: Node agent
+description: The optional LaunchAgent that answers state queries from the other Mac, and why it needs a shared token.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+The node agent is optional. Without it, `shardly` reaches the peer over ssh, one round
+trip per question, which works and is what a single-Mac install does implicitly. With it,
+state reads are one HTTP request.
+
+## Install it on each Mac
+
+```sh
+shardly agent --action install
+```
+
+That writes the LaunchAgent, mints `~/mlx-cluster/agent.token` (mode `0600`), and loads
+the job.
+
+```sh
+shardly agent --action status
+shardly agent --action token
+```
+
+`agent token` reports the file's path, its mode, and the daemon's verdict — never the
+bytes.
+
+## Share the token
+
+Installing mints **one token per Mac, not yet shared**. Cross-machine reads answer `401`
+until you mirror it:
+
+```sh
+shardly sync --action token
+```
+
+That reads the peer's token, writes this Mac's through the same atomic `0600` writer
+`install` uses, reloads the peer's agent, and verifies the new token against the peer's
+`/health`.
+
+<Aside type="caution" title="One credential, two machines">
+  After `sync --action token` the pair shares one credential, so a compromise of either
+  Mac reaches both control planes. Per-host tokens are not implemented. If that trade is
+  unacceptable, run without an agent and let ssh do the reads.
+</Aside>
+
+## Endpoints
+
+The agent binds `0.0.0.0:8422` and requires a bearer token on everything.
+
+| Method | Path | Returns |
+|---|---|---|
+| GET | `/health` | version and liveness |
+| GET | `/state` | role, serving state, model |
+| GET | `/memory` | memory pressure |
+| GET | `/models` | what is on disk |
+| GET | `/free` | free space per volume |
+| GET | `/addresses` | the interfaces' live addresses |
+| GET | `/has` | whether a path exists |
+| GET | `/processes` | the ranks this Mac is running |
+| POST | `/reload` | re-read the token and peer config |
+| POST | `/start` | load the model |
+| POST | `/stop` | unload it |
+| POST | `/shutdown` | stop the agent — **loopback only** |
+
+The loopback gate on `/shutdown` is convenience, not a security boundary: an IP check
+prevents an accident, not an attacker who already holds the token.
+
+<Aside type="note" title="8422, not 8421">
+  The supervisor starts the model on `8421`, so that port is reserved. A collision there
+  made the second service to start fail with an error that named neither.
+</Aside>
+
+## Reload instead of restart
+
+After editing `~/mlx-cluster/config.json`:
+
+```sh
+shardly agent --action reload
+```
+
+The agent re-reads its token and peer config without a process restart, and keeps the old
+token if the new one is unusable — it must not come up half-authenticated.
+
+## Next
+
+- [Logs and ports](/docs/service/logs/)
+- [Set up the peer](/docs/two-macs/setup/)

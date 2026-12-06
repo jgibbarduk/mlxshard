@@ -1,0 +1,640 @@
+/* Landing page: hand-authored, not Starlight. Tokens only; no component library
+   to keep in step, because this is one file of markup and the docs are Starlight's
+   own theme. */
+
+@import './tokens.css';
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.62;
+  color: var(--fg);
+  background:
+    radial-gradient(900px 520px at 50% -220px, rgba(245, 181, 68, 0.13), transparent 70%),
+    radial-gradient(680px 420px at 88% 4%, rgba(6, 35, 57, 0.55), transparent 72%),
+    var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+code,
+pre,
+kbd {
+  font-family: var(--mono);
+  font-size: 0.875em;
+}
+
+.wrap {
+  width: min(100% - 40px, var(--page));
+  margin-inline: auto;
+}
+
+/* ── nav ─────────────────────────────────────────────────────────────────── */
+
+.nav {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  backdrop-filter: blur(14px);
+  background: rgba(14, 17, 22, 0.82);
+  border-bottom: 1px solid var(--border);
+}
+
+.nav-in {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  height: 62px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  font-size: 17px;
+}
+
+.brand img {
+  width: 26px;
+  height: 26px;
+  display: block;
+}
+
+.nav-links {
+  display: flex;
+  gap: 22px;
+  margin-left: auto;
+  align-items: center;
+  font-size: 14.5px;
+  color: var(--muted);
+}
+
+.nav-links a:hover {
+  color: var(--fg);
+}
+
+.nav-cta {
+  border: 1px solid var(--border-bright);
+  border-radius: 999px;
+  padding: 6px 15px;
+  color: var(--fg);
+  font-weight: 520;
+}
+
+.nav-cta:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+@media (max-width: 780px) {
+  .nav-links a:not(.nav-cta):not(.nav-star) {
+    display: none;
+  }
+}
+
+/* ── hero ────────────────────────────────────────────────────────────────── */
+
+.hero {
+  padding: 68px 0 48px;
+  display: grid;
+  grid-template-columns: 1.25fr 0.75fr;
+  gap: 44px;
+  align-items: center;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--accent);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  border-radius: 999px;
+  padding: 4px 11px;
+  margin-bottom: 22px;
+}
+
+h1 {
+  font-size: clamp(2.3rem, 4.6vw, 3.5rem);
+  line-height: 1.06;
+  letter-spacing: -0.035em;
+  font-weight: 680;
+  margin: 0 0 20px;
+}
+
+h1 em {
+  font-style: normal;
+  color: var(--accent);
+}
+
+.lede {
+  font-size: 18.5px;
+  color: var(--muted);
+  margin: 0 0 30px;
+  max-width: 34em;
+}
+
+.lede strong {
+  color: var(--fg);
+  font-weight: 560;
+}
+
+.hero-art {
+  position: relative;
+  /* Cap the illustration at its own pixel size: a portrait mascot scaled to the
+     full column would be 700px tall and push the install block off screen. */
+  max-width: 360px;
+  justify-self: end;
+}
+
+.hero-art img {
+  width: 100%;
+  /* The illustration is portrait (443x713); `height` is not set here so the
+     intrinsic ratio wins. The width/height attributes on the <img> are the
+     aspect-ratio hint for the layout, not a fixed box. */
+  height: auto;
+  display: block;
+  filter: drop-shadow(0 24px 60px rgba(0, 0, 0, 0.62));
+}
+
+@media (max-width: 880px) {
+  .hero {
+    grid-template-columns: 1fr;
+    padding-top: 44px;
+    gap: 18px;
+  }
+  .hero-art {
+    max-width: 320px;
+    margin-inline: auto;
+    order: -1;
+  }
+}
+
+/* ── install block ───────────────────────────────────────────────────────── */
+
+.install {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-sunken);
+  overflow: hidden;
+  max-width: 620px;
+  box-shadow: 0 1px 0 rgba(245, 233, 214, 0.04) inset;
+}
+
+.install-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.copy {
+  font: inherit;
+  font-family: var(--sans);
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 3px 9px;
+}
+
+.copy:hover {
+  color: var(--fg);
+  border-color: var(--border-bright);
+}
+
+.copy[data-copied] {
+  color: var(--ok);
+  border-color: rgba(111, 220, 160, 0.42);
+}
+
+.install pre {
+  margin: 0;
+  padding: 15px 16px;
+  overflow-x: auto;
+  line-height: 1.7;
+}
+
+.install .c {
+  color: var(--faint);
+}
+
+.install .p {
+  color: var(--accent);
+  user-select: none;
+}
+
+.hero-actions {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 22px;
+  font-size: 14.5px;
+  color: var(--muted);
+}
+
+.hero-actions a {
+  border-bottom: 1px solid var(--border-bright);
+}
+
+.hero-actions a:hover {
+  color: var(--fg);
+  border-color: var(--accent-line);
+}
+
+/* ── facts strip ─────────────────────────────────────────────────────────── */
+
+.facts {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--border);
+  border-block: 1px solid var(--border);
+  margin: 30px 0 0;
+}
+
+.facts div {
+  background: var(--bg);
+  padding: 20px 22px;
+}
+
+.facts b {
+  display: block;
+  font-size: 25px;
+  font-weight: 640;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
+}
+
+.facts b span {
+  font-size: 14px;
+  color: var(--muted);
+  font-weight: 480;
+  letter-spacing: 0;
+}
+
+.facts small {
+  display: block;
+  color: var(--faint);
+  font-size: 12.5px;
+  margin-top: 3px;
+}
+
+@media (max-width: 780px) {
+  .facts {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+/* ── sections ────────────────────────────────────────────────────────────── */
+
+section {
+  padding: 66px 0;
+}
+
+section + section {
+  border-top: 1px solid var(--border);
+}
+
+.kicker {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0 0 12px;
+}
+
+h2 {
+  font-size: clamp(1.5rem, 2.6vw, 2rem);
+  letter-spacing: -0.028em;
+  font-weight: 640;
+  margin: 0 0 14px;
+  line-height: 1.16;
+}
+
+.section-lede {
+  color: var(--muted);
+  max-width: 46em;
+  margin: 0 0 34px;
+  font-size: 16.5px;
+}
+
+.grid3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+}
+
+.grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 16px;
+}
+
+@media (max-width: 900px) {
+  .grid3 {
+    grid-template-columns: 1fr;
+  }
+  .grid2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  padding: 22px;
+}
+
+.card h3 {
+  font-size: 15.5px;
+  margin: 0 0 8px;
+  letter-spacing: -0.01em;
+  font-weight: 600;
+}
+
+.card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14.5px;
+}
+
+.card .num {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--accent);
+  display: block;
+  margin-bottom: 12px;
+  letter-spacing: 0.08em;
+}
+
+/* ── tables ──────────────────────────────────────────────────────────────── */
+
+.table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  min-width: 520px;
+}
+
+th,
+td {
+  text-align: left;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+th {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+  font-weight: 500;
+  background: var(--bg-sunken);
+}
+
+tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+td.mono {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+td.num {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.best {
+  color: var(--accent);
+}
+
+.pill {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-bright);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.pill.ok {
+  color: var(--ok);
+  border-color: rgba(111, 220, 160, 0.35);
+  background: rgba(111, 220, 160, 0.09);
+}
+
+/* ── terminal ────────────────────────────────────────────────────────────── */
+
+.term {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-sunken);
+  overflow: hidden;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.term-bar {
+  display: flex;
+  gap: 6px;
+  padding: 10px 13px;
+  border-bottom: 1px solid var(--border);
+}
+
+.term-bar i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #33404f;
+}
+
+.term pre {
+  margin: 0;
+  padding: 16px 18px;
+  overflow-x: auto;
+  color: #cfd8e2;
+}
+
+.term .cmd {
+  color: var(--fg);
+}
+
+.term .sig {
+  color: var(--accent);
+  user-select: none;
+}
+
+.term .dim {
+  color: var(--faint);
+}
+
+.term .good {
+  color: var(--ok);
+}
+
+/* ── docs grid ───────────────────────────────────────────────────────────── */
+
+.docs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.docs-grid a {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 16px 17px;
+  background: var(--bg-raised);
+  transition: border-color 0.15s, background 0.15s, transform 0.15s;
+}
+
+.docs-grid a:hover {
+  border-color: var(--accent-line);
+  background: var(--bg-hover);
+}
+
+.docs-grid b {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 560;
+  margin-bottom: 3px;
+}
+
+.docs-grid span {
+  color: var(--faint);
+  font-size: 13px;
+}
+
+/* ── mascot note ─────────────────────────────────────────────────────────── */
+
+.shard-note {
+  display: grid;
+  grid-template-columns: 132px 1fr;
+  gap: 26px;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: linear-gradient(180deg, #171d26, var(--bg-raised));
+  padding: 26px;
+}
+
+.shard-note img {
+  width: 132px;
+  height: auto;
+  display: block;
+}
+
+.shard-note p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14.5px;
+}
+
+.shard-note p + p {
+  margin-top: 8px;
+  color: var(--faint);
+  font-size: 13px;
+}
+
+@media (max-width: 640px) {
+  .shard-note {
+    grid-template-columns: 1fr;
+    text-align: center;
+  }
+  .shard-note img {
+    margin-inline: auto;
+  }
+}
+
+/* ── footer ──────────────────────────────────────────────────────────────── */
+
+footer {
+  border-top: 1px solid var(--border);
+  padding: 40px 0 56px;
+  color: var(--faint);
+  font-size: 13.5px;
+}
+
+.foot-in {
+  display: flex;
+  gap: 28px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.foot-in nav {
+  display: flex;
+  gap: 22px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.foot-in a:hover {
+  color: var(--fg);
+}
+
+.foot-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+}
+
+.foot-brand img {
+  width: 20px;
+  height: 20px;
+}
+
+@media (max-width: 640px) {
+  .foot-in nav {
+    margin-left: 0;
+  }
+}

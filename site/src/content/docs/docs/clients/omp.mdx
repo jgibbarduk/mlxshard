@@ -1,0 +1,87 @@
+---
+title: omp
+description: What `shardly use` writes, and how to fix the window when the agent's first prompt does not fit.
+---
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+
+`shardly use <model>` rewrites one block in `~/.omp/agent/models.yml` and restarts the
+server. It never appends a second provider, and it never touches your other providers.
+
+## What gets written
+
+```yaml
+mlx-shard:
+    baseUrl: http://127.0.0.1:8420/v1
+    api: openai-completions
+    auth: none
+    models:
+        - contextWindow: 24000
+          id: default_model
+          name: Qwen3-Coder-30B-A3B-Instruct-3bit (single Mac)
+          maxTokens: 8192
+          reasoning: true
+```
+
+Two things about this block are deliberate:
+
+- **`id` is always `default_model`.** One model is resident at a time; a client that
+  remembered a per-model id would address weights that are no longer loaded.
+- **`contextWindow` is the window this machine can serve**, not the checkpoint's
+  advertised one. See [Context windows](/docs/models/context/).
+
+The block is rewritten **in place**, at whatever indent your file already uses. If the
+file has other providers, they are left exactly as they were.
+
+<Aside type="caution" title="The window is the failure mode">
+  A request larger than `contextWindow` kills the server's generation thread, and then
+  every subsequent request answers `404 generation thread died` until it restarts. The
+  next section is the fix.
+</Aside>
+
+## Check the model id your agent uses
+
+Your agent must send `default_model`. In omp that is the entry `use` wrote; other clients
+take the same literal. Nothing else resolves.
+
+## Trim the prompt
+
+The most useful thing you can do for a local model is send it less. Measured on this pair,
+with one agent:
+
+| Configuration | First-request prompt |
+|---|---|
+| default, 12 MCP servers | 29,668 → 31,565 |
+| `disabledServers` trims MCP to 4 | **18,105** |
+| `--no-tools` | **138** |
+
+<Steps>
+
+1. Check what you are running.
+
+   ```sh
+   omp config list
+   ```
+
+2. Deny the MCP servers you are not using, in `~/.omp/agent/mcp.json`. Note the key:
+   `disabledServers`, a top-level denylist.
+
+   ```json
+   {
+     "mcpServers": { "...": {} },
+     "disabledServers": ["fastmail", "ticktick", "posthog"]
+   }
+   ```
+
+   A per-server `"disabled": true` is **silently ignored** — the schema sets
+   `additionalProperties: false` and has no such field.
+
+3. Re-measure. The number to watch is the prompt size the server reports for the run's
+   largest request.
+
+</Steps>
+
+## Next
+
+- [Context windows](/docs/models/context/) — the arithmetic behind 24,000
+- [Zed](/docs/clients/zed/) — if you would rather use an editor than a terminal

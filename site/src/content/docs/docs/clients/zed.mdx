@@ -1,0 +1,53 @@
+---
+title: Zed
+description: Point Zed's OpenAI-compatible provider at the local server.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+`shardly editors` reports which editors it knows about; `shardly editors --action zed` writes Zed's provider block.
+Zed's config is `~/.config/zed/settings.json`, which is JSON with comments, so the merge
+parses it rather than rewriting it.
+
+## What gets written
+
+```json
+{
+  "language_models": {
+    "openai_compatible": {
+      "mlx": {
+        "api_url": "http://127.0.0.1:8420/v1",
+        "available_models": [
+          { "name": "default_model", "display_name": "Local model", "max_tokens": 32768 }
+        ]
+      }
+    }
+  }
+}
+```
+
+Only the `mlx` key under `openai_compatible` is replaced. Every other setting — themes,
+keymaps, language servers, other providers — is left alone.
+
+## Do it by hand
+
+If you would rather not have the tool edit your settings:
+
+```sh
+shardly editors
+```
+
+That prints where Zed's settings live. The block to paste in is the JSON above; reload
+Zed afterwards.
+
+## The window again
+
+`max_tokens` here is the *output* budget, not the context window. The input window is
+whatever `shardly list` reports for the model, and an agent-sized prompt is usually the
+binding constraint. See [Trimming the prompt](/docs/clients/prompt-size/).
+
+<Aside type="note" title="Zed is the only editor integration in the tool">
+  Other editors work through their own OpenAI-compatible settings; the base URL and model
+  id are in [Any OpenAI client](/docs/clients/openai/). `shardly editors` does not write
+  config for editors it does not know how to merge into safely.
+</Aside>

@@ -1,0 +1,58 @@
+/* Colour tokens, sampled from the mascot.
+ *
+ * Quantised by area from `src/assets/mascot.png` (after the background cut):
+ *   #a56d1c  #9b6921   10.3%  8.1%   the fur's amber midtone
+ *   #f5cc79  #f7d283    6.5%  1.9%   the muzzle and belly cream
+ *   #072339  #041d34    4.8%  2.0%   the ink outline
+ *   #584324  #493a25    4.0%  3.7%   fur shadow
+ *
+ * So the palette is a complementary pair the illustration already uses: a deep
+ * blue-black ink ground, warm amber for emphasis, cream for text. Blue and orange
+ * sit opposite each other on the wheel, which is why amber on navy reads at
+ * 8.9:1 while both stay in the drawing's own family.
+ *
+ * Contrast, measured against --bg (#0e1116):
+ *   cream  #f5e9d6   15.8:1
+ *   amber  #f5b544   10.4:1
+ *   muted  #9aa7b5    7.7:1
+ * Links use the amber, not a second hue: the ink is already the contrast colour,
+ * and a third accent would turn a palette into decoration.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Ground: the outline ink, lifted to a usable surface range. */
+  --bg: #0e1116;
+  --bg-raised: #151a22;
+  --bg-sunken: #090c10;
+  --bg-hover: #1c232d;
+
+  /* Borders: blue-tinted slate, drawn from the same ink. */
+  --border: #232c38;
+  --border-bright: #33404f;
+
+  /* Text: the muzzle cream, warmed. */
+  --fg: #f5e9d6;
+  --muted: #9aa7b5;
+  --faint: #71808f;
+
+  /* Amber, straight off the fur, brightened enough to carry body text. */
+  --accent: #f5b544;
+  --accent-deep: #c98a1c;
+  --accent-soft: rgba(245, 181, 68, 0.12);
+  --accent-line: rgba(245, 181, 68, 0.34);
+
+  /* Status. Success is a desaturated green pulled toward the cream so it does
+   * not fight the amber; danger is the one hue outside the drawing's palette,
+   * because "this broke" must not read as "this is highlighted". */
+  --ok: #8fd9a8;
+  --warn: #f5b544;
+  --err: #f2796a;
+
+  --mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sans: 'Inter Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  --page: 1080px;
+  --radius: 14px;
+}

@@ -1,0 +1,60 @@
+# Build the site, and deploy it from main.
+#
+# Two jobs, deliberately: `site:build` runs on every branch and merge request so
+# a broken page is caught before merge, and `site:deploy` runs only on main. The
+# deploy is a static-assets Worker — `wrangler deploy` uploads `dist/` and there
+# is no runtime to keep warm.
+#
+# Requires two CI variables, set in Settings → CI/CD → Variables, marked
+# Protected and Masked:
+#   CLOUDFLARE_API_TOKEN   a token with Workers Scripts:Edit
+#   CLOUDFLARE_ACCOUNT_ID  the account id
+stages: [build, deploy]
+
+site:build:
+  stage: build
+  image: oven/bun:1.4.4
+  rules:
+    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
+      changes: [site/**, .gitlab-ci.yml]
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [site/**, .gitlab-ci.yml]
+    - if: $CI_PIPELINE_SOURCE == 'web'
+  cache:
+    key:
+      files: [site/bun.lock]
+    paths: [site/node_modules]
+    policy: pull-push
+  before_script:
+    - cd site
+    - bun install --frozen-lockfile
+  script:
+    # `bun run build` includes the post-build gate (scripts/check.mjs): sidebar
+    # links resolve, og.png is 1200x630, the sitemap excludes the 404 page, and
+    # no page renders its own import lines. A red pipeline here means the site
+    # would be wrong in a way a browser would not obviously show.
+    - bun run build
+  artifacts:
+    paths: [site/dist]
+    expire_in: 1 week
+
+site:deploy:
+  stage: deploy
+  image: oven/bun:1.4.4
+  # Deploy the bytes the build job verified, rather than rebuilding: two builds
+  # of the same commit can differ (image caching, timestamps), and the artifact
+  # is the thing the gate approved.
+  needs: [site:build]
+  dependencies: [site:build]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [site/**, .gitlab-ci.yml]
+  before_script:
+    - cd site
+    # wrangler comes from the lockfile; nothing else is needed to upload dist/.
+    - bun install --frozen-lockfile
+  script:
+    - bunx wrangler deploy
+  environment:
+    name: production
+    url: https://shardly.dev

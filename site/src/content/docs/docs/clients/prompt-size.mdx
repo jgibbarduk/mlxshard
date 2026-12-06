@@ -1,0 +1,96 @@
+---
+title: Trimming the prompt
+description: An agent's tool schemas are larger than your model's window. Here is what actually reduces them, measured.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+The failure that started all of this: an agent got `404 generation thread died` on every
+request against a healthy, verified pair. The server was fine. Its first request was
+**31,565** prompt tokens and the model served **20,679**.
+
+Two things were wrong. The server under-reported its window (fixed), and the client's
+fixed prompt was too large for any model this machine can hold (not fixable from here).
+
+## The measurements
+
+Same weights, same model, one agent:
+
+| Client configuration | First-request prompt |
+|---|---|
+| default (12 MCP servers) | 29,668 → 31,565 |
+| `disabledServers` trims MCP to 4 | **18,105** (3 identical runs) |
+| `--no-tools` | **138** |
+
+The 20,679-token window therefore failed at 31.5k and worked at 18.1k on **identical
+weights**. The requirement belongs to the client's configuration, which `shardly` cannot
+see. That is why `use` warns instead of refusing.
+
+## What reduces the prompt
+
+### 1. Fewer MCP servers
+
+The dominant term. Each MCP server contributes its whole tool schema, every request,
+forever — they are not cached and not summarised.
+
+In `~/.omp/agent/mcp.json`, use the top-level denylist:
+
+```json
+{
+  "mcpServers": { "...": {} },
+  "disabledServers": ["fastmail", "ticktick", "posthog"]
+}
+```
+
+<Aside type="danger" title="A per-server disabled flag is silently ignored">
+  omp's MCP schema sets `additionalProperties: false` and has no `disabled` field, so
+  `"disabled": true` on a server parses without error and does nothing. Only
+  `disabledServers` has an effect.
+</Aside>
+
+### 2. A smaller tool surface
+
+Disable tools you do not use, rather than trusting the model not to call them. The number
+to watch is the prompt size the server reports for the run's largest request.
+
+### 3. `--no-tools` as a diagnostic
+
+Not a working configuration for a coding agent, but the fastest way to prove the window
+is the problem:
+
+```sh
+omp -p --no-tools "Reply with exactly: DONE"
+```
+
+138 tokens. If that works and your normal invocation does not, the window is the variable
+and the client is the cause.
+
+## Choose a model that fits
+
+`shardly list` reports the served window per model. The column is not the advertised one:
+
+```
+NAME                              CONTEXT
+Qwen3-Coder-30B-A3B-Instruct-3bit 24000 (trim agent prompt)
+Inkling-2-Mini-LMq-12.8GB         32768
+```
+
+`(trim agent prompt)` is the tool telling you the model cannot hold a default agent's
+first request. It is a warning, not an error.
+
+## The honest arithmetic
+
+| | tokens |
+|---|---|
+| a default agent's first request | ~31,000 |
+| the window this pair can serve | ~24,000 |
+| the window after `disabledServers` | ~18,100 |
+| headroom you want | ~2,000 |
+
+So on a 24 GiB Mac plus a 16 GiB peer, a coding agent fits — with four MCP servers, not
+twelve. If you need all twelve, you need either a larger Mac or a smaller tool surface.
+
+## Next
+
+- [Context windows](/docs/models/context/) — the server side of this arithmetic
+- [Troubleshooting](/docs/troubleshooting/) — if you are already getting `404`

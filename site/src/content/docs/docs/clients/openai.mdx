@@ -1,0 +1,99 @@
+---
+title: Any OpenAI client
+description: The base URL, the model id, and the two requests worth testing with.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+The supervisor serves an OpenAI-compatible API on **`http://127.0.0.1:8420/v1`**. Nothing
+else is required: no key, no account, no proxy. `auth: none` is the whole authentication
+story, because the port is bound to loopback.
+
+## The two constants
+
+| | |
+|---|---|
+| base URL | `http://127.0.0.1:8420/v1` |
+| model id | `default_model` |
+
+## Test it with curl
+
+```sh
+curl -s http://127.0.0.1:8420/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "default_model",
+    "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
+    "max_tokens": 16
+  }'
+```
+
+A tool call, which is what a coding agent actually needs:
+
+```sh
+curl -s http://127.0.0.1:8420/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "default_model",
+    "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Current weather for a city",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"]
+        }
+      }
+    }]
+  }'
+```
+
+The response should carry a `tool_calls` array. If it does not, the model failed the
+`tools` gate and `use` should not have accepted it — run `shardly test <name>` to see why.
+
+## Streaming
+
+`"stream": true` works, and is what makes a slow local model feel usable:
+
+```sh
+curl -N http://127.0.0.1:8420/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"default_model","stream":true,
+       "messages":[{"role":"user","content":"Count to five."}]}'
+```
+
+## From Python
+
+Any OpenAI SDK works with the base URL overridden:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8420/v1", api_key="unused")
+reply = client.chat.completions.create(
+    model="default_model",
+    messages=[{"role": "user", "content": "Reply with exactly: OK"}],
+)
+print(reply.choices[0].message.content)
+```
+
+## From another machine on your LAN
+
+The supervisor binds loopback by default. `MLX_API_HOST=0.0.0.0` changes that:
+
+```sh
+MLX_API_HOST=0.0.0.0 shardly serve
+```
+
+<Aside type="caution" title="There is no authentication">
+  Exposing the port on a LAN gives anyone who can reach it an unauthenticated, unlimited
+  model. Do not do it on a network you do not control.
+</Aside>
+
+## Next
+
+- [Trimming the prompt](/docs/clients/prompt-size/) — the client-side constraint that bites first
+- [How it serves](/docs/reference/how-it-serves/) — ports, residency, and what restarts
