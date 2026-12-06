@@ -2149,6 +2149,57 @@ class TestALoadingModelIsNeverEvicted:
         assert evicted == [1]
 
 
+class TestAConfirmedLivePeerRank1RefusesTheStart:
+    """`unknown` was the only peer outcome `start` checked.
+
+    The worse case is not a gap in knowledge but a fact: the peer answered and
+    its rank 1 SURVIVED SIGKILL. Starting then binds a second ring against a
+    process we know is there, and the ring-port check cannot see it — that port
+    is on this Mac.
+    """
+
+    def _c(self, **kw):
+        return Cluster(**{"peer_override": "test-peer@example.invalid", **kw})
+
+    def test_a_confirmed_survivor_refuses_a_shard_start(self):
+        refusal = pair._stop_refusal(
+            pair.KillResult(False, "rank 1 still running after SIGKILL"), "shard", self._c()
+        )
+        assert "still running on the peer" in refusal
+        assert "pkill -9" in refusal
+        # Not the unconfirmed text: there is nothing to check, the process is there.
+        assert "make the peer agent answer" not in refusal
+
+    def test_an_unconfirmed_peer_refuses_a_shard_start(self):
+        refusal = pair._stop_refusal(
+            pair.KillResult(False, "agent silent", unknown=True), "shard", self._c()
+        )
+        assert "could not confirm" in refusal
+        assert "agent status" in refusal
+
+    def test_a_single_mac_start_proceeds_on_either(self):
+        for result in (
+            pair.KillResult(False, "agent silent", unknown=True),
+            pair.KillResult(False, "still running after SIGKILL"),
+        ):
+            assert pair._stop_refusal(result, "single", self._c()) == ""
+
+    def test_a_confirmed_kill_proceeds(self):
+        assert pair._stop_refusal(pair.KillResult(True, "gone"), "shard", self._c()) == ""
+
+    def test_the_message_names_the_peer_actually_used(self):
+        """It read `CLUSTER_DEFAULT`, so a start against another cluster named the wrong host."""
+        refusal = pair._stop_refusal(
+            pair.KillResult(False, "alive"), "shard", self._c(peer_override="other@host.invalid")
+        )
+        assert "other@host.invalid" in refusal
+
+    def test_restart_does_not_stop_twice(self, monkeypatch):
+        """`restart` had its own stop-and-refuse with the single-Mac bug."""
+        monkeypatch.setattr(pair, "start", lambda *a, **k: "started")
+        assert pair.restart(self._c(), model_path="/m") == "started"
+
+
 class TestAnUnconfirmedPeerOnlyBlocksTheRingItWouldJoin:
     """A11's refusal must not disarm an install that never uses the peer's ring.
 

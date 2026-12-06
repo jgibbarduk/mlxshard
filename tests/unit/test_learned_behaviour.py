@@ -1056,6 +1056,60 @@ class TestLeakGuard:
         leaks = pair.find_leaks(Cluster(), shell=_PeerUpShell())
         assert any(leak.where == "peer" for leak in leaks)
 
+    def test_an_idle_supervisor_does_not_hide_an_orphan(self, monkeypatch):
+        """An idle supervisor answers 503 by design, so it is NOT healthy.
+
+        `find_leaks` used to return `[]` whenever `api.healthy` was False, which
+        is every quiet morning once a supervisor exists. A rank 0 orphaned by a
+        restart then sat beside the idle supervisor, invisible, holding a ring
+        socket until the next start failed with "Couldn't bind socket (error: 49)".
+        Health cannot identify the supervisor's own child; parentage can.
+        """
+        monkeypatch.setattr(pair, "supervisor_running", lambda: True)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: False)
+        monkeypatch.setattr(pair, "_supervisor_children", lambda: set())
+        monkeypatch.setattr(
+            pair, "_local_server_pids", lambda: [(123, 30.0, "Mon Jan  1 00:00:00 2024")]
+        )
+        monkeypatch.setattr(pair, "_listening_pids", lambda port: [])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
+
+        leaks = pair.find_leaks(Cluster(), shell=_QuietShell())
+        assert [leak.pid for leak in leaks] == [123]
+        assert "beside a live supervisor" in leaks[0].detail
+
+    def test_a_healthy_sharded_pair_is_not_flagged_for_holding_its_ring(self, monkeypatch):
+        """A supervised sharded rank 0 legitimately holds 5555.
+
+        Reporting a held ring port without asking WHO holds it flagged every
+        healthy pair, which is the false positive that made the port check
+        conditional on health in the first place.
+        """
+        monkeypatch.setattr(pair, "supervisor_running", lambda: True)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: True)
+        monkeypatch.setattr(pair, "_supervisor_children", lambda: {5555})
+        monkeypatch.setattr(
+            pair, "_local_server_pids", lambda: [(5555, 30.0, "Mon Jan  1 00:00:00 2024")]
+        )
+        monkeypatch.setattr(pair, "_listening_pids", lambda port: ["5555"])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: False)
+
+        assert pair.find_leaks(Cluster(), shell=_QuietShell()) == []
+
+    def test_a_stray_ring_holder_beside_a_healthy_pair_is_a_leak(self, monkeypatch):
+        """The port must be judged by its holder, not by health."""
+        monkeypatch.setattr(pair, "supervisor_running", lambda: True)
+        monkeypatch.setattr(pair.api, "healthy", lambda cluster: True)
+        monkeypatch.setattr(pair, "_supervisor_children", lambda: {5555})
+        monkeypatch.setattr(
+            pair, "_local_server_pids", lambda: [(5555, 30.0, "Mon Jan  1 00:00:00 2024")]
+        )
+        monkeypatch.setattr(pair, "_listening_pids", lambda port: ["5555", "7777"])
+        monkeypatch.setattr(pair, "_port_free", lambda *a, **k: False)
+
+        leaks = pair.find_leaks(Cluster(), shell=_QuietShell())
+        assert any("7777" in leak.detail for leak in leaks)
+
     def test_the_idle_supervisor_is_not_a_leak(self, monkeypatch):
         """It holds the client port with no model loaded — that is its purpose.
 
@@ -2298,7 +2352,8 @@ class TestOmpAdvertisesTheServableWindow:
         from mlxshard.registry import ModelEntry
 
         entry = ModelEntry(
-            name="Qwen3-4B-OBL-262k", path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k"  # allow-private-domain: placeholder
+            name="Qwen3-4B-OBL-262k",
+            path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k",  # allow-private-domain: placeholder
         )
         monkeypatch.setattr(pair, "status", lambda *a, **k: (True, False))
         monkeypatch.setattr(cli, "_served_model_name", lambda: entry.name)
