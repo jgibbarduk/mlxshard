@@ -522,9 +522,7 @@ class TestLiveRanksCountsOnlyPython:
 
     @staticmethod
     def _shell():
-        return type(
-            "S", (), {"local": Shell().local, "peer_running": lambda s: False}
-        )()
+        return type("S", (), {"local": Shell().local, "peer_running": lambda s: False})()
 
     def test_an_ssh_wrapper_is_not_a_local_server(self, tmp_path, monkeypatch):
         _fake_process_tools(tmp_path, monkeypatch, [("100", "ssh", "/fake/WRAPPER")])
