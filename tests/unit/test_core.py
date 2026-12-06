@@ -1751,7 +1751,7 @@ class TestPeerReadsGoThroughTheAgent:
 
         monkeypatch.setattr(pair, "Shell", Fake)
         monkeypatch.setattr(pair.time, "sleep", lambda s: None)
-        assert pair.peer_kill() is True
+        assert pair.peer_kill().gone is True
 
     def test_peer_start_refuses_without_a_model(self, monkeypatch):
         from mlxshard import pair

@@ -17,7 +17,7 @@ import subprocess
 import pytest
 
 from mlxshard import agentclient, config, models, pair, shell, sync
-from mlxshard.shell import DEFAULT_PROBE_BUDGET, NO_PEER_RC
+from mlxshard.shell import DEFAULT_PROBE_BUDGET, NO_PEER_RC, Shell
 
 
 class FakeLocalShell:
@@ -51,20 +51,104 @@ class NoAgentShell:
 class TestLocalState:
     def test_parses_the_same_lines_peer_state_does(self):
         out = "running=yes\npid=4242\nmodel=/m/GLM-4.7\n"
-        state = pair.local_state(FakeLocalShell(out))
-        assert state == {"running": True, "pid": "4242", "model": "/m/GLM-4.7"}
+        assert pair._parse_state(out) == {
+            "running": True,
+            "pid": "4242",
+            "model": "/m/GLM-4.7",
+        }
 
     def test_an_idle_machine_reports_absence_not_an_error(self):
-        state = pair.local_state(FakeLocalShell("running=no\n"))
+        state = pair.local_state(ProcessShell({}))
         assert state == {"running": False, "pid": "", "model": ""}
 
-    def test_the_probe_goes_through_shell_local_not_subprocess(self):
+    def test_the_pid_comes_from_pgrep_through_shell_local(self):
         """One machine-touching seam: `Shell.local`, never a bare subprocess."""
-        local = FakeLocalShell("running=no\n")
+        local = ProcessShell({"4242": ("python3.12", "", "00:05")})
         pair.local_state(local)
-        assert local.commands
-        assert "pgrep" in local.commands[0]
-        assert local.commands[0].startswith("/bin/sh -c")
+        assert local.commands[0] == ["pgrep", "-f", pair.SERVER_PATTERN]
+
+    def test_the_ssh_holder_is_not_reported_as_this_macs_server(self, tmp_path, monkeypatch):
+        """A12: `pgrep -f | head -1` picked the ssh child holding rank 1.
+
+        The decoy is constructed from `ps`'s own fields, so nothing about the
+        machine matters: pid 100's argv carries `mlx_lm.server --model` (as an
+        `ssh host ... mlx_lm.server` wrapper does) while its comm is `ssh`, and
+        pid 200 is the real server. The old command took the first pgrep hit
+        unconditionally and answered pid=100 with the wrapper's `--model`.
+        """
+        _fake_process_tools(
+            tmp_path,
+            monkeypatch,
+            [
+                ("100", "ssh", "/fake/ONLYWRAPPER"),
+                ("200", "python3.12", "/real/GLM"),
+            ],
+        )
+
+        state = pair.local_state(pair.Shell())
+
+        assert state["pid"] == "200", "the ssh wrapper must not be the reported pid"
+        assert state["model"] == "/real/GLM"
+
+
+class ProcessShell:
+    """`Shell.local` dispatching on argv for pgrep/ps, with scripted processes."""
+
+    def __init__(self, procs: dict[str, tuple[str, str, str]]):
+        self.procs = procs
+        self.commands: list[list[str]] = []
+
+    def local(self, cmd, *, timeout=120, stdin=None):
+        argv = list(cmd)
+        self.commands.append(argv)
+        if argv[:2] == ["pgrep", "-f"]:
+            return _done(argv, "\n".join(self.procs) + ("\n" if self.procs else ""))
+        if argv[:2] == ["ps", "-o"] and len(argv) >= 5:
+            field, pid = argv[2], argv[4]
+            comm, args, etime = self.procs.get(pid, ("", "", ""))
+            value = {"comm=": comm, "args=": args, "etime=": etime, "lstart=": ""}[field]
+            return _done(argv, value + "\n")
+        return _done(argv, "")
+
+
+def _done(argv, stdout: str, rc: int = 0):
+    return subprocess.CompletedProcess(list(argv), rc, stdout, "")
+
+
+#: Fake process tools, first on PATH so the WHOLE probe runs — including the
+#: shell text `_state_command` builds. Each entry is `(pid, comm, model)`: comm
+#: is `ps -o comm=` and model is what follows `--model` in `ps -o args=`. A
+#: Python double would let a `head -1` the fix removed still "pass" against a
+#: canned string; real executables cannot.
+_FAKE_PGREP = """#!/bin/sh
+printf '%s\\n'
+"""
+
+_FAKE_PS = """#!/bin/sh
+# -o FIELD= -p PID
+case "$2" in
+  comm=)   case "$4" in %s esac;;
+  args=)   case "$4" in %s esac;;
+  etime=)  echo 00:42;;
+  *)       :;;
+esac
+"""
+
+
+def _fake_process_tools(tmp_path, monkeypatch, procs: list[tuple[str, str, str]]) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    pgrep = bin_dir / "pgrep"
+    pgrep.write_text(_FAKE_PGREP % "\\n".join(pid for pid, _c, _m in procs))
+    pgrep.chmod(0o755)
+    comm_cases = " ".join(f'{pid}) echo "{comm}";;' for pid, comm, _m in procs)
+    args_cases = " ".join(
+        f'{pid}) echo "python -m mlx_lm.server --model {model}";;' for pid, _c, model in procs
+    )
+    ps = bin_dir / "ps"
+    ps.write_text(_FAKE_PS % (comm_cases, args_cases))
+    ps.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
 
 
 # --------------------------------------------------------------------------
@@ -286,33 +370,29 @@ class ScriptedShell:
 
 
 class TestRealLookingOutput:
-    def test_local_state_and_local_models_over_one_shell(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(sync, "model_dir", lambda name: tmp_path / name)
-        shell = ScriptedShell(
-            {
-                "pgrep": (
-                    0,
-                    (
-                        "running=yes\npid=9137\n"
-                        "model=/Users/x/mlx-cluster/models/GLM-4.7\n"
-                        "INFO: loaded checkpoint\nINFO: ready\n"
-                    ),
-                ),
-                "du -sk": (0, ("GLM-4.7 1048576\nQwen3-8B-4bit 524288\n")),
-            }
-        )
+    def test_local_state_and_local_models_agree_on_real_looking_output(self, monkeypatch, tmp_path):
+        """Both probes end to end: real `Shell.local` for state (fake process
+        tools on PATH), scripted output for the `du` listing.
 
-        state = pair.local_state(shell)
+        Two shells on purpose. `local_state` drives real `pgrep`/`ps` argv, so it
+        takes a real `Shell` and the fake tools on PATH; `local_models` is a
+        `du` listing and takes a scripted one. The "one seam" property is pinned
+        separately by `test_the_pid_comes_from_pgrep_through_shell_local`.
+        """
+        monkeypatch.setattr(sync, "model_dir", lambda name: tmp_path / name)
+        _fake_process_tools(tmp_path, monkeypatch, [("9137", "python3.12", "/Users/x/GLM-4.7")])
+        du_shell = ScriptedShell({"du -sk": (0, ("GLM-4.7 1048576\nQwen3-8B-4bit 524288\n"))})
+
+        state = pair.local_state(pair.Shell())
         assert state == {
             "running": True,
             "pid": "9137",
-            "model": "/Users/x/mlx-cluster/models/GLM-4.7",
+            "model": "/Users/x/GLM-4.7",
         }
 
-        listed = sync.local_models(shell)
+        listed = sync.local_models(du_shell)
         assert listed == {"GLM-4.7": 1 << 30, "Qwen3-8B-4bit": 512 << 20}
-        # Both probes went through Shell.local, the one machine-touching seam.
-        assert len(shell.commands) == 2
+        assert len(du_shell.commands) == 1
 
 
 # --------------------------------------------------------------------------
@@ -356,6 +436,110 @@ class TestPeerRunningUsesTheAgent:
         from mlxshard.shell import Shell
 
         assert Shell.peer_running(object()) is False
+
+
+# --------------------------------------------------------------------------
+# peer_kill: "gone" is not the same question as "could I ask"
+# --------------------------------------------------------------------------
+
+
+class _KillShell:
+    """A peer whose `processes` probe answers a script, then repeats the last.
+
+    Repeating matters: the "survives SIGKILL" case must keep answering
+    `running=True` through all ten retries and the final check, or the second
+    probe's None would read as "the agent vanished" instead of "still alive".
+    """
+
+    def __init__(self, answers: list[dict | None]):
+        self.answers = list(answers)
+        self.killed = 0
+        self.probes = 0
+
+    def probe(self, kind, **params):
+        assert kind == "processes"
+        self.probes += 1
+        if not self.answers:
+            return None
+        if len(self.answers) > 1:
+            return self.answers.pop(0)
+        return self.answers[0]
+
+    def peer_kill(self):
+        self.killed += 1
+
+    def remote(self, cmd, **k):
+        self.killed += 1
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+
+class TestPeerKillDistinguishesCannotAsk:
+    def test_an_unreachable_agent_is_not_reported_as_killed(self, monkeypatch):
+        """A11: `peer_running` is False for "agent unreachable" too.
+
+        Trusting it reported an unreachable peer as killed in the same instant
+        the kill was sent. `gone` must stay False and `unknown` must be set, so a
+        caller can retry over ssh or refuse to start instead of racing a live
+        rank 1.
+        """
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        result = pair.peer_kill(_KillShell([]))
+
+        assert result.gone is False
+        assert result.unknown is True
+        assert "did not answer" in result.detail
+
+    def test_a_confirmed_absent_process_is_gone(self, monkeypatch):
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        result = pair.peer_kill(_KillShell([{"running": False}]))
+
+        assert result.gone is True
+        assert result.unknown is False
+
+    def test_a_process_that_survives_sigkill_is_not_gone(self, monkeypatch):
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        result = pair.peer_kill(_KillShell([{"running": True}]))
+
+        assert result.gone is False
+        assert result.unknown is False
+        assert "still running" in result.detail
+
+
+# --------------------------------------------------------------------------
+# live_ranks: an ssh wrapper is not "this Mac has a server"
+# --------------------------------------------------------------------------
+
+
+class TestLiveRanksCountsOnlyPython:
+    """A13: `live_ranks` asked a bare `pgrep`, so the ssh holder counted.
+
+    The shell keeps the real `Shell.local` (so `pgrep`/`ps` are the fake tools
+    on PATH, whether the implementation runs them through the seam or directly)
+    and stubs only the peer half. An earlier version of this test gave the fake
+    shell no `local` at all, which made the decoy test pass at base *vacuously*:
+    the bare-`pgrep` path answered "no match" for the wrong reason.
+    """
+
+    @staticmethod
+    def _shell():
+        return type(
+            "S", (), {"local": Shell().local, "peer_running": lambda s: False}
+        )()
+
+    def test_an_ssh_wrapper_is_not_a_local_server(self, tmp_path, monkeypatch):
+        _fake_process_tools(tmp_path, monkeypatch, [("100", "ssh", "/fake/WRAPPER")])
+
+        local, _peer = pair.live_ranks(shell=self._shell())
+
+        assert local is False
+
+    def test_a_real_python_server_still_counts(self, tmp_path, monkeypatch):
+        """Regression pin (passes at base too): the filter must not hide a server."""
+        _fake_process_tools(tmp_path, monkeypatch, [("200", "python3.12", "/real")])
+
+        local, _peer = pair.live_ranks(shell=self._shell())
+
+        assert local is True
 
 
 class TestLocalRunning:
