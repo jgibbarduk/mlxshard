@@ -7,8 +7,9 @@
 **mlxshard** is a local model server with a small command surface, for coding
 agents.
 
-**[Documentation and install guide → shardly.dev](https://shardly.dev)** — the same
-tool under its brand name. `shardly` and `mlxshard` are one binary.
+**[Documentation and install guide → shardly.dev](https://shardly.dev)**. The same
+tool under its brand name: `shardly` and `mlxshard` are one binary. The site's source
+is [devbytesuk/shardly-site](https://gitlab.com/devbytesuk/shardly-site).
 
 ![Topology: a coding agent talks HTTP to the supervisor on :8420, which starts
 mlx_lm.server rank 0 on :8421; rank 1 on a peer Mac joins over the Thunderbolt ring

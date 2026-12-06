@@ -34,6 +34,7 @@ dependencies = [
 Homepage = "https://shardly.dev"
 Repository = "https://gitlab.com/devbytesuk/shardly"
 Issues = "https://gitlab.com/devbytesuk/shardly/-/issues"
+Documentation = "https://shardly.dev/docs/"
 
 [project.scripts]
 mlxshard = "mlxshard.cli:main"
