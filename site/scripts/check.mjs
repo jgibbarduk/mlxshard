@@ -85,7 +85,18 @@ for (const file of html) {
   }
 }
 
-// 6. The mascot is a cut-out: a page-sized opaque rectangle with a transparent
+// 6. Nothing pins the page wider than the viewport. The one that shipped was a
+//    grid child (min-width: auto = min-content), whose <pre> was 543px of
+//    unwrappable text: at 390px the whole page scrolled sideways. A source-level
+//    check cannot see this, so it needs a real layout — done in the browser pass
+//    rather than here; this asserts the CSS guard exists so a refactor that drops
+//    it is caught.
+const css = await readFile('src/styles/landing.css', 'utf8');
+if (!/\.hero > div\s*\{[^}]*min-width:\s*0/.test(css)) {
+  fail('landing.css lost the hero min-width:0 guard — the page will scroll sideways on mobile');
+}
+
+// 7. The mascot is a cut-out: a page-sized opaque rectangle with a transparent
 //    corner is the signature of a studio background that survived.
 const mascots = files.filter((f) => /mascot.*\.(png|webp)$/.test(f));
 if (mascots.length === 0) fail('no mascot asset was emitted');

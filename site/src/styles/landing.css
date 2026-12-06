@@ -115,6 +115,11 @@ kbd {
 .hero {
   padding: 68px 0 48px;
   display: grid;
+  /* Grid children default to min-width:auto, which is their min-content width.
+     The install block's <pre> is 543px of unwrappable text, so without this the
+     text column refuses to shrink below that and the whole page scrolls
+     sideways at 390px. */
+  min-width: 0;
   grid-template-columns: 1.25fr 0.75fr;
   gap: 44px;
   align-items: center;
@@ -161,6 +166,10 @@ h1 em {
   font-weight: 560;
 }
 
+.hero > div {
+  min-width: 0;
+}
+
 .hero-art {
   position: relative;
   /* Cap the illustration at its own pixel size: a portrait mascot scaled to the
@@ -195,6 +204,7 @@ h1 em {
 /* ── install block ───────────────────────────────────────────────────────── */
 
 .install {
+  min-width: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--bg-sunken);
