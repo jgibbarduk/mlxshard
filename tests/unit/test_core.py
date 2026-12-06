@@ -1796,9 +1796,15 @@ class TestStopPublishesTheConfirmedOutcome:
         # refusing there only disarmed ssh-only installs (see
         # TestAnUnconfirmedPeerOnlyBlocksTheRingItWouldJoin). The docstring above
         # always described the shard case; the mode argument did not.
-        result = pair.start(
-            Cluster(hostfile=tmp_path / "hosts.json"), str(model), shell=Shell(), mode="shard"
+        # A peer-configured cluster, and the shard preflight stubbed out: this
+        # test is about the STOP refusal, and `_shard_preflight` owns the
+        # "no peer configured" and "no Thunderbolt address" refusals. Spelling
+        # the cluster out keeps the test off the host's `MLX_PEER`/config.json.
+        monkeypatch.setattr(pair, "_shard_preflight", lambda *a, **k: None)
+        peered = replace(
+            Cluster(hostfile=tmp_path / "hosts.json"), peer_override="test-peer@example.invalid"
         )
+        result = pair.start(peered, str(model), shell=Shell(), mode="shard")
 
         assert result.ok is False
         assert "could not confirm rank 1 stopped" in result.detail
@@ -2067,12 +2073,17 @@ class TestSupervisorRepairsACollapsedPair:
     def test_the_stop_budget_covers_the_verified_peer_kill(self):
         """EXIT_TIMEOUT must not undercut teardown, or launchd SIGKILLs it mid-cleanup.
 
-        `peer_kill` is not one 30 s ssh call: it polls the agent ten times, then
-        falls back to ssh SIGKILL and one more probe. The old budget predated it.
+        The numbers are spelled out rather than derived from the constant under
+        test: a budget test that recomputed the formula from `PEER_KILL_BUDGET`
+        asserted `X >= X` and passed at any value, including the 95 s one that
+        counted the pauses between twelve protocol calls and none of the calls.
         """
         from mlxshard import supervisor as sup
 
-        worst_stop = 120.0 + sup.PEER_KILL_BUDGET + 1.0 + 20.0 + 10.0
+        # pkill 120 + (pkill 30 + 10 asks at 30 + 10 pauses) + SIGKILL 30 +
+        # final ask 30 + sleep 1 + terminate/wait 20 + kill/wait 10.
+        worst_stop = 120.0 + (30.0 + 10 * 30.5 + 30.0) + 1.0 + 20.0 + 10.0
+        assert sup.PEER_KILL_BUDGET == 395.0
         assert sup.STOP_BUDGET >= worst_stop
         assert sup.EXIT_TIMEOUT > sup.STOP_BUDGET
 
@@ -2088,6 +2099,51 @@ class TestSupervisorRepairsACollapsedPair:
         monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
 
         sup_obj._repair_if_collapsed()
+
+
+class TestALoadingModelIsNeverEvicted:
+    """A cold load is the least idle a supervisor can be.
+
+    Found in review: `control._start` only `idle.touch()`es AFTER `start()`
+    returns, so a load longer than the idle period counted as idle time and the
+    idle loop evicted the model it was loading.
+    """
+
+    def test_evict_is_skipped_while_a_load_is_in_progress(self, monkeypatch):
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._loading.set()
+        monkeypatch.setattr(sup_obj.idle, "should_evict", lambda: True)
+        monkeypatch.setattr(sup_obj, "evict", lambda: pytest.fail("a load is not idle time"))
+        monkeypatch.setattr(sup_obj, "_repair_if_collapsed", lambda: None)
+
+        # One tick of the real loop, then stop it.
+        sup_obj._stopping.set()
+        sup_obj.idle_loop(interval=0.0)
+
+    def test_evict_still_fires_when_nothing_is_loading(self, monkeypatch):
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        evicted: list = []
+        monkeypatch.setattr(sup_obj.idle, "should_evict", lambda: True)
+        monkeypatch.setattr(sup_obj, "evict", lambda: evicted.append(1))
+        monkeypatch.setattr(sup_obj, "_repair_if_collapsed", lambda: None)
+
+        # `wait` returns False once so the body runs, then we set the flag.
+        calls = {"n": 0}
+
+        def fake_wait(interval):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                sup_obj._stopping.set()
+                return True
+            return False
+
+        monkeypatch.setattr(sup_obj._stopping, "wait", fake_wait)
+        sup_obj.idle_loop(interval=0.0)
+        assert evicted == [1]
 
 
 class TestAnUnconfirmedPeerOnlyBlocksTheRingItWouldJoin:

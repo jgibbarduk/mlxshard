@@ -1063,16 +1063,20 @@ def _weights_path(entry: ModelEntry) -> str:
 def cmd_stop() -> int:
     """Stop both ranks, including any that outlived an earlier command.
 
-    A stop that could not confirm the peer's rank 1 is not reported as "stopped":
-    the user asked for a pair that is down, and an unreachable agent means the
-    peer may still hold the ring. Exit is still success — the local half did
-    stop, and a second `stop` cannot do better than the first.
+    Three peer outcomes, three reports. `gone` is "stopped"; `unknown` (no
+    answer) still exits 0, because the local half DID stop and a second `stop`
+    cannot do better; `gone=False, unknown=False` (the peer answered and rank 1
+    survived SIGKILL) exits non-zero, because the pair the user asked to stop is
+    demonstrably still holding the ring and a `stop && serve` must not proceed.
     """
     leaked = pair.kill_leaks(CLUSTER_DEFAULT, shell=Shell())
     result = pair.stop(Shell())
+    # Only claim "stopped" when the peer side is settled too. A leaked local
+    # process says nothing about the peer, so the two facts are reported
+    # separately rather than one replacing the other.
     if leaked:
-        print(f"stopped (cleared {len(leaked)} leaked server process(es) first)")
-    elif result.gone:
+        print(f"cleared {len(leaked)} leaked server process(es) first")
+    if result.gone:
         print("stopped")
     if result.unknown:
         print(f"unconfirmed: {result.detail}")

@@ -71,12 +71,13 @@ LOAD_SETTLE = 60.0
 
 #: stop: `pair.stop` -> `Shell.local` pkill (default 120) + `peer_kill`.
 #:
-#: `peer_kill` is NOT one 30 s ssh call any more: it sends the kill, then polls
-#: the peer's agent up to ten times at 0.5 s, then falls back to ssh SIGKILL
-#: (30 s) and one more probe (30 s) — 95 s worst case. The budget has to follow,
-#: or `EXIT_TIMEOUT` undercuts teardown and launchd SIGKILLs the supervisor
-#: mid-cleanup, which is the orphaning `EXIT_TIMEOUT` exists to prevent.
-PEER_KILL_BUDGET = 30.0 + 10 * 0.5 + 30.0 + 30.0
+#: `peer_kill` is NOT one 30 s ssh call any more: it sends the kill, then asks
+#: the peer's agent up to TEN times, then falls back to ssh SIGKILL and one more
+#: probe. Each of those twelve calls carries its own protocol budget, and a
+#: `processes` question is `Shell.PROBE_BUDGETS["processes"]` (30 s) — not the
+#: 0.5 s sleep between them, which is only the pause. Counting the sleeps alone
+#: undercounted the worst case by four minutes.
+PEER_KILL_BUDGET = 30.0 + 10 * (30.0 + 0.5) + 30.0 + 30.0
 STOP_BUDGET = 120.0 + PEER_KILL_BUDGET + 1.0 + 20.0 + 10.0
 
 #: What launchd's `ExitTimeOut` must be for this job. Derived from `STOP_BUDGET`
@@ -302,27 +303,41 @@ class Supervisor:
                 raise
             self._starts += 1
 
-        if mode == "shard":
-            from .pair import rank1_command
-
-            # A single-rank server binds the private port before its weights are
-            # ready, so ranking on /health alone would launch rank 1 too late.
-            # The ring listener is the right signal — and it must never be
-            # probed with a connect (see pair.start).
-            if not _await_listener(self.cluster.ring_port, deadline=time.time() + STARTUP_TIMEOUT):
-                self._kill()
-                raise RuntimeError(
-                    f"rank 0 never listened on {self.cluster.ring_port}; "
-                    f"rank 1 was not launched — see {log_path}"
-                )
-            shell.remote_detached(rank1_command(self.cluster, path, mode=mode), timeout=60)
-
+        # ONE `try` for the whole post-spawn sequence, not just the health wait.
+        # `_loading` is what tells the idle thread a load is warming; leaked, it
+        # disarms the repair for that model permanently, so the flag must be
+        # cleared on every exit — including the shard paths, which raise before
+        # the health wait is ever reached.
         try:
+            if mode == "shard":
+                from .pair import rank1_command
+
+                # A single-rank server binds the private port before its weights
+                # are ready, so ranking on /health alone would launch rank 1 too
+                # late. The ring listener is the right signal — and it must never
+                # be probed with a connect (see pair.start).
+                if not _await_listener(
+                    self.cluster.ring_port, deadline=time.time() + STARTUP_TIMEOUT
+                ):
+                    self._kill()
+                    raise RuntimeError(
+                        f"rank 0 never listened on {self.cluster.ring_port}; "
+                        f"rank 1 was not launched — see {log_path}"
+                    )
+                shell.remote_detached(rank1_command(self.cluster, path, mode=mode), timeout=60)
+
             if not _await_health(self.upstream, STARTUP_TIMEOUT, self._stopping):
                 self._kill()
                 raise RuntimeError(
                     f"model did not become healthy within {STARTUP_TIMEOUT:.0f}s; see {log_path}"
                 )
+        except Exception:
+            # A half-started model is unservable: leaving rank 0 alive would keep
+            # `running()` True with `_loading` now cleared, so the NEXT tick would
+            # probe it as a wedge and kill it — right answer, wrong reason, and
+            # only after the settle window. Kill it here instead.
+            self._kill()
+            raise
         finally:
             self._loading.clear()
         self._started_at = time.monotonic()
@@ -384,7 +399,12 @@ class Supervisor:
         stopped, and only a model that is alive but unhealthy is a collapse.
         """
         while not self._stopping.wait(interval):
-            if self.idle.should_evict():
+            # A load in progress is a user waiting for a model, so it is the
+            # least idle thing this process can be doing. Without this, a
+            # `/control start` that outlives the idle period is evicted midway:
+            # `control._start` only `idle.touch()`es AFTER `start()` returns, so
+            # the whole load counted as idle time and `evict()` killed it.
+            if not self._loading.is_set() and self.idle.should_evict():
                 self.evict()
                 continue
             self._repair_if_collapsed()

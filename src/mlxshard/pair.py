@@ -1207,11 +1207,15 @@ def start(
     if stopped.unknown and _may_hold_a_ring(mode):
         return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
     if stopped.unknown:
-        # A peer whose agent was never adopted is an ssh-only install: `start`
-        # does not launch rank 1 there, so nothing this process began can be
-        # holding the ring, and refusing would block a supported configuration
-        # on nothing. The ring-port check below still catches a stale holder.
-        log(f"peer state unconfirmed ({stopped.detail}); no agent is adopted, continuing")
+        # The peer's agent did not answer, so a rank 1 that outlived an earlier
+        # SHARDED run cannot be ruled out. A single-Mac start does not touch the
+        # ring, so it must not be refused over that -- but staying silent would
+        # let the survivor surprise the next sharded start, which is why this is
+        # said out loud and names the follow-up.
+        log(
+            f"peer state unconfirmed ({stopped.detail}); starting anyway. "
+            "A sharded start will refuse until the peer answers"
+        )
 
     # A previous run's rank 0 can survive a kill long enough to keep 5555 bound;
     # MLX then fails with `Couldn't bind socket (error: 49)` and the message
