@@ -23,6 +23,7 @@ Hard-won invariants, each from a failure this pair actually produced:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -351,8 +352,50 @@ def local_working_set() -> int:
     return last_integer_line(result.stdout)
 
 
-def swap_used_fraction() -> float:
-    """Fraction of this machine's swap in use, or 0.0 when unmeasurable.
+#: Units `vm.swapusage` may report in. A ratio is unit-free, so parsing the unit
+#: matters only for correctness of the conversion, not for the answer.
+_SWAP_UNIT_BYTES = {"K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
+
+
+def _swap_bytes(raw: str) -> tuple[float, str | None] | None:
+    """`'6897.00M'` -> (bytes, "M"); a bare number -> (bytes, None).
+
+    The unit is returned as well as applied because a ratio is only meaningful
+    when BOTH fields use the same one. Multiplying a bare number through as bytes
+    beside a mebibyte field yielded ~1e-7, and every consumer reads that as
+    "idle" -- C15's exact failure reintroduced by the parser meant to fix it.
+
+    `float()` accepts exponent notation (`1.5032e+10`), and the pattern must too:
+    a truncated mantissa beside an untruncated one silently produced ~1e-11.
+
+    Thousands separators are stripped before parsing, not ignored. A digit-and-dot
+    pattern stops at the comma, so `4,000.00M` captured as `4` -- beside
+    `2,000.00M` captured as `2` that is a ratio of 0.5 for a machine at 0.5
+    genuinely, but `2,048.00M` / `1,700.00M` (truth 0.83) also read 0.5: every
+    digit group truncated to its first digit, which turns a dangerous machine
+    into an idle one.
+    """
+    match = re.fullmatch(
+        r"\s*([\d.]+(?:[eE][+-]?\d+)?)\s*([KMGT])?\s*",
+        raw.replace(",", ""),
+    )
+    if match is None:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    if not math.isfinite(value):
+        # `1e400` overflows to inf, and `inf / 100` reads 0.0 while `inf / inf`
+        # reads nan -- both under the danger line, i.e. fail-open. No real
+        # `vm.swapusage` field is non-finite, so this is unreadable.
+        return None
+    unit = match.group(2)
+    return value * _SWAP_UNIT_BYTES[unit] if unit else value, unit
+
+
+def swap_used_fraction() -> float | None:
+    """Fraction of this machine's swap in use, or None when it cannot be parsed.
 
     A load that would fit Metal's working set can still fail when the machine is
     already deep in swap: Metal then reports "Insufficient Memory" from a command
@@ -361,6 +404,16 @@ def swap_used_fraction() -> float:
     Observed here: a 140k-token prefill OOM'd at 47k while swap sat at 14.3 of
     15.4 GB; the same model loaded and passed every gate after the swap was
     reclaimed.
+
+    0.0 means MEASURED AND IDLE. The two used to be the same value, which is how
+    a unit change in `vm.swapusage` (`M` today, `G` or bare bytes after a macOS
+    update) made an unreadable machine look safe: every consumer reads 0.0 as
+    "no pressure", so the whole swap-safety policy was silently disabled. A
+    division can never produce None, so that is the honest failure channel.
+
+    A `sysctl` that cannot run at all still answers 0.0: the probe is an
+    optimisation, and a machine without sysctl is not a machine in swap danger.
+    Only "real output that parsed to nothing" is ambiguous.
     """
     try:
         out = subprocess.run(
@@ -372,11 +425,64 @@ def swap_used_fraction() -> float:
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return 0.0
-    numbers = re.findall(r"(?:total|used)\s*=\s*([\d.]+)M", out)
-    if len(numbers) < 2:
-        return 0.0
-    total, used = float(numbers[0]), float(numbers[1])
-    return used / total if total > 0 else 0.0
+    # `[\d,.]+` so a grouped number arrives whole; `_swap_bytes` strips the
+    # separators. A pattern that stopped at the comma truncated every number to
+    # its leading digit, which read a dangerous machine as idle.
+    raw = re.findall(r"(?:total|used)\s*=\s*([\d,.]+(?:[eE][+-]?\d+)?\s*[KMGT]?)", out)
+    if len(raw) < 2:
+        return None
+    first, second = _swap_bytes(raw[0]), _swap_bytes(raw[1])
+    if first is None or second is None:
+        return None
+    (total, total_unit), (used, used_unit) = first, second
+    # Units must be commensurable. One bare beside one suffixed means the field
+    # is missing, not that it is bytes: dividing those gives a number near zero,
+    # which reads as "no pressure" and disables the policy (C15 itself).
+    if total_unit != used_unit:
+        return None
+    if total <= 0:
+        # A Mac with no swapfile yet -- every machine until `dynamic_pager`
+        # creates its first one after boot -- reports exactly
+        # `total = 0.00M used = 0.00M free = 0.00M`. That is the measured-and-idle
+        # state, not an unreadable one: answering unmeasurable here would halve
+        # the advertised window and warn on every load for the first minutes after
+        # every reboot. Zero total with something used is impossible arithmetic,
+        # so that case is the unmeasurable one.
+        return 0.0 if used <= 0 else None
+    return used / total
+
+
+def swap_pressure() -> float:
+    """`swap_used_fraction` for the policy comparisons: unparseable reads at the line.
+
+    AT the line, not over it: every consumer tests `>= SWAP_DANGER`, so this
+    halves the advertised window and warns before a load, but no gate refuses to
+    start. A format nobody has seen degrades to "conservative and loud", never to
+    "mlxshard will not run".
+    """
+    measured = swap_used_fraction()
+    return SWAP_DANGER if measured is None else measured
+
+
+def swap_text(measured: float | None) -> str:
+    """A reading for a message, or the word for one that could not be read."""
+    return "unmeasurable" if measured is None else f"{measured:.0%}"
+
+
+def _warn_swap(measured: float | None) -> None:
+    """Say so when a load is about to run under swap pressure.
+
+    Takes the READING, not the pressure: an unparseable probe must still be
+    loud (`swap_pressure` puts it at the line), but rendering that fallback as a
+    percentage would print "80% of swap in use" for a machine nobody measured.
+    """
+    if measured is not None and measured < SWAP_DANGER:
+        return
+    log(
+        f"warning: swap in use: {swap_text(measured)} — a load may fail with "
+        f"'Insufficient Memory' for reasons unrelated to model size. "
+        f"Free memory first (close apps, then: sudo purge)."
+    )
 
 
 def weights_bytes(model_path: str) -> int:
@@ -941,13 +1047,7 @@ def start(
     # as a model too large to run. It is not: the same model loads once the
     # paged-out memory is released. Say so instead of letting the user chase a
     # model-size problem that does not exist.
-    pressure = swap_used_fraction()
-    if pressure >= SWAP_DANGER:
-        log(
-            f"warning: {pressure:.0%} of swap in use — a load may fail with "
-            f"'Insufficient Memory' for reasons unrelated to model size. "
-            f"Free memory first (close apps, then: sudo purge)."
-        )
+    _warn_swap(swap_used_fraction())
 
     stop(shell)
 
@@ -1033,13 +1133,7 @@ def _start_packed(
             time.time() - started,
         )
 
-    pressure = swap_used_fraction()
-    if pressure >= SWAP_DANGER:
-        log(
-            f"warning: {pressure:.0%} of swap in use — a load may fail with "
-            f"'Insufficient Memory' for reasons unrelated to model size. "
-            f"Free memory first (close apps, then: sudo purge)."
-        )
+    _warn_swap(swap_used_fraction())
 
     stop(shell)
 

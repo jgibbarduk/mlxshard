@@ -1234,16 +1234,18 @@ def _check_leaks() -> int:
 
 
 def _check_swap() -> int:
-    """Swap pressure predicts an OOM during prefill, not a sizing mistake."""
-    pressure = pair.swap_used_fraction()
-    if pressure >= pair.SWAP_DANGER:
-        print(
-            f"memory: {pressure:.0%} of swap allocated — a load may OOM at "
-            f"prefill for reasons unrelated to model size"
-        )
-        return 1
-    print(f"memory: swap {pressure:.0%} allocated")
-    return 0
+    """Swap pressure predicts an OOM during prefill, not a sizing mistake.
+
+    A reading that could not be parsed is reported as unmeasurable and does NOT
+    fail the check: the gate that matters (`context_budget`) has already gone
+    conservative, and a diagnostic must still diagnose. Printing the
+    `SWAP_DANGER` fallback as a percentage here would fabricate a reading.
+    """
+    measured = pair.swap_used_fraction()
+    danger = measured is not None and measured >= pair.SWAP_DANGER
+    note = " — a load may OOM at prefill for reasons unrelated to model size" if danger else ""
+    print(f"memory: swap {pair.swap_text(measured)} allocated{note}")
+    return 1 if danger else 0
 
 
 def _check_autostart() -> int:

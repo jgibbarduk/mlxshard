@@ -357,7 +357,12 @@ class TestDoctorAgentCheck:
         self, service, token, monkeypatch, capsys
     ):
         """The misdiagnosis this feature exists to kill: the local agent answers,
-        the peer refuses the token, and doctor must not call that "rank down"."""
+        the peer refuses the token, and doctor must not call that "rank down".
+
+        `return 0` here is deliberate and must stay: a fresh pair has not run
+        `sync token` yet, so failing doctor would make every new pair look
+        broken. Every OTHER peer fault (403, unreachable, non-OK) does fail.
+        """
         monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         self._local_and_peer(monkeypatch, agentclient.Result(401, {"error": "unauthorized"}))
@@ -367,20 +372,52 @@ class TestDoctorAgentCheck:
         assert "401" in out and "its token differs" in out
         assert "sync --action token" in out
 
-    def test_a_peer_403_is_reported_as_a_refusal(self, service, token, monkeypatch, capsys):
+    def test_a_peer_that_refuses_the_host_fails_doctor(self, service, token, monkeypatch, capsys):
+        """A Host rejection is a real misconfiguration, not the fresh-pair state:
+        the local half already fails for the equivalent condition."""
         monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         self._local_and_peer(monkeypatch, agentclient.Result(403, {"error": "host is not served"}))
-        assert agentcli.agent_check() == 0
-        assert "403" in capsys.readouterr().out
+        assert agentcli.agent_check() == 1
+        assert "host is not served" in capsys.readouterr().out
 
-    def test_an_absent_peer_is_named_but_not_a_problem(self, service, token, monkeypatch, capsys):
+    def test_a_configured_peer_that_is_asleep_fails_doctor(
+        self, service, token, monkeypatch, capsys
+    ):
+        """A peer that cannot be reached is a fault doctor must count. The reason
+        stays in the sentence so a target misconfiguration does not read as
+        "peer asleep"."""
         monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         self._local_and_peer(monkeypatch, agentclient.Result(None, None, refused=True))
-        assert agentcli.agent_check() == 0
+        assert agentcli.agent_check() == 1
         out = capsys.readouterr().out
         assert "unreachable: connection refused" in out
+        assert "agent install --peer" in out
+
+    def test_a_peer_server_error_is_not_health(self, service, token, monkeypatch, capsys):
+        """A 500 is a broken peer, not a healthy one; it must never be reported
+        as answering."""
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
+        self._local_and_peer(monkeypatch, agentclient.Result(500, {"error": "boom"}))
+        assert agentcli.agent_check() == 1
+        out = capsys.readouterr().out
+        assert "NOT healthy" in out and "boom" in out
+        assert "answering — peer" not in out
+
+    def test_a_peer_200_with_a_malformed_body_is_not_health(
+        self, service, token, monkeypatch, capsys
+    ):
+        """`Result.ok` requires a dict payload; a 200 with a non-dict body is a
+        server fault, and the old fall-through printed "answering" for it."""
+        monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
+        monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
+        self._local_and_peer(monkeypatch, agentclient.Result(200, None))
+        assert agentcli.agent_check() == 1
+        out = capsys.readouterr().out
+        assert "NOT healthy" in out
+        assert "answering — peer" not in out
 
 
 class TestStartUsesTheLifecycleBudget:

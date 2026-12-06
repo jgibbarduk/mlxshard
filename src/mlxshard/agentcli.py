@@ -327,9 +327,10 @@ def agent_check() -> int:
     host = config.peer_agent_host(peer)
     answer = agentclient.command("health", host=host)
     if answer.status == 401:
-        # Named, but not counted as a problem: the LOCAL agent is healthy, and a
-        # fresh pair has not run the token sync yet. Failing doctor here would
-        # make every fresh pair look broken; `sync token` is the fix it names.
+        # `return 0` is LOAD-BEARING, not a missed `return 1`: the LOCAL agent is
+        # healthy, and a fresh pair has not run the token sync yet. Failing
+        # doctor here would make every fresh pair look broken; `sync token` is
+        # the fix it names. Every other peer fault below does fail.
         print(
             "agent: loaded and answering; the peer agent answered "
             "401 — its token differs; fix: mlxshard sync --action token"
@@ -341,9 +342,25 @@ def agent_check() -> int:
             f"({answer.error()}) — a Host/Origin check, not a token problem; "
             f"the peer's agent needs {host!r} on its allowlist"
         )
-        return 0
+        return 1
     if answer.unreachable:
-        print(f"agent: loaded and answering — peer {peer} ({answer.error()})")
-        return 0
+        # `answer.error()` stays in the sentence: this branch is reached both by
+        # a peer that is genuinely asleep and by a target `agentclient` refuses
+        # to dial at all (an ssh alias with no MLX_AGENT_URL, a Host-allowlist
+        # misconfiguration). Calling the second "peer asleep" sends the operator
+        # to the wrong machine.
+        print(
+            f"agent: loaded and answering; the peer agent is unreachable "
+            f"({answer.error()}) — fix: mlxshard agent install --peer"
+        )
+        return 1
+    if not answer.ok:
+        # One gate, not a status ladder: a 500, a malformed 200 (payload=None),
+        # and any future non-OK code are all "not healthy", never "answering".
+        print(
+            f"agent: loaded and answering; the peer agent is NOT healthy "
+            f"({answer.error()}) — fix: mlxshard agent install --peer"
+        )
+        return 1
     print(f"agent: loaded and answering — peer {peer}")
     return 0

@@ -681,13 +681,166 @@ class TestSwapPressure:
         )
         assert pair.swap_used_fraction() == pytest.approx(0.9316, abs=0.001)
 
-    def test_unmeasurable_swap_is_zero_not_a_false_alarm(self, monkeypatch):
+    def test_unparseable_swap_output_is_none_not_safe(self, monkeypatch):
+        """0.0 means MEASURED AND IDLE. Real output that parses to nothing is
+        not safe — it is unknown, and every consumer reads 0.0 as no pressure,
+        which is how a unit change in `vm.swapusage` disabled the whole policy."""
         monkeypatch.setattr(
             pair.subprocess,
             "run",
             lambda *a, **k: type("R", (), {"stdout": ""})(),
         )
+        assert pair.swap_used_fraction() is None
+
+    @pytest.mark.parametrize(
+        "sample",
+        [
+            "vm.swapusage: total = 17920.00M  used = 14336.00M  free = 3584.00M",
+            "vm.swapusage: total = 17.50G  used = 14.00G  free = 3.50G",
+            "vm.swapusage: total = 18350080K  used = 14680064K  free = 3670016K",
+            "vm.swapusage: total = 0.0170898T  used = 0.0136719T  free = 0.0034180T",
+            "vm.swapusage: total = 18790481920  used = 15032385536  free = 3758096384",
+        ],
+    )
+    def test_every_unit_parses_to_the_same_ratio(self, monkeypatch, sample):
+        """A ratio is unit-free. The `M` was a literal in the old pattern, so a
+        macOS update printing G, K, T or bare bytes answered 0.0 — "safe" — and
+        silently disabled the swap-safety policy."""
+        monkeypatch.setattr(
+            pair.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": sample})()
+        )
+        assert pair.swap_used_fraction() == pytest.approx(0.80, abs=0.001)
+
+    @pytest.mark.parametrize(
+        "sample",
+        [
+            "total = 7168M used = 6897",
+            "total = 7.00G used = 6897",
+        ],
+    )
+    def test_a_bare_number_beside_a_suffixed_one_is_unmeasurable(self, monkeypatch, sample):
+        """Found in review, and it was a regression in the parser itself.
+
+        A bare number was read as bytes; beside a mebibyte field that gives a
+        ratio near 1e-7, which every consumer reads as "idle" — C15's exact
+        failure, reintroduced by the code meant to fix it. A missing unit means
+        the field is unreadable, not that it is bytes.
+        """
+        monkeypatch.setattr(
+            pair.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": sample})()
+        )
+        assert pair.swap_used_fraction() is None
+
+    def test_exponent_notation_parses(self, monkeypatch):
+        """sysctl may print `1.5032e+10`. The first pattern stopped at the `e`,
+        so one side truncated and the other did not: ~1e-11, read as idle."""
+        monkeypatch.setattr(
+            pair.subprocess,
+            "run",
+            lambda *a, **k: type(
+                "R", (), {"stdout": "total = 1.879048192e+10 used = 1.5032385536e+10"}
+            )(),
+        )
+        assert pair.swap_used_fraction() == pytest.approx(0.80, abs=0.001)
+
+    def test_a_zero_total_with_something_used_is_unmeasurable(self, monkeypatch):
+        """Zero total WITH used is impossible arithmetic, so it is a parse fault.
+
+        Distinguished from the zero-zero case below: treating both as unmeasurable
+        would halve the window and warn on every load for the first minutes after
+        a reboot.
+        """
+        monkeypatch.setattr(
+            pair.subprocess,
+            "run",
+            lambda *a, **k: type("R", (), {"stdout": "total = 0M used = 5M"})(),
+        )
+        assert pair.swap_used_fraction() is None
+
+    def test_a_freshly_booted_mac_with_no_swapfile_reads_idle(self, monkeypatch):
+        """Every Mac reports `total = 0.00M used = 0.00M` until `dynamic_pager`
+        creates the first swapfile. That is measured-and-idle, not unmeasurable:
+        answering None here sets pressure to SWAP_DANGER, which halves the
+        advertised window and warns before a load on a machine with no swap at
+        all -- for the first minutes after every reboot."""
+        monkeypatch.setattr(
+            pair.subprocess,
+            "run",
+            lambda *a, **k: type(
+                "R", (), {"stdout": "total = 0.00M  used = 0.00M  free = 0.00M  (encrypted)"}
+            )(),
+        )
         assert pair.swap_used_fraction() == 0.0
+        assert pair.swap_pressure() == 0.0
+
+    @pytest.mark.parametrize(
+        "sample",
+        ["total = 1e400M used = 100M", "total = 1e400M used = 5e399M"],
+    )
+    def test_a_non_finite_field_is_unmeasurable(self, monkeypatch, sample):
+        """`1e400` overflows to inf. `inf / 100` is 0.0 and `inf / inf` is nan;
+        both compare below the danger line, so both would read as idle."""
+        monkeypatch.setattr(
+            pair.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": sample})()
+        )
+        assert pair.swap_used_fraction() is None
+
+    @pytest.mark.parametrize(
+        "sample,expected",
+        [
+            ("total = 4,000.00M used = 2,000.00M", 0.5),
+            # Truth 0.8301. A pattern that stopped at the comma truncated every
+            # number to its leading digit and read this machine as 0.5 -- idle.
+            ("total = 2,048.00M used = 1,700.00M", 0.8301),
+            ("total = 7,168.00M used = 6,897.00M", 0.9622),
+        ],
+    )
+    def test_grouped_thousands_are_read_whole(self, monkeypatch, sample, expected):
+        """Found in final review: comma separators silently truncated the field.
+
+        Every digit group became its first digit, so a machine at 0.83 read 0.5 --
+        under the danger line, and the policy stood down. Fail-loud for 4,000/2,000
+        by coincidence, fail-idle for 2,048/1,700.
+        """
+        monkeypatch.setattr(
+            pair.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": sample})()
+        )
+        assert pair.swap_used_fraction() == pytest.approx(expected, abs=0.001)
+
+    def test_a_measured_idle_machine_still_reads_zero(self, monkeypatch):
+        """The None fallback must not replace a real zero: nothing used is a
+        measurement, and it means no pressure."""
+        monkeypatch.setattr(
+            pair.subprocess,
+            "run",
+            lambda *a, **k: type(
+                "R", (), {"stdout": "total = 7.00G  used = 0.00G  free = 7.00G"}
+            )(),
+        )
+        assert pair.swap_used_fraction() == 0.0
+
+    def test_a_missing_sysctl_is_not_a_swap_problem(self, monkeypatch):
+        """The probe is an optimisation: a machine where `sysctl` cannot run at
+        all is not a machine in swap danger. Only parsed-nothing-from-real-output
+        is ambiguous."""
+
+        def boom(*args, **kwargs):
+            raise OSError("no such file")
+
+        monkeypatch.setattr(pair.subprocess, "run", boom)
+        assert pair.swap_used_fraction() == 0.0
+
+    def test_unmeasurable_pressure_reads_at_the_line(self, monkeypatch):
+        """The policy comparison must go conservative without refusing to run:
+        AT `SWAP_DANGER`, so every `>=` consumer trips."""
+        monkeypatch.setattr(pair, "swap_used_fraction", lambda: None)
+        assert pair.swap_pressure() == pair.SWAP_DANGER
+
+    def test_an_unmeasurable_reading_is_never_rendered_as_a_percentage(self):
+        """Printing the `SWAP_DANGER` fallback as "80%" would fabricate a
+        reading in the one command whose job is honest readings."""
+        assert pair.swap_text(None) == "unmeasurable"
+        assert pair.swap_text(0.9316) == "93%"
 
     def test_warns_before_a_load_that_pressure_will_fail(self, monkeypatch, tmp_path):
         """The warning is the whole point: it redirects the user from "model too

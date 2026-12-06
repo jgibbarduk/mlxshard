@@ -846,11 +846,14 @@ def _effective_prefill_step(configured: str) -> int:
 
 
 def _swap_pressure() -> float:
-    """Swap in use, or 0.0 when it cannot be read.
+    """`pair.swap_pressure` — the swap reading a policy comparison can use.
 
-    Indirected through a function so the tests can pin the policy without a Mac.
+    Unparseable output reads AT the line (`SWAP_DANGER`), not 0.0: that falls
+    through `>=` below to halve the advertised window, which is the conservative
+    answer for a machine nothing measured. Indirected through a function so the
+    tests can pin the policy without a Mac.
     """
-    return pair.swap_used_fraction()
+    return pair.swap_pressure()
 
 
 def _gate_context(cluster: Cluster, name: str, *, mode: str = "") -> bool:
