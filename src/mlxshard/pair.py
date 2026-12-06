@@ -178,12 +178,38 @@ class KillResult:
     unknown: bool = False
 
 
-def stop(shell: Shell | None = None) -> None:
-    """Kill both ranks. Idempotent: a stopped pair is not an error."""
+def stop(shell: Shell | None = None) -> KillResult:
+    """Kill both ranks; report what could be confirmed about the peer's rank 1.
+
+    Idempotent: a stopped pair is not an error, so no peer configured, nothing
+    running and a confirmed kill all yield `gone=True`.
+
+    The peer half is `peer_kill`, not a bare `shell.peer_kill()`: the transport
+    call returns None without verifying anything, so a stop against an
+    unreachable peer's agent used to report "done" while a live rank 1 kept
+    holding the ring. `KillResult.unknown` is what a caller acts on — `start`
+    refuses, `cmd_stop` says so.
+    """
     shell = shell or Shell()
     shell.local(["pkill", "-9", "-f", SERVER_PATTERN])
-    shell.peer_kill()
+    result = peer_kill(shell)
     time.sleep(1.0)
+    return result
+
+
+def _unconfirmed_stop_detail(result: KillResult) -> str:
+    """The refusal a caller returns when it could not confirm rank 1 is gone.
+
+    Naming the fix matters: "could not stop the peer" on its own reads as a
+    broken cable, and the two real causes (no agent token on the peer, an agent
+    that is down) both have a one-line check.
+    """
+    return (
+        f"could not confirm rank 1 stopped: {result.detail}. Starting now could "
+        f"bind a second ring. Check the peer with `ssh {CLUSTER_DEFAULT.peer or '<peer>'} "
+        f"pgrep -fl mlx_lm.server`, or make the peer agent answer "
+        f"(`mlxshard agent status`)."
+    )
 
 
 #: How rank 1 is asked about itself: one command, two places it runs.
@@ -1160,7 +1186,9 @@ def start(
     # model-size problem that does not exist.
     _warn_swap(swap_used_fraction())
 
-    stop(shell)
+    stopped = stop(shell)
+    if stopped.unknown:
+        return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
 
     # A previous run's rank 0 can survive a kill long enough to keep 5555 bound;
     # MLX then fails with `Couldn't bind socket (error: 49)` and the message
@@ -1191,13 +1219,16 @@ def start(
     # consumed as the peer's handshake.
     if mode == "shard":
         if not _await_listener(cluster.ring_port, deadline=started + ready_timeout):
-            stop(shell)
-            return StartResult(
-                False,
+            stopped = stop(shell)
+            detail = (
                 f"rank 0 never listened on {cluster.ring_port}; no peer was "
-                f"launched, see {RANK0_LOG}",
-                time.time() - started,
+                f"launched, see {RANK0_LOG}"
             )
+            if stopped.unknown:
+                # Already a failure, but say the ranks may not be clean: the
+                # next start's stop is the one that has to refuse.
+                detail += f" (and {_unconfirmed_stop_detail(stopped)})"
+            return StartResult(False, detail, time.time() - started)
         log("rank 1: joining")
         shell.remote_detached(rank1_command(cluster, model_path, mode=mode), timeout=60)
 
@@ -1246,7 +1277,9 @@ def _start_packed(
 
     _warn_swap(swap_used_fraction())
 
-    stop(shell)
+    stopped = stop(shell)
+    if stopped.unknown:
+        return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
 
     argv = packed.serve_argv(cluster, model_path, drafter=packed.drafter_for(model_path))
     log(f"this Mac: loading {model_path}")
@@ -1502,7 +1535,9 @@ def restart(
 ) -> StartResult:
     """Stop a wedged pair and start it again on the same weights."""
     shell = shell or Shell(cluster)
-    stop(shell)
+    stopped = stop(shell)
+    if stopped.unknown:
+        return StartResult(False, _unconfirmed_stop_detail(stopped), 0.0)
     return start(cluster, model_path, shell=shell)
 
 

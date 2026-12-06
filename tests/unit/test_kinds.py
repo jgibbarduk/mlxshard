@@ -388,7 +388,9 @@ def test_use_on_an_image_model_never_starts_the_llm_pair(monkeypatch, capsys):
     # A live rank 0 that is not *serving* (health 404/503) is the case that made a
     # health probe miss a resident model holding 12 GiB.
     monkeypatch.setattr(pair, "live_ranks", lambda *a, **k: (True, False))
-    monkeypatch.setattr(cli.pair, "stop", lambda *a, **k: stopped.append(True))
+    monkeypatch.setattr(
+        cli.pair, "stop", lambda *a, **k: stopped.append(True) or cli.pair.KillResult(True)
+    )
     monkeypatch.setattr(
         kinds, "set_default", lambda kind, name, **kw: default.update({kind: name}) or True
     )

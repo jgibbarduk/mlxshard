@@ -405,7 +405,7 @@ def test_start_refuses_when_the_ring_port_is_held(monkeypatch, tmp_path):
     it as `Cluster.ring_port`: binding the real 5555 here would collide with a
     live pair, which is precisely the machine dependence being removed.
     """
-    monkeypatch.setattr(pair, "stop", lambda *a, **k: None)
+    monkeypatch.setattr(pair, "stop", lambda *a, **k: pair.KillResult(True))
     monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
 
     model = tmp_path / "m"
@@ -446,7 +446,7 @@ def test_a_held_ring_port_does_not_refuse_a_test_start(monkeypatch, tmp_path):
     """
     from mlxshard.config import RING_PORT
 
-    monkeypatch.setattr(pair, "stop", lambda *a, **k: None)
+    monkeypatch.setattr(pair, "stop", lambda *a, **k: pair.KillResult(True))
     monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
     monkeypatch.setattr(pair, "fits_one_mac", lambda path: True)
     monkeypatch.setattr(pair, "_await_generation", lambda *a, **k: True)
@@ -587,7 +587,7 @@ def test_load_gate_does_not_require_a_peer_in_single_mac_mode(monkeypatch, tmp_p
         "start",
         lambda *a, **k: model_ops.pair.StartResult(True, "ready (1 Mac)", 1.0),
     )
-    monkeypatch.setattr(model_ops.pair, "stop", lambda *a, **k: None)
+    monkeypatch.setattr(model_ops.pair, "stop", lambda *a, **k: model_ops.pair.KillResult(True))
     monkeypatch.setattr(model_ops, "_gate_memory", lambda path, shell=None, **kw: True)
     monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
     monkeypatch.setattr(model_ops, "_gate_context", lambda *a, **kw: True)
@@ -1691,6 +1691,82 @@ class TestSupervisorStartsBothRanks:
         with pytest.raises(RuntimeError, match="never listened"):
             sup.start()
         assert launched == []
+
+
+class TestStopPublishesTheConfirmedOutcome:
+    """A11 wiring: `stop` is the shipped path, and it must act on the result.
+
+    `Shell.peer_kill` returns None and verifies nothing, so `stop` calling it
+    directly reported an unreachable peer as stopped. These stub the TRANSPORT
+    (`peer_kill`) and the probe, not `pair.stop`, so the wiring itself is what
+    fails if it regresses.
+    """
+
+    @staticmethod
+    def _shell(probe_answer, running_local=False):
+        class Fake:
+            cluster = pair.CLUSTER_DEFAULT
+
+            def local(self, cmd, **kwargs):
+                self.local_calls = getattr(self, "local_calls", []) + [list(cmd)]
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            def peer_kill(self):
+                return None
+
+            def probe(self, kind, **params):
+                assert kind == "processes"
+                return probe_answer
+
+        return Fake()
+
+    def test_stop_returns_the_peer_outcome(self, monkeypatch):
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        result = pair.stop(self._shell({"running": False}))
+
+        assert isinstance(result, pair.KillResult)
+        assert result.gone is True and result.unknown is False
+
+    def test_stop_visits_the_peer_probe_not_just_the_transport(self, monkeypatch):
+        """The old `stop` called only `shell.peer_kill` and returned None."""
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        shell = self._shell({"running": False})
+        pair.stop(shell)
+
+        assert getattr(shell, "local_calls", []), "the local pkill still runs"
+
+    def test_an_unreachable_agent_is_not_reported_as_stopped(self, monkeypatch):
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        result = pair.stop(self._shell(None))
+
+        assert result.gone is False
+        assert result.unknown is True
+
+    def test_start_refuses_when_the_peer_stop_is_unconfirmed(self, monkeypatch, tmp_path):
+        """Starting rank 0 against a possibly-live rank 1 binds a second ring."""
+        monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        monkeypatch.setattr(
+            pair, "stop", lambda *a, **k: pair.KillResult(False, "peer agent silent", unknown=True)
+        )
+
+        model = tmp_path / "m"
+        model.mkdir()
+        (model / "config.json").write_text('{"model_type": "qwen3"}')
+
+        class Shell:
+            cluster = pair.CLUSTER_DEFAULT
+
+            def spawn(self, *a, **k):
+                raise AssertionError("a start must not proceed on an unconfirmed stop")
+
+        result = pair.start(
+            Cluster(hostfile=tmp_path / "hosts.json"), str(model), shell=Shell(), mode="single"
+        )
+
+        assert result.ok is False
+        assert "could not confirm rank 1 stopped" in result.detail
+        assert "agent status" in result.detail
 
 
 class TestPeerReadsGoThroughTheAgent:

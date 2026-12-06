@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, replace
 
 from . import api, control
 from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
-from .shell import Shell
+from .shell import Shell, log
 
 #: Bytes to read at a time when forwarding a response body.
 CHUNK = 64 * 1024
@@ -310,9 +310,15 @@ class Supervisor:
             from .pair import stop as stop_pair
 
             try:
-                stop_pair(shell or Shell(self.cluster))
+                outcome = stop_pair(shell or Shell(self.cluster))
             except Exception:  # noqa: BLE001 - a dead peer must not block teardown
                 pass
+            else:
+                if outcome.unknown:
+                    # Teardown proceeds regardless (a dead peer must not block
+                    # it), but the log must not imply the peer was cleaned: the
+                    # next start's own `stop` is what refuses in this state.
+                    log(f"warning: eviction could not confirm rank 1 stopped: {outcome.detail}")
         if process is None:
             return
         _stop_process(process)

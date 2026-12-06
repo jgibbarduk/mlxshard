@@ -919,7 +919,12 @@ def _use_one_shot(entry: ModelEntry) -> int:
     shell = Shell()
     if any(pair.live_ranks(CLUSTER_DEFAULT, shell=shell)):
         log(f"stopping the resident LLM: {entry.kind} generation does not co-fit with it")
-        pair.stop(shell)
+        stopped = pair.stop(shell)
+        if stopped.unknown:
+            # Not fatal: this path records a one-shot default, it does not start
+            # an LLM. Say the peer may still hold memory rather than implying a
+            # clean stop.
+            log(f"warning: {stopped.detail}")
     if not kinds.set_default(entry.kind, entry.name):
         log(f"could not record {entry.kind} default next to the registry")
         return EXIT_FAIL
@@ -1010,7 +1015,9 @@ def _hand_to_supervisor(entry: ModelEntry, *, mode: str = "", context: int | Non
     restart. A recorded mode that no longer fits is a *request*: the supervisor
     passes it as `mode=` to `_serving_mode`, which honours it only when valid.
     """
-    pair.stop()
+    stopped = pair.stop()
+    if stopped.unknown:
+        log(f"warning: {stopped.detail}")
     if not kinds.set_default(entry.kind, entry.name, mode=mode, context=context):
         log("could not record the default next to the registry")
         return EXIT_FAIL
@@ -1054,13 +1061,24 @@ def _weights_path(entry: ModelEntry) -> str:
 
 
 def cmd_stop() -> int:
-    """Stop both ranks, including any that outlived an earlier command."""
+    """Stop both ranks, including any that outlived an earlier command.
+
+    A stop that could not confirm the peer's rank 1 is not reported as "stopped":
+    the user asked for a pair that is down, and an unreachable agent means the
+    peer may still hold the ring. Exit is still success — the local half did
+    stop, and a second `stop` cannot do better than the first.
+    """
     leaked = pair.kill_leaks(CLUSTER_DEFAULT, shell=Shell())
-    pair.stop(Shell())
+    result = pair.stop(Shell())
     if leaked:
         print(f"stopped (cleared {len(leaked)} leaked server process(es) first)")
-    else:
+    elif result.gone:
         print("stopped")
+    if result.unknown:
+        print(f"unconfirmed: {result.detail}")
+        print(
+            "  the peer may still hold the ring; check it with: ssh <peer> pgrep -fl mlx_lm.server"
+        )
     return EXIT_OK
 
 
@@ -1686,7 +1704,9 @@ def _stop_if_running(name: str, shell: Shell) -> None:
     """Stop both ranks when this model may still be serving."""
     if shell.peer_running() or api.healthy(CLUSTER_DEFAULT):
         log(f"{name} may be running; stopping both ranks first")
-        pair.stop(shell)
+        stopped = pair.stop(shell)
+        if stopped.unknown:
+            log(f"warning: {stopped.detail}")
 
 
 def _rm_paths(entry: ModelEntry) -> tuple[Path, Path] | None:
