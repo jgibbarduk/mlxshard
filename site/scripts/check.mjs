@@ -96,7 +96,27 @@ if (!/\.hero > div\s*\{[^}]*min-width:\s*0/.test(css)) {
   fail('landing.css lost the hero min-width:0 guard — the page will scroll sideways on mobile');
 }
 
-// 7. The mascot is a cut-out: a page-sized opaque rectangle with a transparent
+// 7. Every built page is free of render-time leaks. A missing MDX component, a
+//    template expression that never resolved, or a failed fetch usually shows up
+//    as one of these strings in the HTML rather than as a build error.
+const LEAKS = [
+  /Expected component `[^`]+` to be defined/,
+  /\[object Object\]/,
+  /undefined<\/(p|h[1-6]|span)>/,
+  /Cannot read propert/,
+];
+for (const file of html) {
+  const body = await readFile(file, 'utf8');
+  for (const leak of LEAKS) {
+    const match = body.match(leak);
+    if (match) {
+      fail(`${file}: render leak "${match[0].slice(0, 50)}"`);
+      break;
+    }
+  }
+}
+
+// 8. The mascot is a cut-out: a page-sized opaque rectangle with a transparent
 //    corner is the signature of a studio background that survived.
 const mascots = files.filter((f) => /mascot.*\.(png|webp)$/.test(f));
 if (mascots.length === 0) fail('no mascot asset was emitted');

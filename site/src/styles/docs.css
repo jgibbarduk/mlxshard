@@ -141,6 +141,14 @@ button[data-open-button] {
   border-radius: 10px;
 }
 
+/* Both Starlight themes are pinned to the same dark palette above, so the
+   light/dark/auto switcher offers three options that do nothing. Hide it rather
+   than leave a control that lies. If a light theme is ever added, delete this
+   rule and the duplicated theme block with it. */
+starlight-theme-select {
+  display: none;
+}
+
 /* Splash hero: Starlight's default h1 is sized for a page title, but the splash
    title is a headline that wraps at any normal width. Cap it so the tagline and
    the actions stay above the fold. */
