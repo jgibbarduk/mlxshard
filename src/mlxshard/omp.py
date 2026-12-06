@@ -8,9 +8,21 @@ would be a broken one.
 
 from __future__ import annotations
 
+import json
+import re
+
+from . import store
 from .config import OMP_MODELS, PROVIDER, CLUSTER_DEFAULT
 from .registry import ModelEntry, context_window
 from .shell import log
+
+#: Names that are provably safe as a YAML plain scalar. A whitelist, not a
+#: blacklist: measured 2026-12-06, a blacklist of YAML metacharacters missed
+#: `[Foo]`/`{Foo}`/`,Foo` (ParserError), `%Foo` (ScannerError), `!Foo`
+#: (ConstructorError), `Foo:` (the `: ` check missed it because the mode label
+#: supplies the space), and the two silent ones — `  lead` parsed as `lead` and
+#: `Foo # bar` parsed as `Foo`. A blacklist cannot be proved complete; this can.
+_PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9 ._()+/-]*\Z")
 
 
 def _advertised_window(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> int:
@@ -67,29 +79,31 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = 
     nothing rather than clamping to a default.
     """
     window = _advertised_window(entry, mode=mode, context=context)
-    block = (
-        f"    {PROVIDER}:\n"
-        f"        baseUrl: http://127.0.0.1:{CLUSTER_DEFAULT.api_port}/v1\n"
-        f"        api: openai-completions\n"
-        f"        auth: none\n"
-        f"        models:\n"
-        f"            - contextWindow: {window}\n"
-        f"              id: default_model\n"
-        f"              name: {entry.name}{_mode_label(_model_path(entry), mode=mode)}\n"
-        f"              maxTokens: 8192\n"
-        f"              reasoning: true\n"
-    )
     try:
         text = OMP_MODELS.read_text()
     except OSError as exc:
         log(f"cannot read {OMP_MODELS}: {exc}")
         return False
 
-    replaced, ok = _replace_provider_block(text, block)
-    if not ok:
+    # One scan, and its answer decides both the extent and the indentation of
+    # the replacement. A second scan here is how the two halves drift apart.
+    lines = text.splitlines(keepends=True)
+    span = _provider_span(lines)
+    if span is None:
         log(f"no '{PROVIDER}:' provider block found in {OMP_MODELS}")
         return False
-    OMP_MODELS.write_text(replaced)
+    start, end, base_indent = span
+    block = _provider_block(entry, window, base_indent, mode=mode)
+    # NOT `write_text`: this is the user's own omp config, and a crash mid-write
+    # would truncate every provider they have, not just ours. C1 and C2 exist to
+    # protect this file; a non-atomic writer is the one way left to lose it. The
+    # same helper already guards the plists and the token (`launchd.py:319`,
+    # `sync.py:380`), and it takes the `_locked` flock with it, so two concurrent
+    # `mlxshard use` runs cannot read-modify-write over each other either.
+    # 0644, not the token writer's 0600: a models.yml is not a secret.
+    store.write_bytes_atomic(
+        OMP_MODELS, "".join(lines[:start] + [block] + lines[end:]).encode("utf-8"), 0o644
+    )
     return True
 
 
@@ -106,63 +120,151 @@ def advertised_window(name: str) -> int:
     except OSError:
         return 0
     lines = text.splitlines()
-    start = None
-    for index, line in enumerate(lines):
-        if line.strip() == f"{PROVIDER}:":
-            start = index
-            break
-    if start is None:
+    span = _provider_span(lines)
+    if span is None:
         return 0
-    window = 0
-    names_this = False
+    start, end, _ = span
     # Scope to ONE provider: another provider's block is indented too, so a bare
     # indentation check runs straight through it. Measured 2026-12-04: `mlx-shard`
     # is not last in models.yml, so the loop kept reading the ollama block and
     # returned 131072 -- some other provider's last window.
-    base_indent = len(lines[start]) - len(lines[start].lstrip())
-    for line in lines[start + 1 :]:
+    #
+    # State is per ENTRY, reset at every `- `: one `window` plus one `names_this`
+    # for the whole block let a nameless trailing entry donate its window to the
+    # last name seen. Measured 2026-12-06: GLM's 20,000 came back as 111,111.
+    entries: list[dict[str, str]] = []
+    for line in lines[start + 1 : end]:
         stripped = line.strip()
         if not stripped:
             continue
-        indent = len(line) - len(line.lstrip())
-        if indent <= base_indent:
-            break
-        key = stripped.removeprefix("- ").strip()
-        if key.startswith("contextWindow:"):
-            try:
-                window = int(key.split(":", 1)[1].strip())
-            except ValueError:
-                return 0
-        elif key.startswith("name:"):
-            # `name: GLM-... (2 Macs, sharded)` -> the registry name.
-            names_this = key[len("name:") :].strip().split(" (")[0].strip() == name
-    return window if names_this else 0
+        if stripped.startswith("- "):
+            entries.append({})
+            stripped = stripped[2:].strip()
+        if not entries:
+            # A provider-level key (`baseUrl`, `models`, ...), not a model entry.
+            continue
+        key, _, value = stripped.partition(":")
+        entries[-1][key.strip()] = value.strip()
+    for entry in entries:
+        if "name" not in entry:
+            # A nameless entry must never donate its window to a named one.
+            continue
+        # Unquote FIRST, then drop the mode label: the writer quotes the whole
+        # `name (2 Macs, sharded)` scalar, and splitting a quoted scalar first
+        # compares `"Foo:` against `Foo`.
+        # No `.strip()` after the split: the label always begins with " (", so
+        # everything before it IS the registry name. Stripping would eat the
+        # leading space of a name like `  lead`, which the writer now preserves by
+        # quoting — the exact silent-wrong case C2 fixes.
+        if _unquote_name(entry["name"]).split(" (")[0] != name:
+            continue
+        try:
+            return int(entry["contextWindow"])
+        except (KeyError, ValueError):
+            return 0
+    return 0
 
 
-def _replace_provider_block(text: str, block: str) -> tuple[str, bool]:
-    """Swap the provider's YAML block, keeping every other provider intact."""
-    lines = text.splitlines(keepends=True)
+def _provider_span(lines: list[str]) -> tuple[int, int, int] | None:
+    """`(start, end, base_indent)` of the mlx-shard provider block, or None.
+
+    `base_indent` is the indent of the `mlx-shard:` line itself, and it is the
+    only thing that decides where the block ends. The old test was "exactly 4
+    spaces, not 8" -- the layout this writer emits -- applied to whatever indent
+    the file actually used. Measured 2026-12-06 across file indents 2-9: at 2 the
+    provider was overwritten and `mlx-shard` vanished with no error at all; 3 and
+    5-9 raised ParserError; only 4 worked.
+
+    A blank line cannot dedent, so it never ends the block. A non-blank line at or
+    below `base_indent` does. A deeper-indented comment inside the block is part
+    of it and is overwritten, exactly as it always was.
+    """
     start = None
     for index, line in enumerate(lines):
         if line.strip() == f"{PROVIDER}:":
             start = index
             break
     if start is None:
-        return text, False
-    end = len(lines)
+        return None
+    base_indent = _indent(lines[start])
     for index in range(start + 1, len(lines)):
-        stripped = lines[index]
-        if (
-            stripped.strip()
-            and not stripped.startswith("        ")
-            and not stripped.startswith("    ")
-        ):
-            end = index
-            break
-        if stripped.startswith("    ") and not stripped.startswith("        "):
-            end = index
-            break
-    return "".join(lines[:start] + [block] + lines[end:]), True
+        line = lines[index]
+        if not line.strip():
+            continue
+        if _indent(line) <= base_indent:
+            return start, index, base_indent
+    return start, len(lines), base_indent
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
+
+
+def _unquote_name(value: str) -> str:
+    """The registry name behind a `name:` scalar written by `_name_scalar`.
+
+    The writer quotes anything outside `_PLAIN_NAME`, so a reader that compares
+    the raw scalar never matches a quoted name. `json.loads` is the exact inverse
+    of the `json.dumps` the writer uses; a value that is not a JSON string is
+    returned unchanged, so a hand-written plain scalar is untouched.
+    """
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            return value
+        if isinstance(decoded, str):
+            return decoded
+    return value
+
+
+def _name_scalar(entry_name: str, label: str) -> str:
+    """The YAML scalar for the display name: plain when provably safe, else quoted.
+
+    The scalar is the COMPOSED name+label, not the bare name: quoting only the
+    name emits `name: "Foo: bar" (2 Macs, sharded)`, a ScannerError, because a
+    double-quoted scalar ends at its closing quote and the trailing text on the
+    line is not legal YAML.
+
+    Measured 2026-12-06: quoting the composed string fixes 16 of the 17 names the
+    raw interpolation broke, including the silent ones (`Foo # bar` truncated at
+    the comment, `  lead` stripped, an empty name). The known limit is a raw
+    control character such as DEL, which no plain or double-quoted YAML scalar can
+    carry: `json.dumps` still quotes it, so the failure is a clear parse error on
+    write rather than silent corruption.
+    """
+    composed = f"{entry_name}{label}"
+    if _PLAIN_NAME.match(composed):
+        return composed
+    return json.dumps(composed, ensure_ascii=False)
+
+
+def _provider_block(entry: ModelEntry, window: int, base_indent: int, *, mode: str = "") -> str:
+    """The provider's YAML block, written at the indent the file already uses.
+
+    The body is built with the provider at column 0 and every key at its offset
+    from it (keys +4, the `- ` marker +8, the entry's continuation keys +10), then
+    shifted once by `base_indent`. Nothing here compares an indent against a
+    constant: the only input is the indent of the `mlx-shard:` line that
+    `_provider_span` measured. At `base_indent == 4` this is byte-for-byte what the
+    old hardcoded literal emitted.
+    """
+    lines = [
+        f"{PROVIDER}:",
+        f"    baseUrl: http://127.0.0.1:{CLUSTER_DEFAULT.api_port}/v1",
+        "    api: openai-completions",
+        "    auth: none",
+        "    models:",
+        f"        - contextWindow: {window}",
+        "          id: default_model",
+        f"          name: {_name_scalar(entry.name, _mode_label(_model_path(entry), mode=mode))}",
+        "          maxTokens: 8192",
+        "          reasoning: true",
+    ]
+    prefix = " " * base_indent
+    if prefix:
+        lines = [prefix + line for line in lines]
+    return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------

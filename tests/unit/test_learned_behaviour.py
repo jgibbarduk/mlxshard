@@ -205,6 +205,350 @@ class TestOmpEntry:
 
 
 # --------------------------------------------------------------------------
+# The provider block's extent and its name scalar (hunt C1, C2, C10)
+# --------------------------------------------------------------------------
+
+
+def _yaml():
+    """`yaml.safe_load` itself, or a skip: PyYAML is not a runtime dependency.
+
+    These tests are the only place in the repo that wants a real parser. Using
+    the parser under test instead of asserting on the emitted text is the point:
+    `"name: Foo # bar" in text` passes happily while YAML reads back `Foo`.
+    """
+    return pytest.importorskip("yaml")
+
+
+def _providers(text: str) -> dict:
+    """`text` parsed, or the parse error — the assertion these tests care about."""
+    return _yaml().safe_load(text)["providers"]
+
+
+class TestProviderBlockSpan:
+    """The block ended at a hardcoded 4-space indent, not at the block's own.
+
+    Measured 2026-12-06 across file indents 2-9: at 2 the provider was overwritten
+    and `mlx-shard` disappeared with NO error; 3 and 5-9 raised ParserError; 4 was
+    the only layout that worked, because 4 is what the old literal emitted.
+    """
+
+    @staticmethod
+    def _file(indent: int) -> str:
+        base = " " * indent
+        return (
+            "providers:\n"
+            f"{base}other:\n{base}    baseUrl: http://x\n"
+            f"{base}mlx-shard:\n{base}    baseUrl: http://old\n"
+            f"{base}    models:\n"
+            f"{base}        - contextWindow: 1111\n"
+            f"{base}          id: default_model\n"
+            f"{base}          name: old\n"
+            f"{base}zen:\n{base}    baseUrl: http://z\n"
+        )
+
+    @pytest.mark.parametrize("indent", range(2, 10))
+    def test_every_indent_parses_and_keeps_every_provider(self, indent, monkeypatch, tmp_path):
+        target = tmp_path / "models.yml"
+        target.write_text(self._file(indent))
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        assert omp.write_omp_entry(ModelEntry(name="GLM"), mode="single") is True
+
+        providers = _providers(target.read_text())
+        assert set(providers) == {"other", "mlx-shard", "zen"}
+        assert providers["mlx-shard"]["models"][0]["contextWindow"] == 20000
+
+    def test_the_block_is_written_at_the_files_own_indent(self, monkeypatch, tmp_path):
+        """Not merely parseable: the provider sits where it sat before."""
+        target = tmp_path / "models.yml"
+        target.write_text(self._file(6))
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        omp.write_omp_entry(ModelEntry(name="GLM"))
+        text = target.read_text()
+        assert "\n      mlx-shard:\n          baseUrl:" in text
+        assert "\n      zen:\n" in text
+
+    def test_the_canonical_4_space_block_is_byte_identical(self, monkeypatch, tmp_path):
+        """No key reordering, no whitespace churn: the old literal, verbatim."""
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: http://old\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        omp.write_omp_entry(ModelEntry(name="m"))
+        assert target.read_text() == (
+            "providers:\n"
+            "    mlx-shard:\n"
+            "        baseUrl: http://127.0.0.1:8420/v1\n"
+            "        api: openai-completions\n"
+            "        auth: none\n"
+            "        models:\n"
+            "            - contextWindow: 20000\n"
+            "              id: default_model\n"
+            "              name: m (this Mac)\n"
+            "              maxTokens: 8192\n"
+            "              reasoning: true\n"
+        )
+
+    def test_the_config_is_replaced_atomically_and_stays_world_readable(
+        self, monkeypatch, tmp_path
+    ):
+        """A crash mid-write must not truncate the user's whole models.yml.
+
+        C1 and C2 exist to protect this file; a non-atomic `write_text` was the
+        one way left to lose it. The house writer is `store.write_bytes_atomic`,
+        which also takes the `_locked` flock, so two concurrent `mlxshard use`
+        runs cannot read-modify-write over each other.
+        """
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: OLD\n")
+        target.chmod(0o644)
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        omp.write_omp_entry(ModelEntry(name="m"))
+
+        # 0644, not the token writer's 0600: a models.yml is not a secret.
+        assert target.stat().st_mode & 0o777 == 0o644
+        assert "contextWindow: 20000" in target.read_text()
+        # Atomic means a temp file is renamed over the target, so no partial
+        # temp file survives the write. The `.lock` sibling is `_locked`'s own
+        # file and is expected; anything else would be a leaked temp.
+        leaked = [
+            p.name for p in tmp_path.iterdir() if p.name not in ("models.yml", "models.yml.lock")
+        ]
+        assert leaked == []
+
+    def test_a_blank_line_inside_the_block_does_not_end_it(self, monkeypatch, tmp_path):
+        """A blank line cannot dedent, so it must not close the span."""
+        target = tmp_path / "models.yml"
+        target.write_text(
+            "providers:\n"
+            "    mlx-shard:\n"
+            "        baseUrl: http://old\n"
+            "\n"
+            "        models:\n"
+            "            - contextWindow: 1111\n"
+            "              id: default_model\n"
+            "              name: old\n"
+        )
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        assert omp.write_omp_entry(ModelEntry(name="m")) is True
+        text = target.read_text()
+        assert text.count("mlx-shard:") == 1
+        assert "name: old" not in text
+        assert _providers(text)["mlx-shard"]["models"][0]["contextWindow"] == 20000
+
+    def test_a_sibling_after_a_blank_line_survives_byte_for_byte(self, monkeypatch, tmp_path):
+        """The sharper shape: blank, then a sibling at base indent.
+
+        The blank-only pin above still passes if someone "simplifies" the rule
+        into skipping every line it does not understand, which would swallow the
+        sibling provider. This asserts the sibling's bytes.
+        """
+        sibling = "    zen:\n        baseUrl: http://z\n        api: openai\n"
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: http://old\n\n" + sibling)
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        assert omp.write_omp_entry(ModelEntry(name="m")) is True
+        assert target.read_text().endswith("\n" + sibling)
+
+    def test_an_absent_provider_is_still_reported_not_appended(self, monkeypatch, tmp_path):
+        target = tmp_path / "models.yml"
+        original = "providers:\n    other:\n        baseUrl: http://x\n"
+        target.write_text(original)
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+
+        assert omp.write_omp_entry(ModelEntry(name="m")) is False
+        assert target.read_text() == original
+
+
+class TestNameScalar:
+    """The name was interpolated raw, so YAML read back something else.
+
+    Measured 2026-12-06: `Foo # bar` parsed as `Foo` (silently truncated),
+    `  lead` parsed as `lead`, an empty name parsed as the bare mode label, and
+    `Foo: bar` / `- Foo` did not parse at all. The findings doc blamed `*`/`[`;
+    measured, those parse fine.
+
+    The scalar is the COMPOSED name+label. Quoting only the name emits
+    `name: "Foo: bar" (2 Macs, sharded)`, itself a ScannerError.
+    """
+
+    #: Every name the whitelist must NOT trust, plus the benign set it should.
+    NAMES = [
+        "[Foo]",
+        "{Foo}",
+        "%Foo",
+        "!Foo",
+        ",Foo",
+        "]Foo",
+        "}Foo",
+        "Foo:",
+        "Foo\nbar",
+        "Foo\x01bar",
+        "  lead",
+        "",
+        "Foo # bar",
+        "Foo: bar",
+        "- Foo",
+        "m",
+        "Foo\\back",
+        "Qwen3-Coder-30B-A3B-Instruct-3bit",
+        "Ternary-Bonsai-27B-mlx-2bit",
+    ]
+
+    LABELS = [" (this Mac)", " (2 Macs, sharded)"]
+
+    @pytest.mark.parametrize("name", NAMES)
+    @pytest.mark.parametrize("label", LABELS)
+    def test_every_name_round_trips_through_yaml_unchanged(
+        self, name, label, monkeypatch, tmp_path
+    ):
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, _l=label, **k: _l)
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        assert omp.write_omp_entry(ModelEntry(name=name), mode="single") is True
+
+        loaded = _providers(target.read_text())["mlx-shard"]["models"][0]["name"]
+        assert loaded == f"{name}{label}"
+        # And the reader half agrees: one unquote, then the label split.
+        assert omp.advertised_window(name) == 20000
+
+    def test_the_plain_case_is_not_quoted(self):
+        """`m (this Mac)` must stay byte-identical: it is the common case."""
+        assert omp._name_scalar("m", " (this Mac)") == "m (this Mac)"
+        assert omp._name_scalar("GLM-4.7-Flash-MLX-4bit", " (this Mac)") == (
+            "GLM-4.7-Flash-MLX-4bit (this Mac)"
+        )
+
+    def test_the_sharded_label_is_quoted_because_of_its_comma(self):
+        """Over-quoting, not a defect: `,` is outside the whitelist.
+
+        The whitelist is `[A-Za-z][A-Za-z0-9 ._()+/-]*`, so the composed
+        ` (2 Macs, sharded)` label falls outside it and the whole scalar is
+        quoted. YAML reads it back identically and both readers unquote, so this
+        is the harmless direction. Narrowing the rule to keep the label plain
+        would mean trusting a comma in a name, which is not worth it.
+        """
+        assert omp._name_scalar("Qwen3-Coder-30B-A3B-Instruct-3bit", " (2 Macs, sharded)") == (
+            '"Qwen3-Coder-30B-A3B-Instruct-3bit (2 Macs, sharded)"'
+        )
+
+    def test_an_unsafe_name_quotes_the_composed_scalar(self):
+        assert omp._name_scalar("Foo: bar", " (2 Macs, sharded)") == (
+            '"Foo: bar (2 Macs, sharded)"'
+        )
+        # `Foo:` alone is dangerous only because the label supplies the space.
+        assert omp._name_scalar("Foo:", " (this Mac)") == '"Foo: (this Mac)"'
+
+
+class TestAdvertisedWindowIsPerEntry:
+    """One `window`/`names_this` pair for the whole block donated a window.
+
+    Measured 2026-12-06: a block whose first entry names GLM with
+    `contextWindow: 20000` and whose trailing entry is nameless with 111111
+    returned 111111 for GLM — `ps` and `show` reported a number omp was never
+    planning against.
+    """
+
+    def _file(self, tmp_path):
+        target = tmp_path / "models.yml"
+        target.write_text(
+            "providers:\n"
+            "    mlx-shard:\n"
+            "        baseUrl: x\n"
+            "        models:\n"
+            "            - contextWindow: 20000\n"
+            "              id: default_model\n"
+            "              name: GLM-4.7-Flash-MLX-4bit\n"
+            "            - contextWindow: 111111\n"
+            "              id: other\n"
+        )
+        return target
+
+    def test_a_nameless_trailing_entry_donates_nothing(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(omp, "OMP_MODELS", self._file(tmp_path))
+        assert omp.advertised_window("GLM-4.7-Flash-MLX-4bit") == 20000
+        # A nameless entry is nobody's entry, not everybody's.
+        assert omp.advertised_window("other") == 0
+
+    def test_a_nameless_leading_entry_donates_nothing_either(self, monkeypatch, tmp_path):
+        target = tmp_path / "models.yml"
+        target.write_text(
+            "providers:\n"
+            "    mlx-shard:\n"
+            "        models:\n"
+            "            - contextWindow: 111111\n"
+            "              id: other\n"
+            "            - contextWindow: 20000\n"
+            "              name: GLM\n"
+            "            - contextWindow: 333\n"
+            "              name: Other\n"
+        )
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        assert omp.advertised_window("GLM") == 20000
+        assert omp.advertised_window("Other") == 333
+
+    def test_the_window_belongs_to_the_entry_that_names_the_model(self, monkeypatch, tmp_path):
+        """Last-wins is per entry, matching YAML mapping semantics within one."""
+        target = tmp_path / "models.yml"
+        target.write_text(
+            "providers:\n"
+            "    mlx-shard:\n"
+            "        models:\n"
+            "            - contextWindow: 1000\n"
+            "              name: A\n"
+            "            - contextWindow: 2000\n"
+            "              name: B\n"
+        )
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        assert omp.advertised_window("A") == 1000
+        assert omp.advertised_window("B") == 2000
+
+    def test_a_quoted_name_is_read_by_both_readers_alike(self, monkeypatch, tmp_path):
+        """Writer quotes -> two readers must agree, or `_resident_path` misresolves.
+
+        Only `advertised_window` was fixed here first; `supervisor._model_named_in_omp`
+        does the same split and saw `"Foo:` instead of `Foo: bar`.
+        """
+        from mlxshard import config
+        from mlxshard import supervisor as sup
+
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(config, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (2 Macs, sharded)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 20000)
+
+        assert omp.write_omp_entry(ModelEntry(name="Foo: bar"), mode="shard") is True
+
+        assert omp.advertised_window("Foo: bar") == 20000
+        assert sup._model_named_in_omp() == "Foo: bar"
+
+    @pytest.mark.parametrize("value", ['"Foo: bar"', "Foo: bar", '"unterminated', '""'])
+    def test_unquote_is_the_inverse_of_the_writer(self, value):
+        assert omp._unquote_name(value) in (value, value.strip('"'))
+
+
+# --------------------------------------------------------------------------
 # Context window: unknown is not a default
 # --------------------------------------------------------------------------
 

@@ -458,6 +458,7 @@ def _model_named_in_omp() -> str:
     is still evidence of what the user chose, and is the docstring's source 2.
     """
     from .config import OMP_MODELS
+    from .omp import _unquote_name
 
     try:
         text = OMP_MODELS.read_text(encoding="utf-8")
@@ -469,8 +470,14 @@ def _model_named_in_omp() -> str:
         stripped = line.strip()
         if stripped.startswith("name:"):
             # `name: GLM-4.7-Flash-MLX-4bit (2 Macs, sharded)` -> the registry name.
-            value = stripped[len("name:") :].strip()
-            return value.split(" (")[0].strip()
+            # Unquote BEFORE splitting the mode label: the writer quotes the whole
+            # composed scalar when it is outside the plain whitelist, so splitting
+            # first yields `"Foo:` and never matches — which made `_resident_path`
+            # mis-resolve what to serve after an eviction.
+            # No `.strip()` after the split: the label always begins with " (",
+            # so everything before it IS the registry name.
+            value = _unquote_name(stripped[len("name:") :].strip())
+            return value.split(" (")[0]
     return ""
 
 
