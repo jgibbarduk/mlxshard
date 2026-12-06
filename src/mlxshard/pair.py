@@ -161,6 +161,24 @@ class StartResult:
     seconds: float = 0.0
 
 
+@dataclass(frozen=True)
+class KillResult:
+    """What `peer_kill` could establish about the peer's rank 1.
+
+    Three outcomes, because two conflate the interesting one: `Shell.peer_running`
+    is False both when nothing matches AND when the peer's agent cannot answer,
+    so a bare bool cannot tell "gone" from "I could not ask". `unknown` is that
+    third state, and it is never success — reporting an unreachable agent as a
+    kill leaves a live rank 1 behind and the next start binds a second ring.
+    """
+
+    #: The process is confirmed gone afterwards (killed, or already absent).
+    gone: bool
+    detail: str = ""
+    #: True when the peer's agent never answered; `gone` is then False.
+    unknown: bool = False
+
+
 def stop(shell: Shell | None = None) -> None:
     """Kill both ranks. Idempotent: a stopped pair is not an error."""
     shell = shell or Shell()
@@ -189,9 +207,21 @@ def _state_command() -> str:
     One string, not two: the local probe and the peer's agent must run the
     identical command, or `local_state` and `peer_state` can disagree about the
     same Mac.
+
+    The pid is the first match whose **comm** is a python interpreter, not the
+    first `pgrep` hit. `pgrep -f` matches any command line containing the
+    pattern, and the ssh child holding rank 1 open carries the remote command it
+    runs, so `head -1` reported that ssh client as this Mac's server — with the
+    peer's `--model`. The `comm` test is the shell half of the same rule
+    `_local_server_pids` applies in Python; the two are kept in step by hand
+    because one is shell text and the other is a process call.
     """
     return (
-        f"p=$(pgrep -f {shlex.quote(SERVER_PATTERN)} | head -1); "
+        'p=""; '
+        f'for q in $(pgrep -f {shlex.quote(SERVER_PATTERN)}); do '
+        'c=$(ps -o comm= -p "$q"); '
+        'case "$c" in *[Pp]ython*) p=$q; break;; esac; '
+        "done; "
         'if [ -n "$p" ]; then echo "running=yes"; echo "pid=$p"; '
         f'echo "model=$(ps -o args= -p "$p" | tr " " "\\n" '
         '| grep -A1 -- "--model" | tail -1)"; '

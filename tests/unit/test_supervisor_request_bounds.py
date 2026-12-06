@@ -167,6 +167,43 @@ class TestTheBodyIsBounded:
             client.close()
             server.close()
 
+    def test_the_reader_never_asks_for_more_than_the_body_owes(self):
+        """The accumulation is linear: each read is capped at the bytes still owed.
+
+        `body += chunk` copied the whole prefix per 64 KiB chunk, so a large
+        legitimate prompt cost O(n^2) bytes of copying. The observable contract
+        at the socket boundary is that `recv` is never asked for more than the
+        remaining `Content-Length` once the head is parsed; base always asked for
+        a full `CHUNK`.
+        """
+        body = b"y" * 4096
+        head = f"POST /x HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+
+        class _StrictSocket:
+            """Serves the head, then refuses any body read larger than what is owed."""
+
+            def __init__(self) -> None:
+                self._head: bytes | None = head
+                self._body = body
+
+            def settimeout(self, _seconds: float) -> None:
+                pass
+
+            def recv(self, size: int) -> bytes:
+                if self._head is not None:
+                    served, self._head = self._head[:size], self._head[size:]
+                    if not self._head:
+                        self._head = None
+                    return served
+                assert size <= len(self._body), (
+                    f"asked for {size} bytes with only {len(self._body)} owed"
+                )
+                served, self._body = self._body[:size], self._body[size:]
+                return served
+
+        _m, _p, _h, read = sup._read_request(_StrictSocket())
+        assert read == body
+
     def test_a_413_reaches_the_client_as_a_json_error_body(self):
         """The refusal is an HTTP answer, not a dropped socket: an operator
         staring at a closed connection cannot tell an oversized body from a
