@@ -80,9 +80,20 @@ def kv_bytes_per_token(model_path: str) -> int:
     full-attention model. Charging it 192 KiB would cut a window that is correct
     today by 28% (measured: 48,000 -> 34,674 on this machine).
 
-    `2 (K and V) * full_attention_layers * kv_heads * head_dim * 4 bytes` — the
-    cache is allocated float32, as the measured constants' comment records, which
-    is why the same geometry gives 192 KiB rather than 96 KiB.
+    `2 (K and V) * full_attention_layers * kv_heads * head_dim * element_size`,
+    where the element size comes from the checkpoint's declared dtype: MLX grows
+    the cache in the activation dtype, so bf16 and fp16 take 2 bytes and only a
+    float32 checkpoint takes 4. Measured on mlx 0.32.5 with Qwen3-14B's geometry:
+    160 KiB/token in bf16, 320 in fp32. `KV_BYTES_PER_TOKEN_FP16` is the fp32
+    figure for the reference family (the constants' comment records that the
+    2-byte formula gives 96 KiB where 192 was measured), so charging 4 bytes to
+    every checkpoint would price every bf16 model 2x too high.
+
+    `layer_types` absence prices every layer as full-attention. That overstates
+    a mixed model rather than understating it, which is the safe direction: a
+    higher price yields a smaller window. Layers that carry no KV cache at all
+    (a `linear_attention` layer uses `ArraysCache`) are likewise over-counted,
+    which is the same safe direction.
 
     Only full-attention layers are priced. A sliding-window layer holds
     `min(sequence, sliding_window)` tokens, so past the window its marginal cost
@@ -133,7 +144,24 @@ def kv_bytes_per_token(model_path: str) -> int:
         layers = get("num_hidden_layers") or get("n_layers")
     if not all(isinstance(v, int) and v > 0 for v in (layers, kv_heads, head_dim)):
         return KV_BYTES_PER_TOKEN_FP16
-    return 2 * layers * kv_heads * head_dim * 4
+    # Element size from the checkpoint's own dtype. `2 * layers * kv_heads *
+    # head_dim * 2` is 96 KiB for the reference 48-layer family, which is what
+    # MLX allocates for bf16/fp16 weights (`KVCache` grows with `keys.dtype`);
+    # measured directly on mlx 0.32.5: Qwen3-14B geometry (40 layers, 8 KV heads,
+    # head_dim 128) takes 160 KiB/token in bf16 and 320 KiB in fp32. The
+    # KV_BYTES_PER_TOKEN_FP16 constant is the fp32 figure for that family, so
+    # assuming 4 bytes for a bf16 checkpoint prices it exactly 2x too high and
+    # advertises half the window the machine can hold.
+    element = (
+        4
+        if str(get("torch_dtype") or get("dtype") or "").lower()
+        in (
+            "float32",
+            "fp32",
+        )
+        else 2
+    )
+    return 2 * layers * kv_heads * head_dim * element
 
 
 #: Memory kept free for activations, prefill buffers and the tokenizer. A gate that

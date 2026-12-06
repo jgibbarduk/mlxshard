@@ -2655,7 +2655,11 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
 
         Charging it the full-attention 192 KiB/token would cut a window that is
         correct today by 28% (48,000 -> 34,674 measured), so the fp16 tier comes
-        from the model's own geometry: 2 * 12 * 8 * 64 * 4 = 48 KiB/token.
+        from the model's own geometry: 2 * 12 * 8 * 64 = 24 KiB/token for a bf16
+        checkpoint (its real dtype), 48 KiB if it were float32. The element size
+        is read from the checkpoint, not assumed: MLX grows the cache in the
+        activation dtype, measured on mlx 0.32.5 at 160 KiB/token in bf16 versus
+        320 KiB in fp32 for Qwen3-14B's geometry.
         """
         from mlxshard import models as model_ops
 
@@ -2670,6 +2674,7 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
                     "head_dim": 64,
                     "hidden_size": 2880,
                     "sliding_window": 128,
+                    "torch_dtype": "bfloat16",
                 }
             )
         )
@@ -2680,13 +2685,30 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.0)
 
         derived = model_ops.kv_bytes_per_token(str(tmp_path))
-        assert derived == 2 * 12 * 8 * 64 * 4 == 48 * 1024
+        assert derived == 2 * 12 * 8 * 64 * 2 == 24 * 1024
+        # The same geometry in float32 doubles, which is where 192 KiB came from.
+        (tmp_path / "config.json").write_text(
+            (tmp_path / "config.json").read_text().replace("bfloat16", "float32")
+        )
+        assert model_ops.kv_bytes_per_token(str(tmp_path)) == 48 * 1024
 
+        # Re-pin the bf16 geometry before pricing; the float32 rewrite above is
+        # only for the derived-width assertion.
+        (tmp_path / "config.json").write_text(
+            (tmp_path / "config.json").read_text().replace("float32", "bfloat16")
+        )
         headroom = int(17.76 * 2**30) - int(16.0 * 2**30) - model_ops.ACTIVATION_RESERVE_BYTES
         fp16 = model_ops.context_budget("m", kv_bits=0, mode="single")
         eight = model_ops.context_budget("m", kv_bits=8, mode="single")
-        assert fp16 == int(headroom / derived)
-        assert fp16 > eight, "48 KiB/token is cheaper than the 8-bit 54 KiB, never a cut"
+        # The 48,000 target caps this machine, so the KV term does not bind; the
+        # comparison is the property that matters, and it is the safe direction:
+        # 24 KiB/token is cheaper than the 8-bit 54 KiB, so fp16 is never a cut.
+        # The 8-bit term binds here and the derived bf16 width does not: 24 KiB
+        # buys 33,204 tokens against 14,757 at 54 KiB. That ordering IS the fix —
+        # a derived width can only ever raise the window, never cut it.
+        assert eight == int(headroom / model_ops.KV_BYTES_PER_TOKEN), "the 8-bit term binds"
+        assert fp16 == int(headroom / derived) == 33_204
+        assert fp16 > eight, "derived bf16 width is cheaper than 8-bit: never a cut"
 
     def test_an_unreadable_config_keeps_the_measured_constant(self, tmp_path):
         from mlxshard import models as model_ops
