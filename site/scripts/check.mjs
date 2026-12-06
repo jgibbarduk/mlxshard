@@ -60,7 +60,15 @@ await access(join(DIST, '404.html')).catch(() => fail('404.html was not built'))
 const sitemap = await readFile(join(DIST, 'sitemap-0.xml'), 'utf8');
 if (sitemap.includes('/404')) fail('sitemap indexes the 404 page');
 const locs = sitemap.match(/<loc>/g)?.length ?? 0;
-if (locs < 20) fail(`sitemap has only ${locs} URLs`);
+// Compare coverage against the sidebar rather than a magic number: every
+// distinct sidebar link should appear in the sitemap, so deleting a page that
+// the navigation still advertises fails here, and adding one does not require
+// editing a threshold.
+const expected = new Set(linked.filter((link) => link.startsWith('/docs/')));
+const inSitemap = new Set([...sitemap.matchAll(/<loc>https:\/\/shardly\.dev([^<]*)<\/loc>/g)].map((m) => m[1]));
+const missing = [...expected].filter((link) => !inSitemap.has(link));
+if (missing.length) fail(`sitemap is missing sidebar pages: ${missing.join(', ')}`);
+if (inSitemap.size < expected.size + 1) fail(`sitemap has ${inSitemap.size} URLs, fewer than the sidebar plus the landing page`);
 
 // 5. No text run is jammed against an inline element. Astro trims the newline
 //    between a prose line and a following tag, which silently produced

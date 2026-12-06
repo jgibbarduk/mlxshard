@@ -21,7 +21,7 @@ and the Python module are still called `mlxshard`.
 | `serve [name]` | start the server, agent config untouched |
 | `ps` | what is running; `--check` also proves it can generate |
 | `run <prompt>` | one completion |
-| `rm <name>` | delete a model everywhere |
+| `rm <name>` | delete a model everywhere, stopping it first |
 | `stop` | stop both ranks and clear leaked servers |
 | `doctor` | leaked servers, swap, ports, agent, and a real generation |
 | `image` / `say` / `video` | one-shot media runtimes |
@@ -53,11 +53,12 @@ Models known to the cluster, with architecture and proof state.
 | `NAME` | local name |
 | `SIZE` | on-disk size |
 | `ARCH` | the model's architecture, as MLX sees it |
-| `KIND` | text, image, speech, video, packed |
+| `KIND` | `MoE` or `dense` — text models only; other kinds get their own table |
 | `LAYERS` | layer count, for text models |
 | `PLAN` | what `use` would decide: `single`, `pipeline`, `tensor`, `no-peer`, `unsupported` |
 | `CONTEXT` | the window this machine can actually serve |
 | `VERIFIED` | whether the gates passed, and when |
+| `MODIFIED` | when the weights last changed |
 
 ### discover
 
@@ -81,7 +82,9 @@ The gates for that model's kind.
 | Flag | Meaning |
 |---|---|
 | `--mode` | force `single` or `shard` |
-| `--context` | expected prompt tokens; sharding is chosen above `MLX_MODE_MIN_CONTEXT` |
+
+`--context` is refused here: the gates prove the model loads and answers, not that a
+particular window fits.
 
 ### use
 
@@ -103,7 +106,8 @@ Start the server without touching the agent config.
 
 ### rm
 
-Delete the model everywhere, after stopping the server. Refuses while it is running.
+Delete the model everywhere. If it is running, `rm` stops both ranks first — it does not
+refuse.
 
 ## Running
 
@@ -245,6 +249,6 @@ Covered above. `shardly --help` prints the same list; `shardly <command> --help`
 one command's flags.
 
 <Aside type="note" title="Exit codes">
-  `0` success, `1` a user-facing failure, `130` interrupted. The CLI never raises a
+  `0` success, `1` a user-facing failure, `2` a usage error, `130` interrupted. The CLI never raises a
   traceback at the terminal; it prints the error and returns a code.
 </Aside>

@@ -12,9 +12,8 @@ Start with `shardly doctor`. It exits `1` on a problem and names the check that 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `generation thread died`, or completions hang | rank 1 froze or died | `shardly stop && shardly serve`. The supervisor does this itself when it owns the port |
-| `MLX_RING_SOURCE_IPS has 0 addresses` | the peer's address is unknown: its agent is not installed, or its token differs | `shardly sync --action token` |
-| `401` from a peer read | same cause; the one token is not mirrored yet | `shardly sync --action token` |
 | `no Thunderbolt address on the peer` | the link is down, or the peer's interface has no address on your subnet | check the cable and the interface |
+| `401` from a peer read | the peer's agent is installed but the token is not shared | `shardly sync --action token` |
 | `Couldn't bind socket (error: 49)` | a stale link-local address in `hosts.json` | restart; `hosts.json` is rewritten every start |
 | `not answering on its API` | a leaked process holds the port | `shardly stop` |
 | requests never return | a rank is wedged | `shardly ps --check` names it, then `shardly serve` |

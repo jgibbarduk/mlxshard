@@ -12,8 +12,9 @@ description: Which process owns which port, and where each one writes.
 | `8422` | node agent | `0.0.0.0` | state queries from the peer |
 | `5555` | the ring | the Thunderbolt interface | rank 0 ↔ rank 1 |
 
-All four are overridable: `MLX_API_PORT`, `MLX_AGENT_PORT`, `MLX_RING_PORT`. The model
-server always takes `api_port + 1`, so changing `MLX_API_PORT` moves both.
+Three are set by variable: `MLX_API_PORT`, `MLX_AGENT_PORT`, `MLX_RING_PORT`. The model
+server always takes `api_port + 1`, so `8421` moves when `MLX_API_PORT` does and cannot be
+set on its own.
 
 ## Logs
 

@@ -65,7 +65,7 @@ shardly doctor
 
 ```
 servers: none leaked
-memory: 72% of swap allocated
+memory: swap 72% allocated
 agent: loaded and answering — peer me@10.99.0.2
 generate: one token in reply
 ```
@@ -94,7 +94,8 @@ That reads the peer's token, writes this Mac's through the same atomic `0600` wr
 <Aside type="caution" title="One credential for both Macs">
   After `sync --action token`, the pair shares one credential, so a compromise of either
   Mac reaches both control planes. Per-host tokens are not implemented. If that trade is
-  not acceptable, use ssh reads with no agent instead.
+  not acceptable, leave the agent uninstalled: peer state reads then report nothing
+  rather than reading over ssh.
 </Aside>
 
 ## Why rank 1 is not a service

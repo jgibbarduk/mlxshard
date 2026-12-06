@@ -2,7 +2,11 @@
 # directory is NOT a placeholder: it collects whatever a tool writes into the
 # checkout — hf-xet download locks (`models/.locks/`), agent-harness metadata —
 # so ignore the whole thing rather than enumerating what happens to be there.
-models/
+#
+# Anchored to the checkout root: unanchored, it also swallowed
+# site/src/content/docs/docs/models/, so three docs pages were never committed
+# and a fresh clone built a site with three dead sidebar links.
+/models/
 
 # Python venv holding mlx-lm and its Metal kernels: 559 MB, rebuildable.
 backends/

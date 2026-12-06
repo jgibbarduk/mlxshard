@@ -82,7 +82,7 @@ print(reply.choices[0].message.content)
 
 ## From another machine on your LAN
 
-The supervisor binds loopback by default. `MLX_API_HOST=0.0.0.0` changes that:
+The supervisor always pins loopback. A non-supervised launch honours `MLX_API_HOST`:
 
 ```sh
 MLX_API_HOST=0.0.0.0 shardly serve

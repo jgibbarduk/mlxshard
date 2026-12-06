@@ -16,9 +16,9 @@ site:build:
   image: oven/bun:1.4.4
   rules:
     - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
-      changes: [site/**, .gitlab-ci.yml]
+      changes: [site/**/*, .gitlab-ci.yml]
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: [site/**, .gitlab-ci.yml]
+      changes: [site/**/*, .gitlab-ci.yml]
     - if: $CI_PIPELINE_SOURCE == 'web'
   cache:
     key:
@@ -48,7 +48,7 @@ site:deploy:
   dependencies: [site:build]
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: [site/**, .gitlab-ci.yml]
+      changes: [site/**/*, .gitlab-ci.yml]
   before_script:
     - cd site
     # wrangler comes from the lockfile; nothing else is needed to upload dist/.

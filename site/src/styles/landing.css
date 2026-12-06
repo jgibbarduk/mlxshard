@@ -559,7 +559,9 @@ td.num {
 }
 
 .docs-grid span {
-  color: var(--faint);
+  /* --faint on this raised surface measures 4.3:1, under the 4.5:1 AA floor for
+     13px text. --muted matches the card's own <b> contrast. */
+  color: var(--muted);
   font-size: 13px;
 }
 
@@ -590,7 +592,7 @@ td.num {
 
 .shard-note p + p {
   margin-top: 8px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 13px;
 }
 

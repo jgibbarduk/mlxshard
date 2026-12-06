@@ -5,9 +5,9 @@ description: The optional LaunchAgent that answers state queries from the other 
 import { Aside } from '@astrojs/starlight/components';
 
 
-The node agent is optional. Without it, `shardly` reaches the peer over ssh, one round
-trip per question, which works and is what a single-Mac install does implicitly. With it,
-state reads are one HTTP request.
+The node agent answers state questions about this Mac from the other one. Peer reads go
+through it and nothing else: with no agent, the questions cannot be asked, and the tool
+reports what it does know rather than inventing an answer.
 
 ## Install it on each Mac
 
@@ -42,7 +42,8 @@ That reads the peer's token, writes this Mac's through the same atomic `0600` wr
 <Aside type="caution" title="One credential, two machines">
   After `sync --action token` the pair shares one credential, so a compromise of either
   Mac reaches both control planes. Per-host tokens are not implemented. If that trade is
-  unacceptable, run without an agent and let ssh do the reads.
+  unacceptable, leave the agent uninstalled and accept that peer state reads are
+  unavailable.
 </Aside>
 
 ## Endpoints

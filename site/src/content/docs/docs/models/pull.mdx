@@ -1,0 +1,96 @@
+---
+title: Pull a model
+description: Download MLX weights to one Mac or both, and understand what lands where.
+---
+import { Aside } from '@astrojs/starlight/components';
+
+
+## Pull by repository
+
+```sh
+shardly pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
+```
+
+The repository name is the argument. The model's local name is the repository's last
+segment unless you override it:
+
+```sh
+shardly pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit --name coder-30b
+```
+
+`pull` is idempotent: running it again downloads only what is missing. It checks free
+disk on every machine it will write to **before** starting, and refuses rather than
+filling a disk halfway through a 15 GB checkpoint.
+
+## What lands where
+
+| Kind | Local path | Copied to the peer? |
+|---|---|---|
+| text model | `~/mlx-cluster/models/<name>/` | yes |
+| packed LookAtMyQuant checkpoint | `~/mlx-cluster/models/<name>/` | no |
+| image model | `~/mlx-cluster/models/<name>/` | no |
+| speech model | `~/mlx-cluster/models/<name>/` | no |
+| video model | `~/mlx-cluster/models/<name>/` | no |
+
+Text models go to both Macs because the path travels through the model's own collective:
+both ranks must open the same absolute path. The one-shot runtimes — image, speech,
+video, packed — never touch the ring, so copying 50 GB of video weights to a peer buys
+nothing.
+
+<Aside type="caution" title="Both Macs need the same absolute path">
+  `MLX_PEER_ROOT` overrides where the peer keeps its copy (default `~/mlx-cluster`).
+  Setting it to two different values on the two Macs is the fastest way to a sharded
+  pair that hangs on load.
+</Aside>
+
+## Find something to pull
+
+```sh
+shardly discover
+```
+
+```
+MODEL                                         SIZE      ARCH     PIPELINE  VERDICT
+mlx-community/Qwen3-Coder-30B-A3B-4bit        16.5 GB   qwen3    yes       fits
+mlx-community/gpt-oss-20b-MXFP4-Q4            11.2 GB   gpt_oss  -         fits
+```
+
+`--sort recent` lists what changed most recently instead of what is most downloaded, and
+`--since 2026-11-01` drops anything older. `--json` emits the raw rows.
+
+## What you have
+
+```sh
+shardly list
+```
+
+```
+NAME                              SIZE     ARCH    KIND  PLAN      CONTEXT                    VERIFIED
+Qwen3-Coder-30B-A3B-Instruct-3bit 13.4 GB  qwen3   MoE   single    24000 (trim agent prompt)  yes
+GLM-4.7-Flash-MLX-4bit            16.9 GB  glm4    MoE   pipeline  24000 (trim agent prompt)  yes
+gpt-oss-20b-MXFP4-Q4              11.2 GB  gpt_oss MoE   single    24000 (trim agent prompt)  no
+```
+
+The **PLAN** column is what `use` would decide:
+
+| Plan | Meaning |
+|---|---|
+| `single` | fits and runs on this Mac alone |
+| `pipeline` | too large for one Mac; will shard across the pair |
+| `tensor` | tensor-parallel split, chosen by the model's architecture |
+| `no-peer` | would shard, but no peer is configured |
+| `unsupported` | this pair cannot serve it at all |
+
+## Delete one
+
+```sh
+shardly rm Qwen3-Coder-30B-A3B-Instruct-3bit
+```
+
+Deletes the model on every machine that has it. If it is serving, `rm` stops both ranks
+first.
+
+## Next
+
+- [The gates](/docs/models/gates/) — what `test` proves before `use` will run
+- [Context windows](/docs/models/context/) — why the CONTEXT column is not the advertised one
