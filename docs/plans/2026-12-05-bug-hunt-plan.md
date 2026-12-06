@@ -1,10 +1,10 @@
-# Bug hunt plan: mlxshard: 2026-12-05
+# Bug hunt plan: shardly: 2026-12-05
 
 Read-only investigation. No fixes during the hunt; fixes become epics afterwards.
 
 ## Scope
 
-Production code in `src/mlxshard/` (35 file pages, 62 analyzable files). Tests,
+Production code in `src/shardly/` (35 file pages, 62 analyzable files). Tests,
 tooling and history-only files excluded per Repowise's own eligibility rule.
 
 ## Grounding (Repowise, index at `aa4d7c4`)
@@ -17,9 +17,9 @@ Three refactoring-eligible complexity items, all recorded as *shape*, not bugs:
 
 | file | signals |
 |---|---|
-| `src/mlxshard/pair.py` | **hotspot**, 2 bug fixes in 6 months, 2 episodes, imported by 20 files, changed 14×/90d |
-| `src/mlxshard/supervisor.py` | hotspot |
-| `src/mlxshard/api.py` | (no hotspot signal) |
+| `src/shardly/pair.py` | **hotspot**, 2 bug fixes in 6 months, 2 episodes, imported by 20 files, changed 14×/90d |
+| `src/shardly/supervisor.py` | hotspot |
+| `src/shardly/api.py` | (no hotspot signal) |
 
 Flow areas, from the file summaries:
 
@@ -37,11 +37,11 @@ Flow areas, from the file summaries:
 
 - Earlier this session a **partial commit** shipped: call sites without their
   helper definitions. It imported cleanly and crashed only at runtime
-  (`mlxshard ps` → `int() ... not 'tuple'`). Lint cannot catch that class.
+  (`shardly ps` → `int() ... not 'tuple'`). Lint cannot catch that class.
 - `supervisor_running()` grepped the wrong command-line spelling and returned
   False for a live supervisor for weeks; tests masked it by stubbing the function.
 - `advertised_window` first read past its own provider block into another one.
-- A test wrote to the **real** `~/mlx-cluster/defaults.json`, changing which model
+- A test wrote to the **real** `~/shardly-cluster/defaults.json`, changing which model
   the supervisor loaded.
 
 Each is a concrete instance of a class worth hunting: **silent no-ops**,

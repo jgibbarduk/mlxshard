@@ -279,7 +279,7 @@ def clip_argv(
 
 
 def default_output(prompt: str, seed: int, *, directory: str | os.PathLike | None = None) -> Path:
-    """`<directory>/<slug>-<seed>.mp4`, `~/Movies/mlxshard/` by default.
+    """`<directory>/<slug>-<seed>.mp4`, `~/Movies/shardly/` by default.
 
     The seed is in the name because a clip is minutes of GPU time and a re-run
     must not silently replace the last render, which is also what makes two seeds

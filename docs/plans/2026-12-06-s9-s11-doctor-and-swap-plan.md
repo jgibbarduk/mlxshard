@@ -101,7 +101,7 @@ def swap_pressure() -> float:
     AT the line, not over it: every consumer tests `>= SWAP_DANGER`, so this
     halves the advertised window and warns before a load, but no gate refuses to
     start. A format nobody has seen degrades to "conservative and loud", never to
-    "mlxshard will not run".
+    "shardly will not run".
     """
     measured = swap_used_fraction()
     return SWAP_DANGER if measured is None else measured
@@ -170,7 +170,7 @@ comes next, the fall-through after the 401 branch becomes:
 ```python
     if not answer.ok:
         print(f"agent: loaded and answering; the peer agent is NOT healthy "
-              f"({answer.error()}) — fix: mlxshard agent install --peer")
+              f"({answer.error()}) — fix: shardly agent install --peer")
         return 1
     print(f"agent: loaded and answering — peer {peer}")
     return 0
@@ -184,7 +184,7 @@ tests. It also stops a broken peer being reported as "answering".
 **The unreachable sentence must keep `answer.error()`.** Review found that this
 branch is reached by two different faults: a peer that is genuinely asleep, and
 a target `agentclient` refuses to dial at all (a peer named by an ssh alias with
-no `MLX_AGENT_URL`, which `config.py:151-160` documents as a Host-allowlist
+no `SHARDLY_AGENT_URL`, which `config.py:151-160` documents as a Host-allowlist
 misconfiguration). Reporting the second as "peer asleep" would send the operator
 to the wrong machine, so the existing `unreachable: <reason>` text stays.
 
@@ -260,5 +260,5 @@ optional clean-up:
 
 `uvx ruff check` + `format --check`, then the full unit suite (930 at base), then
 the C15 repro table re-run to show all five forms agree, and a live
-`mlxshard doctor` on this machine (which has a configured peer) to show the exit
+`shardly doctor` on this machine (which has a configured peer) to show the exit
 code and the peer sentence.

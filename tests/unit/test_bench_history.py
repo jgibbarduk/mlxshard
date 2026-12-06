@@ -10,7 +10,7 @@ import sqlite3
 
 import pytest
 
-from mlxshard import bench_history
+from shardly import bench_history
 
 
 @pytest.fixture

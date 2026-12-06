@@ -2,25 +2,25 @@
 
 Instructions for agents working in this repo. Read before running anything.
 
-## Two entry points: `mlxshard`, then the Taskfile
+## Two entry points: `shardly`, then the Taskfile
 
-**`mlxshard` is the tool.** Anything it does, run it directly. It is installed
+**`shardly` is the tool.** Anything it does, run it directly. It is installed
 (`uv tool install -e .`), on PATH, and its command surface is
-`src/mlxshard/cli.py`. The Taskfile covers scaffolding the tool does not.
+`src/shardly/cli.py`. The Taskfile covers scaffolding the tool does not.
 
 **The Taskfile is scaffolding**: building interpreters, ssh/Thunderbolt
 bring-up, benchmark harnesses, raw curl probes. If a task is missing for
 scaffolding you need twice, add the task.
 
 ```sh
-mlxshard --help     # what the tool does
+shardly --help      # what the tool does
 task --list         # what the scaffolding does
 ```
 
 The rule exists because ad-hoc commands bypass the paths, venvs and model names
 these encode, and every one is a place to get it wrong. Real
 examples from this repo — a `python3.12 -m venv` hand-rolled by an agent
-produced an environment that `mlxshard.config` did not point at; a hand-run
+produced an environment that `shardly.config` did not point at; a hand-run
 benchmark reported numbers from a prompt cache instead of the model
 (`tests/smoke/mode_bench/run.py` already defeats the cache, and says so); and
 `./mlx` once resolved to a directory that was a symlink to the *live serving
@@ -28,28 +28,28 @@ interpreter*, so "delete the venv in the repo" would have killed the server.
 
 ### The task map
 
-**`mlxshard` is the tool. The Taskfile is scaffolding.** If an action is
-something the tool does, type `mlxshard <command>` — there is no `task` alias
+**`shardly` is the tool. The Taskfile is scaffolding.** If an action is
+something the tool does, type `shardly <command>` — there is no `task` alias
 for it any more, because a second path to the same operation is a second thing
 to keep in step.
 
 | need | command |
 |---|---|
-| what models are cached, their architecture, whether proven | `mlxshard list` (`ls`) |
-| download a model to **both** Macs | `mlxshard pull <repo> [--name X]` |
-| gate a model (load/generate/tools/context/memory) | `mlxshard test <name>` |
-| serve a model and point omp at it | `mlxshard use <name> [--context N]` |
-| serve, mode explicit | `mlxshard serve --mode single\|shard` |
-| stop / inspect | `mlxshard stop`, `mlxshard ps [--check]` |
-| details and gate results for one model | `mlxshard show <name>` |
-| delete from both Macs | `mlxshard rm <name>` |
-| one prompt against the running model | `mlxshard run "<prompt>"` |
-| diagnostics | `mlxshard doctor` |
-| what on the Hub this pair could serve now | `mlxshard discover [--sort recent] [--since YYYY-MM-DD]` |
-| benchmark history | `mlxshard history` |
-| copy models to the peer | `mlxshard sync status\|pull\|mirror` |
-| autostart at login | `mlxshard autostart install\|remove\|status` |
-| point editors at the model | `mlxshard editors zed` |
+| what models are cached, their architecture, whether proven | `shardly list` (`ls`) |
+| download a model to **both** Macs | `shardly pull <repo> [--name X]` |
+| gate a model (load/generate/tools/context/memory) | `shardly test <name>` |
+| serve a model and point omp at it | `shardly use <name> [--context N]` |
+| serve, mode explicit | `shardly serve --mode single\|shard` |
+| stop / inspect | `shardly stop`, `shardly ps [--check]` |
+| details and gate results for one model | `shardly show <name>` |
+| delete from both Macs | `shardly rm <name>` |
+| one prompt against the running model | `shardly run "<prompt>"` |
+| diagnostics | `shardly doctor` |
+| what on the Hub this pair could serve now | `shardly discover [--sort recent] [--since YYYY-MM-DD]` |
+| benchmark history | `shardly history` |
+| copy models to the peer | `shardly sync status\|pull\|mirror` |
+| autostart at login | `shardly autostart install\|remove\|status` |
+| point editors at the model | `shardly editors zed` |
 
 Only these remain as tasks, because they are shell-shaped work the tool does not do:
 
@@ -81,7 +81,7 @@ Taskfile.yml          everyday: tests, mem, models, logs, raw curl probes;
 Taskfile.bench.yml    bench:*   bench, compare, matrix, pipeline
 Taskfile.smoke.yml    smoke:*   coding, longctx, compare, glm4bit
 Taskfile.setup.yml    setup:*   link:* (thunderbolt, ssh), packed:* (lamq venv)
-src/mlxshard/         the tool: cli.py is the command surface
+src/shardly/          the tool: cli.py is the command surface
 docs/agent-clients.md why a client's fixed prompt, not the model, usually
                       decides whether serving works — with measured numbers
 docs/research/        dated research per feature, each claim sourced
@@ -89,13 +89,14 @@ docs/reviews/         dated review docs, findings and what fixed them
 ```
 
 The 26 tasks that only re-ran `./mlx X` were deleted along with the `./mlx`
-launcher itself; `mlxshard X` is shorter and cannot drift from the CLI.
+launcher itself; `shardly X` is shorter and cannot drift from the CLI.
 
 Rules when adding a task:
 
 - **No literal interpreter paths.** Use `{{.PY}}`. A task that hardcodes
-  `~/mlxshard/.venv/bin/python` is a review defect.
-- **No literal peer.** Use `{{.PEER}}`, which is `MLX_PEER` or empty. A task
+  `~/shardly/.venv/bin/python` is a review defect.
+- **No literal peer.** Use `{{.PEER}}`, which is `SHARDLY_PEER` or empty (the
+  legacy `MLX_PEER` is still accepted, by the tool and by the Taskfile). A task
   that hardcodes one person's `user@host` is a review defect for the same
   reason: it is one machine's fact in a file everyone runs.
 - **No literal model names.** Use `{{.MODEL | default .MODEL_DEFAULT}}`. Leave
@@ -105,14 +106,14 @@ Rules when adding a task:
   reads the braces as a mapping and the file will not parse.
 - **Do not repeat the include key** in a task name. A file included as
   `bench:` must not define `bench:matrix`; that becomes `bench:bench:matrix`.
-- **One implementation per concern.** If `task X` and `mlxshard Y` both answer
+- **One implementation per concern.** If `task X` and `shardly Y` both answer
   "what is running", delete the task — 26 such wrappers were removed.
 
 ## Never hand-edit a package install
 
 Python environments are built by tasks with `uv`, pinned:
 
-- The serving runtime lives at `~/mlxshard/.venv` (403 MB, outside the repo).
+- The serving runtime lives at `~/shardly/.venv` (403 MB, outside the repo).
 - The packed runtime runs in `.venv-lamq` (in-repo, Python 3.15, pinned by
   `lamq-requirements.lock`), built by `task setup:packed:setup`. Re-pin with
   `task setup:packed:lock` and inspect with `task setup:packed:versions`.
@@ -125,7 +126,8 @@ Python environments are built by tasks with `uv`, pinned:
 
 Every number below was measured here:
 
-- **One Mac is a complete install.** `MLX_PEER` is empty by default and every
+- **One Mac is a complete install.** `SHARDLY_PEER` is empty by default (its
+  legacy spelling `MLX_PEER` is still read) and every
   peer-touching path must treat that as "single Mac", not as an unreachable
   machine: `pull` skips the mirror step, `sync` says there is nothing to sync,
   `rm` records no tombstone, `list` says `no-peer` instead of `unsupported`, and
@@ -133,8 +135,8 @@ Every number below was measured here:
   "peer down" is the defect class this setting exists to remove.
 - **Prompt length picks the mode.** Sharding loses on
   decode (every token crosses Thunderbolt) and wins on prefill. Crossover is
-  ~750 prompt tokens; `ModePolicy` in `mlxshard/config.py` owns the number,
-  and `MLX_MODE_BY` / `MLX_MODE_MIN_CONTEXT` override it.
+  ~750 prompt tokens; `ModePolicy` in `shardly/config.py` owns the number,
+  and `SHARDLY_MODE_BY` / `SHARDLY_MODE_MIN_CONTEXT` override it.
 - **`--pipeline` is required when sharding.** Tensor parallelism is the
   upstream default and costs 3.5× on this pair.
 - **MoE and dense differ.** A 30B-A3B MoE keeps only ~0.70–0.80× of its decode

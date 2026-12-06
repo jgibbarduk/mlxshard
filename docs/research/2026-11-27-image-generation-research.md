@@ -1,6 +1,6 @@
 # Image generation — measured on this pair, 2026-11-27
 
-Phase 0 research for `mlxshard image`. Extends
+Phase 0 research for `shardly image`. Extends
 `2026-11-27-python-tool-migration-research.md` §0.3/§5, which established the
 runtime choice by arithmetic. This doc replaces the arithmetic with measurements
 taken on the actual hardware.
@@ -12,7 +12,7 @@ taken on the actual hardware.
 | What is image gen, in this tool? | **Full peer** — appears in `list`, gets `pull`/`test`/`use` |
 | How does it coexist with the served LLM? | **Auto-stop** — `use`/`test` warns then swaps |
 | Which weights? | **mflux q4** pack (9.28 GB, 4-bit encoder included) |
-| Name | `mlxshard` |
+| Name | `shardly` |
 
 ## 1. Does it run on a 24 GB M4 Pro? — YES, measured
 
@@ -128,7 +128,7 @@ OpenAI `/v1/images/generations` is consumed by chat UIs (Open WebUI, SillyTavern
 not coding agents; omp has no image path, Cursor's is internal-only, aider has
 none. Every comparable CLI writes a PNG and exits.
 
-**Effect on design:** `mlxshard image "prompt" -o out.png`, with `--json` for
+**Effect on design:** `shardly image "prompt" -o out.png`, with `--json` for
 machine parsing. The OpenAI facade can be added later on top of it without
 changing the core (mfluxible does exactly this).
 

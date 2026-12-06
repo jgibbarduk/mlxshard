@@ -26,7 +26,7 @@ mistaken for absence. The CLI leg — `agentcli._lifecycle` →
 fell through to `DEFAULT_PROBE_BUDGET = 5.0`.
 
 A cold load is 4–18 s at best and a sharded start ~660 s worst case. So
-`mlxshard agent start` timed out at 5 s, printed `unreachable: no answer within 5s`, and
+`shardly agent start` timed out at 5 s, printed `unreachable: no answer within 5s`, and
 exited FAIL — **while the model came up 30–600 s later.** Group D's contract ("the exit
 code follows the RESULT") was contradicted, and the misdiagnosis E's budgets existed to
 prevent was reintroduced on the leg E did not own.
@@ -39,14 +39,14 @@ timeout — which is exactly what the CLI does.
 
 `_supervised_argv` rewrote `--port` to the private upstream but left `--host` alone, and
 the argv comes from `rank0_command`/`packed.serve_argv` with `--host API_HOST`. With
-`MLX_API_HOST=0.0.0.0` — the value `config.py` still *advertised* — the supervised model
+`SHARDLY_API_HOST=0.0.0.0` — the value `config.py` still *advertised* — the supervised model
 bound every interface, putting the unauthenticated completion server on the LAN. The
-plan forbids exactly this: *"it must never pick up the MLX_API_HOST value."*
+plan forbids exactly this: *"it must never pick up the SHARDLY_API_HOST value."*
 
 Reproduced before the fix (dense **and** shard):
 
 ```
-MLX_API_HOST=0.0.0.0 -> argv[argv.index('--host')+1] == '0.0.0.0'
+SHARDLY_API_HOST=0.0.0.0 -> argv[argv.index('--host')+1] == '0.0.0.0'
 ```
 
 Confirmed independently by the security reviewer as BLOCKING, who added the detail that
@@ -111,7 +111,7 @@ acceptable, the fix is TLS plus per-host tokens — not an address check.
   The delivery half now includes doctor's peer-401 line.
 - **MLXS-21** — the `agentclient` import-set pin is still prose, and `pair.py:968` still
   derives `parents[1]` under the misnomer `repo_root`.
-- `mlxshard stop` (direct rank kill) vs `mlxshard agent stop` (supervised) remain two true
+- `shardly stop` (direct rank kill) vs `shardly agent stop` (supervised) remain two true
   answers, deliberately unreconciled; the help text disambiguates.
 - `agentclient.AGENT_PORT` is still bound at module level — the one remaining import-time
   freeze, harmless because it is only a default.

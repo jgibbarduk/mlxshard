@@ -1,6 +1,6 @@
 """Finding models that newly work on this pair.
 
-`mlxshard list` answers "what is on disk"; nothing answered "what exists that
+`shardly list` answers "what is on disk"; nothing answered "what exists that
 this pair could serve now". That question needs three facts per candidate, and
 each is cheap only if asked the right way:
 

@@ -155,12 +155,12 @@ def _one_shot_entry(kind: str, name: str) -> ModelEntry | None:
     entry = kinds.pick(with_disk(), kind, name)
     if entry is None:
         named = f"no {kind} model named {name}" if name else f"no {kind} model chosen"
-        log(f"{named} — run: mlxshard use <{kind}-model>")
+        log(f"{named} — run: shardly use <{kind}-model>")
         return None
     if not entry.verified:
         log(
             f"{entry.name} is not verified (failed: "
-            f"{', '.join(entry.failed_gates())}) — run: mlxshard test {entry.name}"
+            f"{', '.join(entry.failed_gates())}) — run: shardly test {entry.name}"
         )
         return None
     return entry
@@ -189,9 +189,9 @@ def _refuse_while_serving(what: str) -> bool:
     if not (local or peer):
         return False
     if pair.status(CLUSTER_DEFAULT, shell=shell)[0]:
-        log(f"a model is serving; stop it first ({what} does not co-fit with it): mlxshard stop")
+        log(f"a model is serving; stop it first ({what} does not co-fit with it): shardly stop")
     else:
-        log(f"a stopped pair still holds memory ({what} does not co-fit with it): mlxshard stop")
+        log(f"a stopped pair still holds memory ({what} does not co-fit with it): shardly stop")
     return True
 
 

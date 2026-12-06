@@ -16,8 +16,8 @@ import subprocess
 
 import pytest
 
-from mlxshard import agentclient, config, models, pair, shell, sync
-from mlxshard.shell import DEFAULT_PROBE_BUDGET, NO_PEER_RC, Shell
+from shardly import agentclient, config, models, pair, shell, sync
+from shardly.shell import DEFAULT_PROBE_BUDGET, NO_PEER_RC, Shell
 
 
 class FakeLocalShell:
@@ -412,7 +412,7 @@ class TestPeerRunningUsesTheAgent:
             def remote(self, *a, **k):
                 pytest.fail("peer_running must not call ssh")
 
-        from mlxshard.shell import Shell
+        from shardly.shell import Shell
 
         assert Shell.peer_running(Fake(), "my-pattern") is True
         assert seen == [{"kind": "processes", "pattern": "my-pattern"}]
@@ -424,7 +424,7 @@ class TestPeerRunningUsesTheAgent:
         launch the pair needs; a leak reported as absent is the lesser failure,
         and `doctor` checks health independently so a real leak still surfaces.
         """
-        from mlxshard.shell import Shell
+        from shardly.shell import Shell
 
         class Fake:
             def probe(self, kind, **params):
@@ -433,7 +433,7 @@ class TestPeerRunningUsesTheAgent:
         assert Shell.peer_running(Fake()) is False
 
     def test_a_shell_with_no_probe_is_false(self):
-        from mlxshard.shell import Shell
+        from shardly.shell import Shell
 
         assert Shell.peer_running(object()) is False
 
@@ -552,13 +552,13 @@ class TestLocalRunning:
 
             #: Deliberately no `local` shell-string path to fall back through.
 
-        from mlxshard.shell import local_running
+        from shardly.shell import local_running
 
         assert local_running(Fake(), r"mlx_lm\.server|x") is True
         assert seen == [["pgrep", "-f", r"mlx_lm\.server|x"]]
 
     def test_no_match_is_false(self):
-        from mlxshard.shell import local_running
+        from shardly.shell import local_running
 
         class Fake:
             def local(self, cmd, *, timeout=120, stdin=None):
@@ -567,13 +567,13 @@ class TestLocalRunning:
         assert local_running(Fake(), "nope") is False
 
     def test_a_shell_without_local_is_false(self):
-        from mlxshard.shell import local_running
+        from shardly.shell import local_running
 
         assert local_running(object(), "x") is False
 
     def test_a_nul_in_the_pattern_is_refused(self):
         """A NUL cannot be passed to execve; refusing beats an OSError."""
-        from mlxshard.shell import local_running
+        from shardly.shell import local_running
 
         assert local_running(object(), "a\x00b") is False
 
@@ -742,7 +742,7 @@ class TestShellProbeIsSafe:
 
     @pytest.fixture(autouse=True)
     def _no_configured_peer(self, monkeypatch):
-        from mlxshard import config as _config
+        from shardly import config as _config
 
         monkeypatch.setattr(_config, "peer_config", lambda: "")
         monkeypatch.delenv("MLX_PEER", raising=False)
@@ -750,8 +750,8 @@ class TestShellProbeIsSafe:
     def _shell(self, peer: str):
         from dataclasses import replace
 
-        from mlxshard.config import CLUSTER_DEFAULT
-        from mlxshard.shell import Shell
+        from shardly.config import CLUSTER_DEFAULT
+        from shardly.shell import Shell
 
         return Shell(replace(CLUSTER_DEFAULT, peer_override=peer))
 
@@ -778,7 +778,7 @@ class TestShellProbeIsSafe:
         assert calls[0]["host"] == "10.99.0.2"
 
     def test_a_missing_local_runner_is_a_value_not_an_exception(self):
-        from mlxshard.shell import run_shell_local
+        from shardly.shell import run_shell_local
 
         result = run_shell_local(object(), "true")
         assert result.returncode == NO_PEER_RC

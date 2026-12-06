@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 
 #: Sentinel prefix a child prints on stdout before its JSON payload.
-RESULT_PREFIX = "MLXSHARD_RESULT "
+RESULT_PREFIX = "SHARDLY_RESULT "
 
 
 def with_sentinel(body: str) -> str:

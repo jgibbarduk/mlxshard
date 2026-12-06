@@ -19,26 +19,58 @@ from .proc import parse_result, with_sentinel
 from .kinds import GATES_BY_KIND
 
 
+#: Prefix for this tool's environment variables, and the one it replaced.
+#:
+#: The rename is total, but a shell rc, an `.envrc`, a launchd plist or the
+#: PEER's own config may still spell the old prefix, so every read consults the
+#: old name as a fallback. That is why reads go through `_env` rather than
+#: `os.environ`: one place to deprecate, rather than 22 places to remember.
+ENV_PREFIX = "SHARDLY_"
+LEGACY_PREFIX = "MLX_"
+
+
+def _env(suffix: str, default: str = "", *, source: list[str] | None = None) -> str:
+    """`SHARDLY_<suffix>`, falling back to `MLX_<suffix>` from before the rename.
+
+    The new name always wins when both are set: a user who renamed their `.envrc`
+    must not be silently overridden by a stale variable exported earlier in the
+    same shell.
+
+    `source`, when given, receives the name that actually supplied the value, so
+    a warning can name the variable the user really set. Blaming the new spelling
+    for a bad value they set under the old one sends them to edit the wrong line.
+    """
+    name = ENV_PREFIX + suffix
+    value = os.environ.get(name)
+    if value is None:
+        name = LEGACY_PREFIX + suffix
+        value = os.environ.get(name)
+    if source is not None:
+        source.append(name)
+    return default if value is None else value
+
+
 def _int_env(name: str, default: int) -> int:
     """An integer from `name`, or `default` when it is unset or unusable.
 
     A mistyped preference must not make every command unusable: `config` is
     imported by everything, including the peer-side and agent paths, so raising
-    here turned `MLX_API_PORT=notanumber` into a `ValueError` traceback from
+    here turned `SHARDLY_API_PORT=notanumber` into a `ValueError` traceback from
     whichever module imported first. The warning names the variable and the bad
     value, because the traceback used to name only `config.py`.
 
     Written to `sys.stderr` directly rather than through `shell.log`: `shell`
     imports this module, so importing it here at module level would be a cycle.
     """
-    raw = os.environ.get(name, "").strip()
+    used: list[str] = []
+    raw = _env(name, "", source=used).strip()
     if not raw:
         return default
     try:
         return int(raw)
     except ValueError:
         print(
-            f"mlxshard: ignoring {name}={raw!r} (not an integer); using {default}",
+            f"shardly: ignoring {used[0]}={raw!r} (not an integer); using {default}",
             file=sys.stderr,
             flush=True,
         )
@@ -46,7 +78,7 @@ def _int_env(name: str, default: int) -> int:
 
 
 HOME = Path.home()
-CLUSTER = Path(os.environ.get("MLX_CLUSTER") or HOME / "mlx-cluster")
+CLUSTER = Path(_env("CLUSTER") or HOME / "shardly-cluster")
 
 #: Weights live here, at the same absolute path on both machines — that
 #: identity is load-bearing, because `mlx_lm.server` sends the model path to
@@ -54,12 +86,12 @@ CLUSTER = Path(os.environ.get("MLX_CLUSTER") or HOME / "mlx-cluster")
 #: into an external store on either machine; every reader resolves them.
 MODELS = CLUSTER / "models"
 
-#: `MLX_REGISTRY` exists so the test suite cannot write to the real registry. It
+#: `SHARDLY_REGISTRY` exists so the test suite cannot write to the real registry. It
 #: did: two fixture entries (`m`, then `img`, both path-less and 0 B) ended up in
-#: `~/mlx-cluster/registry.json`, where they are indistinguishable from a corrupt
+#: `~/shardly-cluster/registry.json`, where they are indistinguishable from a corrupt
 #: registry. Only this path is redirectable -- weights stay where they are, because
 #: tests legitimately read real model directories.
-REGISTRY = Path(os.environ.get("MLX_REGISTRY") or CLUSTER / "registry.json")
+REGISTRY = Path(_env("REGISTRY") or CLUSTER / "registry.json")
 
 #: Which model each kind's one-shot command should use when none is named.
 #: Written by `use`, read by `image`/`say`/`video`. Preferences, not evidence, so
@@ -96,8 +128,8 @@ SUPERVISED_LOG = str(LOGS / "supervised.log")
 #:
 #: One definition because there were two plausible homes and they disagreed: the
 #: launchd service wrote `~/Library/Logs/mlx-supervisor.log` while a manual
-#: `mlxshard supervisor` run was pointed at this cluster directory by hand, so an
-#: operator reading `~/mlx-cluster/logs/` (where rank0/rank1/supervised already
+#: `shardly supervisor` run was pointed at this cluster directory by hand, so an
+#: operator reading `~/shardly-cluster/logs/` (where rank0/rank1/supervised already
 #: live) could not find the process that started them. A `Path` because
 #: `launchd.Service.log` is one; `launchd.LOG` remains an alias so nothing that
 #: imported it breaks.
@@ -108,9 +140,9 @@ SUPERVISOR_LOG = LOGS / "supervisor.log"
 #: `~/mlx-cluster/backends` used to be a symlink into this repo, which made
 #: "delete the venv from the checkout" silently mean "delete the live server".
 #: A real directory outside the tree makes that impossible.
-#: Rebuild with: uv venv --python 3.12 ~/mlxshard/.venv, then
-#: uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
-VENV_PY = HOME / "mlxshard" / ".venv" / "bin" / "python"
+#: Rebuild with: uv venv --python 3.12 ~/shardly/.venv, then
+#: uv pip install --python ~/shardly/.venv/bin/python -r runtime-requirements.lock
+VENV_PY = HOME / "shardly" / ".venv" / "bin" / "python"
 
 #: The second Mac, as an ssh target (`user@host` or a `~/.ssh/config` alias).
 #:
@@ -124,16 +156,16 @@ VENV_PY = HOME / "mlxshard" / ".venv" / "bin" / "python"
 #: seen by a running process rather than frozen at import.
 
 #: Where the peer keeps its copy of the cluster directory. Only consulted when a
-#: peer is configured; the peer's own `MLX_CLUSTER` is the authority for paths
+#: peer is configured; the peer's own `SHARDLY_CLUSTER` is the authority for paths
 #: the peer resolves itself.
-PEER_ROOT = os.environ.get("MLX_PEER_ROOT", "~/mlx-cluster")
+PEER_ROOT = _env("PEER_ROOT", "~/shardly-cluster")
 
 
 def peer_config() -> str:
-    """The effective peer, re-read on every call: `MLX_PEER`, then config.json.
+    """The effective peer, re-read on every call: `SHARDLY_PEER`, then config.json.
 
     THE ONE source for "what is the peer". `Cluster.peer` calls this property
-    on every access, so an edit to `CLUSTER_CONFIG` (or a changed `MLX_PEER`)
+    on every access, so an edit to `CLUSTER_CONFIG` (or a changed `SHARDLY_PEER`)
     reaches a running daemon and a `/reload` without a process restart. Env
     wins over the file so an operator can override a daemon's config without
     editing it, and a test can pin either.
@@ -142,7 +174,7 @@ def peer_config() -> str:
     complete install, and a command that needs a peer fails loudly at the point
     it needs one.
     """
-    from_env = os.environ.get("MLX_PEER", "").strip()
+    from_env = _env("PEER", "").strip()
     if from_env:
         return from_env
     try:
@@ -167,11 +199,11 @@ def peer_config() -> str:
 #: start die with `Address already in use`, surfacing as cli.py's 420 s "pair did
 #: not generate" — the three ports must stay distinct:
 #: 8420 clients/api, 8421 model upstream, 8422 agent.
-AGENT_PORT = _int_env("MLX_AGENT_PORT", 8422)
+AGENT_PORT = _int_env("AGENT_PORT", 8422)
 
 #: Bearer token the agent's clients present. The agent refuses to start without
 #: it; it is the one convention for local service auth.
-AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.token")
+AGENT_TOKEN_FILE = Path(_env("AGENT_TOKEN") or CLUSTER / "agent.token")
 
 #: launchd label for the per-node agent. Distinct from the supervisor's so both
 #: services can be installed at once.
@@ -179,22 +211,22 @@ AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.to
 #: Reverse-DNS in a domain the project actually controls (`shardly.dev`), so no
 #: third party's namespace is claimed and nothing ties the service to one
 #: person's private domain.
-AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "dev.shardly.agent")
+AGENT_LABEL = _env("AGENT_LABEL", "dev.shardly.agent")
 
 #: Optional explicit target for the peer's agent: `host[:port]`, NOT a URL, e.g.
-#: `MLX_AGENT_URL=10.99.0.2:8422`. `MLX_PEER` is an ssh target, and an ssh alias
+#: `SHARDLY_AGENT_URL=10.99.0.2:8422`. `SHARDLY_PEER` is an ssh target, and an ssh alias
 #: will not resolve for a plain HTTP client; when the peer's name is not a
 #: literal IP this names it. An `http://…` spelling breaks `HTTPConnection`
 #: (Errno 8) and a non-literal name is 403'd by the Host allowlist, so
 #: `agentclient._parse_target` refuses both with a diagnosis rather than letting
 #: them become a silent empty peer. See plan row 6h.
-AGENT_URL = os.environ.get("MLX_AGENT_URL", "").strip()
+AGENT_URL = _env("AGENT_URL", "").strip()
 
 
 def peer_agent_host(peer: str = "") -> str:
     """The address this Mac dials to reach the PEER's agent: the ONE spelling.
 
-    `MLX_AGENT_URL` wins when set (the ssh alias that is not a literal IP, and
+    `SHARDLY_AGENT_URL` wins when set (the ssh alias that is not a literal IP, and
     so cannot be dialled); otherwise the peer's ssh target minus its `user@`.
     Three call sites previously wrote `peer.rsplit("@", 1)[-1]` by hand, and only
     one of them consulted `AGENT_URL` — so the alias a pair with a non-literal
@@ -258,16 +290,16 @@ def set_peer(peer: str) -> None:
 _UNREADABLE = object()
 
 
-API_PORT = _int_env("MLX_API_PORT", 8420)
+API_PORT = _int_env("API_PORT", 8420)
 
 #: Address an UNSERVED, direct server binds. Loopback by default: the API has no
 #: authentication (`auth: none` in omp's provider), so binding 0.0.0.0 publishes
 #: an unauthenticated endpoint to the whole LAN — every machine on it can spend
 #: this pair's GPU and read its models.
 #:
-#: `MLX_API_HOST` is honoured by a non-supervised launch (`mlxshard use MODEL`,
-#: `mlxshard serve`), where opening the LAN is the user's explicit act:
-#:   MLX_API_HOST=0.0.0.0 mlxshard use MODEL
+#: `SHARDLY_API_HOST` is honoured by a non-supervised launch (`shardly use MODEL`,
+#: `shardly serve`), where opening the LAN is the user's explicit act:
+#:   SHARDLY_API_HOST=0.0.0.0 shardly use MODEL
 #: and then clients reach it at http://<this-mac-on-the-LAN>:8420/v1.
 #:
 #: It is NOT honoured by the SUPERVISOR, which autostart installs by default:
@@ -275,8 +307,8 @@ API_PORT = _int_env("MLX_API_PORT", 8420)
 #: 127.0.0.1, because the supervisor forwards only to loopback. Exporting this
 #: variable for the old LAN setup therefore cannot publish the unauthenticated
 #: model behind the supervisor.
-API_HOST = os.environ.get("MLX_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
-RING_PORT = _int_env("MLX_RING_PORT", 5555)
+API_HOST = _env("API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+RING_PORT = _int_env("RING_PORT", 5555)
 
 #: The only model id `mlx_lm.server` maps to `--model`. Any other value is
 #: treated as a literal path and triggers a reload that first destroys the
@@ -301,13 +333,13 @@ DEFAULT_MODEL_ID = "default_model"
 AGENT_PROMPT_FLOOR_TOKENS = 32_000
 
 #: omp's provider config, rewritten by `mlx use`.
-OMP_MODELS = Path(os.environ.get("MLX_OMP_MODELS", HOME / ".omp" / "agent" / "models.yml"))
+OMP_MODELS = Path(_env("OMP_MODELS", HOME / ".omp" / "agent" / "models.yml"))
 PROVIDER = "mlx-shard"
 
 #: Pattern matching any process serving a model, whichever module launched it.
 #:
 #: It must cover BOTH `-m mlx_lm.server` (the old direct launch) and
-#: `-m mlxshard.server_shim` (the current one). Matching only the former made
+#: `-m shardly.server_shim` (the current one). Matching only the former made
 #: `stop` silently leave the real server running, so a restart bound a second one
 #: and a stale unpatched server kept answering requests.
 #:
@@ -317,7 +349,7 @@ PROVIDER = "mlx-shard"
 #: one. Both spellings are needed — the console script's argv starts with the
 #: `lamq` path, the module form with `-m runtime_mlx` — and the ` serve` suffix
 #: keeps a one-shot `lamq generate` from being killed mid-run.
-SERVER_PATTERN = "mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq serve"
+SERVER_PATTERN = "mlx_lm.server|shardly.server_shim|runtime_mlx serve|bin/lamq serve"
 
 #: Interpreter of the packed-model runtime. Packed LookAtMyQuant models are not
 #: safetensors and `mlx_lm` cannot load them at all, so they run in their own
@@ -327,7 +359,7 @@ SERVER_PATTERN = "mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq 
 #: like a broken model.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: The import root: what goes on `PYTHONPATH` so `import mlxshard` resolves.
+#: The import root: what goes on `PYTHONPATH` so `import shardly` resolves.
 #:
 #: The ONE spelling of "where is the code". `parents[N]` was previously written
 #: out at three call sites, one of them misnamed `repo_root` while holding a
@@ -336,12 +368,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 #: plausible. Derived from `REPO_ROOT` so the two can never disagree.
 SRC_ROOT = REPO_ROOT / "src"
 
-LAMQ_PY = Path(os.environ.get("MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
+LAMQ_PY = Path(_env("LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python")))
 
 #: Context window a packed model is served with. `lamq serve` defaults to the
 #: same number, but it is passed explicitly so omp's fallback (used when a model's
 #: config.json declares no window) agrees with what the server actually enforces.
-LAMQ_CONTEXT = _int_env("MLX_LAMQ_CONTEXT", 32768)
+LAMQ_CONTEXT = _int_env("LAMQ_CONTEXT", 32768)
 
 #: `manifest.json` format prefix identifying a packed runtime model. Presence of
 #: the file, not the model name, is what selects the runtime.
@@ -383,7 +415,7 @@ REMOTE_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 #: and the narrow pattern matched **0.01 of 9.28 GB** of it. `fnmatch` treats `/`
 #: as an ordinary character, so one pattern covers the nested layouts as well as
 #: the flat one.
-MLX_ALLOW_PATTERNS = [
+SHARDLY_ALLOW_PATTERNS = [
     "*.json",
     "*.safetensors",
     # Packed LookAtMyQuant checkpoints carry their weights as per-layer `.npz`
@@ -416,11 +448,11 @@ MLX_ALLOW_PATTERNS = [
 #: dozens of call sites and tests mean "the text gates" when they say GATES.
 GATES = GATES_BY_KIND["llm"]
 
-#: Where one-shot runtimes write their files. `~/Pictures/mlxshard/` for images
-#: and video (a user's photo library), `~/Music/mlxshard/` for speech.
-PICTURES = HOME / "Pictures" / "mlxshard"
-SPEECH = HOME / "Music" / "mlxshard"
-VIDEOS = HOME / "Movies" / "mlxshard"
+#: Where one-shot runtimes write their files. `~/Pictures/shardly/` for images
+#: and video (a user's photo library), `~/Music/shardly/` for speech.
+PICTURES = HOME / "Pictures" / "shardly"
+SPEECH = HOME / "Music" / "shardly"
+VIDEOS = HOME / "Movies" / "shardly"
 
 
 def model_dir(name: str) -> Path:
@@ -558,7 +590,7 @@ class Cluster:
     #: An explicit peer for tests and one-off commands. Real callers leave it
     #: empty and read `peer`, which consults `peer_config()` — the ONE source
     #: for "what is the peer", re-read on every access so an edit to
-    #: `CLUSTER_CONFIG` (or `MLX_AGENT_URL`'s companion `MLX_PEER`) reaches a
+    #: `CLUSTER_CONFIG` (or `SHARDLY_AGENT_URL`'s companion `SHARDLY_PEER`) reaches a
     #: running daemon. A frozen field bound at import would be a second source.
     peer_override: str = ""
     peer_root: str = PEER_ROOT
@@ -572,7 +604,7 @@ class Cluster:
 
     @property
     def peer(self) -> str:
-        """The effective peer: the override, else `MLX_PEER`, else config.json."""
+        """The effective peer: the override, else `SHARDLY_PEER`, else config.json."""
         return self.peer_override.strip() or peer_config()
 
     @property
@@ -642,10 +674,10 @@ class ModePolicy:
     @classmethod
     def from_env(cls) -> ModePolicy:
         """Read the policy from the environment, ignoring unusable values."""
-        by = os.environ.get("MLX_MODE_BY", "").strip().lower()
+        by = _env("MODE_BY", "").strip().lower()
         if by not in ("context", "fit"):
             by = MODE_BY_DEFAULT
-        raw = os.environ.get("MLX_MODE_MIN_CONTEXT", "").strip()
+        raw = _env("MODE_MIN_CONTEXT", "").strip()
         try:
             threshold = int(raw)
         except ValueError:

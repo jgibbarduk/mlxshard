@@ -50,7 +50,7 @@ PROBE_BUDGETS: dict[str, float] = {
     # (`start`) or a full teardown of both ranks (`stop`). Their budgets are the
     # supervisor's own worst-case arithmetic, read from `supervisor` rather than
     # re-typed here, so there is one derivation. Without these entries they fell
-    # to `DEFAULT_PROBE_BUDGET` (5 s): `mlxshard agent start` gave up after five
+    # to `DEFAULT_PROBE_BUDGET` (5 s): `shardly agent start` gave up after five
     # seconds while the model came up thirty to six hundred seconds later, and
     # printed "unreachable" — the exact misdiagnosis the relay budgets prevent,
     # reintroduced on the CLI leg.
@@ -89,7 +89,7 @@ def log(msg: str) -> None:
 #: One definition for both machines and both sides of the pair: this machine's
 #: ceiling and the peer's must be measured by the identical expression, or the
 #: memory gate compares two numbers it obtained two different ways.
-MLX_WORKING_SET_PROBE = (
+SHARDLY_WORKING_SET_PROBE = (
     "import mlx.core as mx\nprint(int(mx.device_info()['max_recommended_working_set_size']))\n"
 )
 
@@ -195,7 +195,7 @@ def _open_log(path: str):
     that had stopped answering.
 
     One opener for both detached children, because the two had their own
-    `open(path, "wb")` inline. The directory now exists (`~/mlx-cluster/logs`),
+    `open(path, "wb")` inline. The directory now exists (`~/shardly-cluster/logs`),
     which also means a fixed-name file under `/tmp` can no longer be pre-created
     as a symlink by another local user before we open it.
     """
@@ -241,7 +241,7 @@ class Shell:
                 ["ssh"],
                 NO_PEER_RC,
                 "",
-                "no peer configured: set MLX_PEER to an ssh target",
+                "no peer configured: set SHARDLY_PEER to an ssh target",
             )
         full = f"export PATH={self.cluster.remote_path}; {cmd}"
         return self.local(
@@ -303,7 +303,7 @@ class Shell:
         the held ssh session is one line that already works.
         """
         if not self.cluster.peer_configured:
-            raise RuntimeError("no peer configured: set MLX_PEER to an ssh target to shard")
+            raise RuntimeError("no peer configured: set SHARDLY_PEER to an ssh target to shard")
         full = f"export PATH={self.cluster.remote_path}; exec {cmd}"
         handle = _open_log(RANK1_LOG)
         try:
@@ -346,7 +346,7 @@ class Shell:
         probe on every install that has not adopted the agent yet — a slow
         regression in place of the ssh call it is meant to replace.
 
-        A peer the client cannot honestly dial (`MLX_PEER` an ssh alias, a
+        A peer the client cannot honestly dial (`SHARDLY_PEER` an ssh alias, a
         non-literal name, a URL) is reported on stderr before the None: the
         alternative is a silently empty peer, which is how a misconfigured
         `MLX_PEER` used to look like a healthy pair with no Thunderbolt address.

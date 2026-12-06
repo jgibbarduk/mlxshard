@@ -100,7 +100,7 @@ def save_registry(
     """Write the registry, merging what another process recorded meanwhile.
 
     Atomic replace keeps a crash from truncating the file, but it is not enough on
-    its own: every writer does read-modify-write, so two concurrent `mlxshard`
+    its own: every writer does read-modify-write, so two concurrent `shardly`
     commands both load the same snapshot and the slower one's save silently reverts
     the faster one's work. Measured: two `test` runs finishing while a `pull` held
     an older snapshot left three fully-verified models recorded as "Never".

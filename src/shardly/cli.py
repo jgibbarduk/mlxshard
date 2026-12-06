@@ -62,14 +62,14 @@ from .shell import Shell, log
 
 
 def _cmd() -> str:
-    """The name this process was invoked as: `shardly` or `mlxshard`.
+    """The name this process was invoked as: `shardly` or `shardly`.
 
     Both are one `main` under two console scripts, and every hint string below
     tells the reader what to type next. Hardcoding one name means half the users
     are told to run a command they do not have on PATH.
     """
     name = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ""
-    return name if name in ("shardly", "mlxshard") else "shardly"
+    return name if name in ("shardly", "shardly") else "shardly"
 
 
 # --------------------------------------------------------------------------
@@ -123,7 +123,7 @@ def cmd_pull(repo: str, name: str = "") -> int:
         # One Mac is a complete install. Nothing about `pull` needs a second
         # machine, so a model that fits here must not fail its download because
         # a peer the user never configured is absent.
-        log("skipping peer: no peer configured (set MLX_PEER to mirror weights)")
+        log("skipping peer: no peer configured (set SHARDLY_PEER to mirror weights)")
     else:
         log("downloading to peer")
         if not _pull_peer(plan):
@@ -229,7 +229,7 @@ def _pull_peer(plan) -> bool:
     """Download the same repo to the peer's identical path.
 
     The peer is a separate machine that may not have this package installed, so
-    the download is expressed as an inline program rather than `-m mlxshard`.
+    the download is expressed as an inline program rather than `-m shardly`.
     It uses the same allowlist as the local pull, keeping one definition of what
     a model needs.
 
@@ -246,12 +246,12 @@ def _pull_peer(plan) -> bool:
     # `*.safetensors` / `*.npz` in the repo while this Mac downloaded the subset
     # `select_files` picked -- different bytes on each machine, and for a repo
     # carrying several quantisations, more than the model needs. C3.
-    from .config import MLX_ALLOW_PATTERNS
+    from .config import SHARDLY_ALLOW_PATTERNS
 
     if plan.files:
         selection = "allow_patterns=" + repr(list(plan.files))
     else:
-        patterns = ", ".join(repr(pat) for pat in MLX_ALLOW_PATTERNS)
+        patterns = ", ".join(repr(pat) for pat in SHARDLY_ALLOW_PATTERNS)
         selection = f"allow_patterns=[{patterns}]"
     program = (
         "from huggingface_hub import snapshot_download\n"
@@ -453,7 +453,7 @@ def _served_mode(rank1_up: bool) -> str:
     to catch a server that is NOT in the mode the plan expects (an explicit
     `--mode single` on a model that shards, or an old process predating a change).
 
-    `MLX_RANK`/`MLX_HOSTFILE` would name the mode unambiguously but are
+    `MLX_RANK`/`MLX_HOSTFILE` (libmlx's names) would say so unambiguously, but they are
     environment, and macOS `ps` does not show another process's environment. The
     argv does carry the markers that matter: `--pipeline` is passed only in
     sharded mode and only for an architecture that implements it, so its presence
@@ -569,7 +569,7 @@ def _note_plan_mismatch(served: str, expected: str) -> None:
         return
     log(
         f"note: serving {served} but planning {expected} for this model "
-        f"— restart with: mlxshard serve"
+        f"— restart with: shardly serve"
     )
 
 
@@ -582,7 +582,7 @@ def _ps_status(rank0_up: bool, rank1_up: bool, wedged: bool | None) -> str:
     count, otherwise a working busy cluster reads as a fault.
     """
     if wedged:
-        return "not generating - restart with: mlxshard serve"
+        return "not generating - restart with: shardly serve"
     if wedged is None:
         return "busy (a request is in flight)"
     if rank0_up and rank1_up:
@@ -632,8 +632,8 @@ def _registered_name_for(served_path: Path) -> str:
 def servable_context(entry: ModelEntry, *, mode: str = "") -> int:
     """The prompt window this machine advertises for `entry`.
 
-    One answer, shared with omp: `mlxshard ps` previously printed the config's
-    trained window (262,144) while `mlxshard use` told omp the servable one (48,000),
+    One answer, shared with omp: `shardly ps` previously printed the config's
+    trained window (262,144) while `shardly use` told omp the servable one (48,000),
     so the two commands disagreed about the same running model.
 
     `mode` is where the window is measured: a sharded model holds only its share
@@ -749,7 +749,7 @@ def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
         print(f"  shard probe failed: {results}")
         log(
             "not recorded; the model's serving gates are unchanged. "
-            "Use `mlxshard test <name>` for the configuration you actually serve."
+            "Use `shardly test <name>` for the configuration you actually serve."
         )
         return EXIT_FAIL
     models[name] = record_gates(entry, results)
@@ -985,7 +985,7 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
             log(f"no verified model — run: {_cmd()} pull <repo> && {_cmd()} test <name>")
         return EXIT_FAIL
     # Kept on purpose: `pick`'s named branch returns None on a kind mismatch, so
-    # without this gate `mlxshard serve SomeImageModel` would print "no verified
+    # without this gate `shardly serve SomeImageModel` would print "no verified
     # model" instead of the run hint. It also catches a hand-edited
     # `defaults.json` naming a non-LLM, which the default branch now filters but
     # the NAMED branch deliberately does not (naming is an explicit choice).
@@ -1115,7 +1115,7 @@ def _probe_server_argv(api_port: int) -> tuple[str, ...]:
     The listener list is then intersected with `SERVER_PATTERN` on the process
     ARGV, not on `comm`. Measured on this machine: the supervisor's `comm`
     contains `python` (so a `comm` filter lets it win) while its argv is
-    `-m mlxshard.supervisor --idle 300`, which matches none of the four launch
+    `-m shardly.supervisor --idle 300`, which matches none of the four launch
     forms; the real server's argv is `-m mlx_lm.server … --port 8421`, which does.
     Picking the supervisor would silently drop `--prefill-step-size` and hand
     `models._effective_prefill_step` the configured value — the stale-config
@@ -1145,7 +1145,7 @@ def _probe_server_argv(api_port: int) -> tuple[str, ...]:
     possible duplicate. This function answers "which single listener is serving".
 
     Consequence of dropping the pgrep fallback: a server started under a
-    different `MLX_API_PORT` is no longer discoverable here. That is the trade
+    different `SHARDLY_API_PORT` is no longer discoverable here. That is the trade
     the finding asks for — a wrong argv is worse than none, and all three
     consumers already handle ().
     """
@@ -1200,10 +1200,7 @@ def cmd_autostart(action: str = "status", idle: int = launchd.DEFAULT_IDLE_SECON
     service = agentcli.supervisor_service(idle)
     if action == "install":
         installed = launchd.install(service)
-        if (
-            agentcli.install_result(installed, "supervisor", "mlxshard autostart install")
-            != EXIT_OK
-        ):
+        if agentcli.install_result(installed, "supervisor", "shardly autostart install") != EXIT_OK:
             return EXIT_FAIL
         print(f"installed {installed.plist}")
         print(f"supervisor starts at login, unloads the model after {idle}s idle")
@@ -1368,7 +1365,7 @@ def _check_autostart() -> int:
         return 0
     print(
         f"autostart: not loaded ({state}) — the model will not be up after "
-        f"a reboot or crash; fix: mlxshard autostart install"
+        f"a reboot or crash; fix: shardly autostart install"
     )
     return 1
 
@@ -1435,8 +1432,8 @@ def _check_duplicate_servers() -> int:
     SERVER_PATTERN` matched the ssh child that holds rank 1 open, because its
     command line contains the remote command it is running — so a healthy sharded
     pair counted as two servers on this Mac and every `doctor` reported a
-    duplicate that did not exist. `mlxshard ps` never agreed with it, and the
-    printed fix (`mlxshard stop`) would have taken down a working pair.
+    duplicate that did not exist. `shardly ps` never agreed with it, and the
+    printed fix (`shardly stop`) would have taken down a working pair.
 
     A sharded pair legitimately runs one server HERE; rank 1 is the peer's.
     """
@@ -1504,7 +1501,7 @@ def _check_can_generate() -> int:
     if wedged:
         print(
             "generate: the pair accepts HTTP but produced no token in 10s — "
-            "rank 1 has died or frozen; fix: mlxshard stop && mlxshard serve"
+            "rank 1 has died or frozen; fix: shardly stop && shardly serve"
         )
         return 1
     print("generate: one token in reply")
@@ -1809,14 +1806,14 @@ def _dir_bytes(path: Path) -> int:
 
 
 app = App(
-    name="mlxshard",
+    name="shardly",
     help="Run one MLX model on your Mac, or pipeline-sharded across two.",
     # `return_value` keeps main() a plain function returning an int, which is what
     # [project.scripts] and the existing tests expect. The default would sys.exit.
     result_action="return_value",
 )
 
-# `mlxshard --install-completion`, generated from the same typed signatures that
+# `shardly --install-completion`, generated from the same typed signatures that
 # declare the commands. argparse had no equivalent. There is no
 # `--show-completion`: cyclopts 5.5.3 registers only the install side.
 app.register_install_completion_command()
@@ -1864,7 +1861,7 @@ def _test(
     mode
         Force a serving mode instead of deciding by context length.
     context
-        Expected prompt tokens; sharding is chosen above MLX_MODE_MIN_CONTEXT.
+        Expected prompt tokens; sharding is chosen above SHARDLY_MODE_MIN_CONTEXT.
     """
     return cmd_test(name, mode=mode or "", context=context)
 
@@ -1880,7 +1877,7 @@ def _use(
     mode
         Force a serving mode instead of deciding by context length.
     context
-        Expected prompt tokens; sharding is chosen above MLX_MODE_MIN_CONTEXT.
+        Expected prompt tokens; sharding is chosen above SHARDLY_MODE_MIN_CONTEXT.
     """
     return cmd_use(name, mode=mode or "", context=context)
 
@@ -2044,7 +2041,7 @@ def _image(
     prompt
         What to draw.
     output
-        Destination PNG. Default: ~/Pictures/mlxshard/<slug>-<seed>.png
+        Destination PNG. Default: ~/Pictures/shardly/<slug>-<seed>.png
     size
         WxH. Default 1024x1024; 512x512 is ~4x faster.
     seed
@@ -2077,7 +2074,7 @@ def _say(
     text
         What to read.
     output
-        Destination WAV. Default: ~/Music/mlxshard/<slug>.wav
+        Destination WAV. Default: ~/Music/shardly/<slug>.wav
     voice
         nina (default), sofia, aliya, maya, omar, jon, bob or sam.
     seed
@@ -2107,7 +2104,7 @@ def _video(
     prompt
         What to render.
     output
-        Destination mp4. Default: ~/Movies/mlxshard/<slug>-<seed>.mp4
+        Destination mp4. Default: ~/Movies/shardly/<slug>-<seed>.mp4
     size
         WxH. Default 768x448 (480p), which is what fits a 24 GB Mac.
     frames
@@ -2165,7 +2162,7 @@ def _sync(
 def _supervisor(idle: float = 300.0, host: str = "127.0.0.1") -> int:
     """Serve and unload the model after `idle` seconds unused.
 
-    Started by launchd as `python -m mlxshard.supervisor`; exposed here so the
+    Started by launchd as `python -m shardly.supervisor`; exposed here so the
     flag has one definition rather than a second argparse parser.
 
     Parameters

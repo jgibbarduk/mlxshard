@@ -19,7 +19,7 @@
 #   * `install --dry-run` is safe to run against a live pair, so the demo can
 #     show setup without perturbing what someone else is serving.
 #
-# Deliberately avoids `mlxshard use`: it restarts the server on a new model, so a
+# Deliberately avoids `shardly use`: it restarts the server on a new model, so a
 # recording against a live pair would evict what someone else is serving.
 Output docs/assets/demo.gif
 
@@ -33,7 +33,7 @@ Set TypingSpeed 55ms
 Set Framerate 12
 
 Hide
-Type "cd ~/mlxshard && setopt interactive_comments && export PS1='%F{cyan}$ %f' && clear"
+Type "cd ~/shardly && setopt interactive_comments && export PS1='%F{cyan}$ %f' && clear"
 Enter
 Show
 
@@ -41,7 +41,7 @@ Sleep 500ms
 Type "# 16.9 GB of weights, on Macs of 24 and 16 GiB: too big for one"
 Enter
 Sleep 350ms
-Type "mlxshard ls"
+Type "shardly ls"
 Enter
 Sleep 3s
 
@@ -49,7 +49,7 @@ Sleep 500ms
 Type "# So it runs split in two: pipeline parallelism across the link"
 Enter
 Sleep 350ms
-Type "mlxshard ps"
+Type "shardly ps"
 Enter
 Sleep 4s
 
@@ -57,7 +57,7 @@ Sleep 500ms
 Type "# The peer is a live process serving rank 1, reachable by name"
 Enter
 Sleep 350ms
-Type "mlxshard agent status"
+Type "shardly agent status"
 Enter
 Sleep 5s
 
@@ -65,7 +65,7 @@ Sleep 500ms
 Type "# A real answer, produced by the pair, through the agent endpoint"
 Enter
 Sleep 350ms
-Type "mlxshard run 'Explain in 4 short bullets what pipeline parallelism across two Macs does.' --max-tokens 160"
+Type "shardly run 'Explain in 4 short bullets what pipeline parallelism across two Macs does.' --max-tokens 160"
 Enter
 Sleep 12s
 
@@ -73,7 +73,7 @@ Sleep 500ms
 Type "# Health that means something: can it generate, and is the peer up?"
 Enter
 Sleep 350ms
-Type "mlxshard doctor"
+Type "shardly doctor"
 Enter
 Sleep 6s
 
@@ -81,7 +81,7 @@ Sleep 500ms
 Type "# One command sets a Mac up; --dry-run shows the plan, writes nothing"
 Enter
 Sleep 350ms
-Type "mlxshard install --dry-run"
+Type "shardly install --dry-run"
 Enter
 Sleep 4s
 

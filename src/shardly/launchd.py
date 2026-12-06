@@ -38,12 +38,12 @@ from . import config, store
 #: Reverse-DNS label in the project's own domain (`shardly.dev`). A registrable
 #: domain the project controls, so no third party's namespace is claimed.
 #:
-#: `local.mlxshard.supervisor` was the previous spelling. `local.` is not a  # allow-private-domain
+#: `local.shardly.supervisor` was the previous spelling. `local.` is not a  # allow-private-domain
 #: registrable TLD, so it could never collide, but it also did not match the
 #: agent's naming and read as an accident rather than a convention.
 SUPERVISOR_LABEL = "dev.shardly.supervisor"
 #: Where the supervisor writes its own stdout. Aliases `config.SUPERVISOR_LOG` so
-#: the launchd service and a manual `mlxshard supervisor` run land in ONE file —
+#: the launchd service and a manual `shardly supervisor` run land in ONE file —
 #: they previously wrote to `~/Library/Logs/` and `~/mlx-cluster/logs/`
 #: respectively, so the log an operator went looking for depended on how the
 #: process was started.
@@ -57,10 +57,10 @@ LOG = config.SUPERVISOR_LOG
 #: The alternative — naming each retired label — hardcodes a string per rename
 #: and leaves the source carrying vocabulary that no longer belongs anywhere.
 OURS_ARGV = (
-    ("-m", "mlxshard.supervisor"),
-    ("-m", "mlxshard.agent"),
-    ("mlxshard", "supervisor"),
-    ("mlxshard", "agent"),
+    ("-m", "shardly.supervisor"),
+    ("-m", "shardly.agent"),
+    ("shardly", "supervisor"),
+    ("shardly", "agent"),
 )
 
 #: Every plist this module writes is 0600. launchd reads it as the user, so the
@@ -95,7 +95,7 @@ class TokenRefused(RuntimeError):
 #: The remedy for a token no client can present, worded once. A bad token is not
 #: repairable in place — the user does not know what a good one is — so the
 #: instruction is the one that mints a fresh secret.
-INVALID_TOKEN_FIX = "delete it and run `mlxshard agent install`"
+INVALID_TOKEN_FIX = "delete it and run `shardly agent install`"
 
 
 def token_state(path: Path) -> tuple[str, str]:
@@ -274,7 +274,7 @@ def render(service: Service) -> bytes:
         "Label": service.label,
         "ProgramArguments": list(service.program),
         "WorkingDirectory": str(service.working_dir),
-        # The child imports mlxshard from the repo, so cwd alone is not enough:
+        # The child imports shardly from the repo, so cwd alone is not enough:
         # launchd does not always honour WorkingDirectory for imports.
         "EnvironmentVariables": dict(service.env),
         "RunAtLoad": True,
@@ -298,7 +298,7 @@ def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECOND
         plist=_launch_agents() / f"{SUPERVISOR_LABEL}.plist",
         log=LOG,
         keep_alive=False,
-        program=[str(python), "-m", "mlxshard.supervisor", "--idle", str(idle_seconds)],
+        program=[str(python), "-m", "shardly.supervisor", "--idle", str(idle_seconds)],
         working_dir=repo,
         env={"PYTHONPATH": str(repo)},
         exit_timeout=EXIT_TIMEOUT,
@@ -321,7 +321,7 @@ def agent(repo: Path, python: Path) -> Service:
         plist=_launch_agents() / f"{label}.plist",
         log=Path.home() / "Library" / "Logs" / "mlx-agent.log",
         keep_alive={"SuccessfulExit": False},
-        program=[str(python), "-m", "mlxshard.agent"],
+        program=[str(python), "-m", "shardly.agent"],
         working_dir=repo,
         env={"PYTHONPATH": str(repo)},
         throttle_interval=10,
@@ -404,7 +404,7 @@ def ensure_token(path: Path | None = None) -> Path:
 
     Reinstalling must not rotate the token: a reinstall that minted a new one
     would invalidate whatever this Mac's token is already configured against,
-    including a copy the peer holds from `sync token` (`mlxshard sync --action
+    including a copy the peer holds from `sync token` (`shardly sync --action
     token` is what mirrors it; install does not). So a usable file is left
     byte-for-byte alone. A MISSING or EMPTY file is minted
     from 32 bytes of OS entropy. A file that is group/other-readable is REFUSED
@@ -455,7 +455,10 @@ def is_ours(plist: Path) -> bool:
         return False
     tokens = [str(a) for a in argv]
     return any(
-        any(tokens[i : i + len(marker)] == list(marker) for i in range(len(tokens) - len(marker) + 1))
+        any(
+            tokens[i : i + len(marker)] == list(marker)
+            for i in range(len(tokens) - len(marker) + 1)
+        )
         for marker in OURS_ARGV
     )
 
@@ -498,7 +501,7 @@ def _launchctl(*args: str, capture_text: bool = True) -> subprocess.CompletedPro
     """One launchctl call; a missing or wedged launchctl is a returncode, not a traceback.
 
     Output is captured by DEFAULT, because `bootstrap` prints a job summary that
-    used to be swallowed and would otherwise be dumped into `mlxshard autostart
+    used to be swallowed and would otherwise be dumped into `shardly autostart
     install`'s stdout. `status` reads its output; nothing needs a live stream.
 
     `launchctl` does not exist off macOS, and `subprocess.run` raises

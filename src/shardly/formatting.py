@@ -98,7 +98,7 @@ def column_start(widths: list[int], index: int) -> int:
 def terminal_width() -> int:
     """Usable terminal width, or 0 when stdout is not a terminal.
 
-    Zero means "lay out naturally": piping `mlxshard list` into a file or a pager
+    Zero means "lay out naturally": piping `shardly list` into a file or a pager
     must not pad every line to a width nobody is looking at.
     """
     if not sys.stdout.isatty():
@@ -175,7 +175,7 @@ def list_table(rows: list[tuple[str, ...]], *, growth: list[int] | None = None) 
     needs for its system prompt and tool schemas.
     """
     if not rows:
-        return "no models — run: mlxshard pull <hf-repo>"
+        return "no models — run: shardly pull <hf-repo>"
     return table([LIST_HEADER, *sorted(rows)], growth=growth)
 
 
@@ -308,6 +308,6 @@ def ps_table(
     slower of two modes looks healthy on every other line.
     """
     if not rows:
-        return "no model running — run: mlxshard use <name>"
+        return "no model running — run: shardly use <name>"
     header = ("NAME", "SIZE", "CONTEXT", "SERVING", "PLAN", "STATUS")
     return table([header, *rows], growth=growth)

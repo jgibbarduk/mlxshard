@@ -45,7 +45,6 @@ import dataclasses
 import http.client
 import ipaddress
 import json
-import os
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -105,7 +104,7 @@ def _parse_target(raw: str) -> _Target:
         return _Target(
             error=(
                 f"peer {text!r} is a URL; the agent takes host[:port], "
-                "e.g. MLX_AGENT_URL=10.99.0.2:8422"
+                "e.g. SHARDLY_AGENT_URL=10.99.0.2:8422"
             )
         )
     try:
@@ -123,14 +122,14 @@ def _parse_target(raw: str) -> _Target:
             return _Target(
                 error=(
                     f"peer {host!r} is not a literal IP, so the agent's Host "
-                    "allowlist would refuse it; set MLX_AGENT_URL=<ip>[:port]"
+                    "allowlist would refuse it; set SHARDLY_AGENT_URL=<ip>[:port]"
                 )
             )
     return _Target(host, port)
 
 
 def _agent_target(host: str = "") -> _Target:
-    """Where to point, from an explicit host, `AGENT_URL`, then `MLX_AGENT_HOST`.
+    """Where to point, from an explicit host, `AGENT_URL`, then `SHARDLY_AGENT_HOST`.
 
     One code path so an explicit peer host and the environment spelling cannot
     disagree about what is diallable. An explicit `host` wins over `AGENT_URL`
@@ -140,7 +139,7 @@ def _agent_target(host: str = "") -> _Target:
     """
     from . import config
 
-    return _parse_target(host or config.AGENT_URL or os.environ.get("MLX_AGENT_HOST", ""))
+    return _parse_target(host or config.AGENT_URL or config._env("AGENT_HOST"))
 
 
 def target_problem(host: str = "") -> str:
@@ -166,7 +165,7 @@ def _token_file() -> Path:
 
     Not a module-level `from .config import AGENT_TOKEN_FILE`: that binds the
     path once at import, so a test that repoints it, or a process that sets
-    `MLX_AGENT_TOKEN` after import, would keep reading the old file. The same
+    `SHARDLY_AGENT_TOKEN` after import, would keep reading the old file. The same
     frozen-default defect the agent's `_Token.load` had.
     """
     from . import config

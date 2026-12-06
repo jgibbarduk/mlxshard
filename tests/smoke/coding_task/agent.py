@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
-from mlxshard import api
-from mlxshard.config import CLUSTER_DEFAULT
+from shardly import api
+from shardly.config import CLUSTER_DEFAULT
 
 ROOT = Path(os.environ.get("CODING_TASK_DIR", "/tmp/mlx-coding-task"))
 # The interpreter running this harness. It used to hardcode an absolute path to

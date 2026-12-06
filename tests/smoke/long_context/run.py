@@ -29,8 +29,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO / "src"))
 
-from mlxshard import api  # noqa: E402
-from mlxshard.config import CLUSTER_DEFAULT  # noqa: E402
+from shardly import api  # noqa: E402
+from shardly.config import CLUSTER_DEFAULT  # noqa: E402
 
 DEFAULT_ROOT = Path("/tmp/mlx-longctx")
 

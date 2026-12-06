@@ -14,8 +14,8 @@ Research: `docs/research/2026-12-05-s13-supervisor-research.md`.
 
 ## Scope
 
-Files: `src/mlxshard/supervisor.py`, `src/mlxshard/pair.py`, `src/mlxshard/shell.py`,
-`src/mlxshard/launchd.py` (plist only if needed), plus tests.
+Files: `src/shardly/supervisor.py`, `src/shardly/pair.py`, `src/shardly/shell.py`,
+`src/shardly/launchd.py` (plist only if needed), plus tests.
 
 Out of scope: every other hunt finding. `omp.py`, `cli.py`, `config.py` are not touched.
 

@@ -104,7 +104,7 @@ from `kill_leaks`, and no pid reaches it unless `find_leaks` returned it with
 (c) Handler presence and the 1 s accept timeout:
 
 - `serve_forever` runs on the main thread in both real entry points
-  (`python -m mlxshard.supervisor` → `cli` → `supervisor.run` →
+  (`python -m shardly.supervisor` → `cli` → `supervisor.run` →
   `serve_forever`; the launchd plist's `ProgramArguments` is the module entry),
   so `_install_sigterm`'s main-thread guard installs in the real process.
 - The handler does only `supervisor._stopping.set()` — async-safe. The loop
@@ -399,7 +399,7 @@ are wrong or fragile are listed.
 1. **The `_signal_model` docstring's rationale is factually stale, and the
    escalation it implies is unreachable. [DOC DEFECT + LATENT BUG]**
    The docstring says "a `server_shim` wrapping the real server would leave the
-   server alive". `mlxshard.server_shim` **does not exist in this repo** — it
+   server alive". `shardly.server_shim` **does not exist in this repo** — it
    was deleted in `3fcc777` ("drop the KV shim it makes obsolete", pre-branch),
    and `_supervised_argv` now execs `mlx_lm.server` / `runtime_mlx serve`
    directly (`start_new_session=True`, no wrapper), so today the leader **is**

@@ -13,7 +13,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from mlxshard import config
+from shardly import config
 
 
 @pytest.fixture
@@ -38,11 +38,30 @@ def test_a_non_numeric_port_falls_back_to_the_default(
 def test_the_warning_names_the_variable(
     monkeypatch: pytest.MonkeyPatch, reloaded: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("SHARDLY_API_PORT", "notanumber")
+    importlib.reload(config)
+    err = capsys.readouterr().err
+    assert "SHARDLY_API_PORT" in err
+    assert "notanumber" in err
+
+
+def test_the_warning_names_the_LEGACY_variable_when_that_is_what_was_set(
+    monkeypatch: pytest.MonkeyPatch, reloaded: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A rename must not send someone to edit the wrong line.
+
+    `MLX_API_PORT` is still read (the old shell rc keeps working), so when that
+    is the variable holding the bad value, that is the one the warning has to
+    name — otherwise the user edits a `SHARDLY_` line they never wrote and the
+    warning persists.
+    """
+    monkeypatch.delenv("SHARDLY_API_PORT", raising=False)
     monkeypatch.setenv("MLX_API_PORT", "notanumber")
     importlib.reload(config)
     err = capsys.readouterr().err
     assert "MLX_API_PORT" in err
-    assert "notanumber" in err
+    assert "SHARDLY_API_PORT" not in err.replace("MLX_", "")
+    assert config.API_PORT == 8420
 
 
 def test_a_valid_override_still_wins(monkeypatch: pytest.MonkeyPatch, reloaded: None) -> None:

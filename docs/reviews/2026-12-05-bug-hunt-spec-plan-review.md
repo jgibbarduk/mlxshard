@@ -48,11 +48,11 @@ authority for the rest).
 |---|---|---|
 | health 7.9/10 Good | "Code health: 7.9/10 [Good] · Production code: 7.07/10" | ✓ |
 | production 7.07 | as above | ✓ |
-| worst file `cli.py` 3.72 | "Worst: 3.72/10 [At risk] (src/mlxshard/cli.py)" | ✓ |
+| worst file `cli.py` 3.72 | "Worst: 3.72/10 [At risk] (src/shardly/cli.py)" | ✓ |
 | three refactoring-eligible items | exactly 3, same three at same lines | ✓ |
-| `pair.py` hotspot, 2 bug fixes in 6 months, 2 episodes, imported by 20 files, changed 14×/90d | `repowise context src/mlxshard/pair.py` → "hotspot, 2 bug fixes in 6 months, last 5d ago, 2 episodes"; health table repeats the import/change counts | ✓ |
+| `pair.py` hotspot, 2 bug fixes in 6 months, 2 episodes, imported by 20 files, changed 14×/90d | `repowise context src/shardly/pair.py` → "hotspot, 2 bug fixes in 6 months, last 5d ago, 2 episodes"; health table repeats the import/change counts | ✓ |
 | `supervisor.py` hotspot | health table: 7.24, hotspot context confirmed | ✓ |
-| `api.py` no hotspot signal | `repowise context src/mlxshard/api.py` shows only a Docs row, no Signals | ✓ |
+| `api.py` no hotspot signal | `repowise context src/shardly/api.py` shows only a Docs row, no Signals | ✓ |
 | "62 analyzable files" | health distribution sums to 62 (50+4+5+2+1); perf coverage says 61/62 | ✓ |
 | "35 file pages" | not directly checkable from any tool I ran: `[INFERENCE]` plausible, low stakes | unverified |
 | swap-halving rule in `context_budget` | `models.py:686-691`: `_swap_pressure() >= pair.SWAP_DANGER` → `budget = min(budget, CONTEXT_TARGET_TOKENS // 2)`; `SWAP_DANGER = 0.80` at `pair.py:67` | ✓ |
@@ -62,9 +62,9 @@ authority for the rest).
 | Plan claim | Code evidence | OK? |
 |---|---|---|
 | partial commit shipped call sites without helpers; `int() ... not 'tuple'` in `ps` | `cli.py:1099` `as_int` now brackets `int(flag(name))` in try/ValueError, docstring: "`flag` yields '-' when absent, which `int()` rejects" | ✓ (as history) |
-| `supervisor_running()` grep spelling bug | `pair.py:1362-1377`: docstring records the 2026-11-29 miss; `SUPERVISOR_PATTERN = "mlxshard.supervisor|mlxshard.cli supervisor"` at `pair.py:72` now covers both | ✓ |
+| `supervisor_running()` grep spelling bug | `pair.py:1362-1377`: docstring records the 2026-11-29 miss; `SUPERVISOR_PATTERN = "shardly.supervisor|shardly.cli supervisor"` at `pair.py:72` now covers both | ✓ |
 | `advertised_window` read past its provider block (131072) | `omp.py:88-95` (scope comment, "Measured 2026-12-04 ... returned 131072") + commit `aa4d7c4` message | ✓ |
-| test wrote to real `~/mlx-cluster/defaults.json` | `config.py:29-33`: "`MLX_REGISTRY` exists so the test suite cannot write to the real registry. It did: ..." | ✓ |
+| test wrote to real `~/shardly-cluster/defaults.json` | `config.py:29-33`: "`SHARDLY_REGISTRY` exists so the test suite cannot write to the real registry. It did: ..." | ✓ |
 | `pgrep -f` matched ssh wrappers as model servers | `pair.py:1413-1416` (only "python processes count") and `cli.py:1131-1140` + `_is_server_process` `cli.py:1164-1181` (argv[0] not ssh) | ✓ |
 | RSS reports 0.04 GB for a 9.56 GB process | **disproven in current code in the plan's sense**: nothing in `src/` reads `ps` RSS any more (`grep -rn rss/footprint src/` → one docstring hit in `media.py:183`). `ps` reports DISK size (`cli.py:489` `_dir_bytes(model_dir(name))`), and memory ceiling is `mx.device_info()["max_recommended_working_set_size"]` (`pair.py:322`) or the shared MLX probe (`pair.py:328-335`). The class is still hunt-relevant for C5, but the specific instance is gone, not dormant | ✓ (class) |
 
@@ -77,7 +77,7 @@ ownership and scope:
 
 **P1: `agent.py` is promised but unowned (severity of plan defect: blocking).**
 Flow area 2 says the client-protocol area is `api.py` + `agentclient.py` "and the
-node agent". The code node agent is `src/mlxshard/agent.py` (626 lines: token
+node agent". The code node agent is `src/shardly/agent.py` (626 lines: token
 holder, Host/Origin guards, POST verbs, supervisor forwarding). Group B's file
 list is `api.py, agentclient.py, agentcli.py, config.py`: `agent.py` is in no
 group. Hypothesis B3 ("the agent's auth/token path accepts, or leaks, more than

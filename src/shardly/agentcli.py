@@ -1,4 +1,4 @@
-"""The `mlxshard agent` command group and doctor's agent check.
+"""The `shardly agent` command group and doctor's agent check.
 
 This module exists so `cli.py` — already the repo's largest file — takes one
 registration, one doctor line and one service factory, not six more commands.
@@ -33,7 +33,7 @@ Action = Literal[*ACTIONS]
 #: compromised peer holds THIS Mac's control-plane credential. The tool must not
 #: stay silent about that — it is not something an operator can infer.
 _SHARED_TOKEN_NOTE = (
-    "the peer holds a copy of this token only after `mlxshard sync --action "
+    "the peer holds a copy of this token only after `shardly sync --action "
     "token`; once it does, a compromise of either Mac reaches both control "
     "planes (per-host tokens are deferred)"
 )
@@ -106,7 +106,7 @@ def cmd_agent(action: Action = "status") -> int:
         LOCALLY ONLY (the agent requires a loopback caller, so there is no
         --peer target and cannot be); start and stop change the MODEL's life
         through the supervisor's control path — the SUPERVISED way to do it,
-        unlike `mlxshard stop`, which still kills ranks directly; token reports
+        unlike `shardly stop`, which still kills ranks directly; token reports
         the token file's path, mode and the daemon's own verdict on its
         contents, never the bytes.
     """
@@ -134,7 +134,7 @@ def _install() -> int:
     except (launchd.TokenRefused, ValueError, OSError) as exc:
         log(f"agent not installed: {exc}")
         return EXIT_FAIL
-    if install_result(installed, "agent", "mlxshard agent install") != EXIT_OK:
+    if install_result(installed, "agent", "shardly agent install") != EXIT_OK:
         return EXIT_FAIL
     print(f"installed {installed.plist}")
     print(f"token: {config.AGENT_TOKEN_FILE}")
@@ -157,7 +157,7 @@ def _uninstall() -> int:
     print(
         f"token KEPT at {config.AGENT_TOKEN_FILE} — so a reinstall does not "
         f"invalidate the token this Mac already uses; the peer keeps whatever "
-        f"copy it has — run `mlxshard sync --action token` to give both Macs "
+        f"copy it has — run `shardly sync --action token` to give both Macs "
         f"the same one"
     )
     return EXIT_OK
@@ -167,11 +167,11 @@ def _status() -> int:
     """Combine what launchd knows with a live probe, as three distinct states."""
     service = agent_service()
     if not service.plist.exists():
-        print("agent: not installed here — fix: mlxshard agent install")
+        print("agent: not installed here — fix: shardly agent install")
         return EXIT_OK
     loaded, state = launchd.status(service)
     if not loaded:
-        print(f"agent: installed but not loaded ({state}) — fix: mlxshard agent install")
+        print(f"agent: installed but not loaded ({state}) — fix: shardly agent install")
         return EXIT_FAIL
     result = agentclient.command("health")
     if not result.ok:
@@ -211,7 +211,7 @@ def _shutdown() -> int:
     if not result.ok:
         log(f"shutdown failed: {result.error()}")
         return EXIT_FAIL
-    print("agent shutting down; it stays stopped until the next login or `mlxshard agent install`")
+    print("agent shutting down; it stays stopped until the next login or `shardly agent install`")
     return EXIT_OK
 
 
@@ -251,8 +251,8 @@ def _token() -> int:
     """Report the token file's path, mode and the daemon's verdict. Never bytes."""
     path = config.AGENT_TOKEN_FILE
     if not path.exists():
-        log(f"token: {path} — not created yet; fix: mlxshard agent install")
-        log("  `mlxshard agent status` is the authority on whether the agent is actually installed")
+        log(f"token: {path} — not created yet; fix: shardly agent install")
+        log("  `shardly agent status` is the authority on whether the agent is actually installed")
         return EXIT_FAIL
     ok, reason = launchd.token_problem(path)
     try:
@@ -287,12 +287,12 @@ def agent_check() -> int:
         print(
             f"agent: installed but the token is missing "
             f"({config.AGENT_TOKEN_FILE}) — the daemon refuses to start; "
-            f"fix: mlxshard agent install"
+            f"fix: shardly agent install"
         )
         return 1
     loaded, state = launchd.status(service)
     if not plist_exists or not loaded:
-        print(f"agent: installed but not loaded ({state}) — fix: mlxshard agent install")
+        print(f"agent: installed but not loaded ({state}) — fix: shardly agent install")
         return 1
     result = agentclient.command("health")
     if result.unreachable:
@@ -333,7 +333,7 @@ def agent_check() -> int:
         # the fix it names. Every other peer fault below does fail.
         print(
             "agent: loaded and answering; the peer agent answered "
-            "401 — its token differs; fix: mlxshard sync --action token"
+            "401 — its token differs; fix: shardly sync --action token"
         )
         return 0
     if answer.status == 403:
@@ -346,12 +346,12 @@ def agent_check() -> int:
     if answer.unreachable:
         # `answer.error()` stays in the sentence: this branch is reached both by
         # a peer that is genuinely asleep and by a target `agentclient` refuses
-        # to dial at all (an ssh alias with no MLX_AGENT_URL, a Host-allowlist
+        # to dial at all (an ssh alias with no SHARDLY_AGENT_URL, a Host-allowlist
         # misconfiguration). Calling the second "peer asleep" sends the operator
         # to the wrong machine.
         print(
             f"agent: loaded and answering; the peer agent is unreachable "
-            f"({answer.error()}) — fix: mlxshard agent install --peer"
+            f"({answer.error()}) — fix: shardly agent install --peer"
         )
         return 1
     if not answer.ok:
@@ -359,7 +359,7 @@ def agent_check() -> int:
         # and any future non-OK code are all "not healthy", never "answering".
         print(
             f"agent: loaded and answering; the peer agent is NOT healthy "
-            f"({answer.error()}) — fix: mlxshard agent install --peer"
+            f"({answer.error()}) — fix: shardly agent install --peer"
         )
         return 1
     print(f"agent: loaded and answering — peer {peer}")

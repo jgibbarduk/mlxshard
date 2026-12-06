@@ -50,9 +50,9 @@ RUNTIME_BY_KIND = {"llm": "mlx-lm", "image": "mflux", "tts": "libra", "video": "
 
 #: What to run instead, printed by `use` for a kind that has no server.
 RUN_HINT = {
-    "image": 'mlxshard image "<prompt>"',
-    "tts": 'mlxshard say "<text>"',
-    "video": 'mlxshard video "<prompt>"',
+    "image": 'shardly image "<prompt>"',
+    "tts": 'shardly say "<text>"',
+    "video": 'shardly video "<prompt>"',
 }
 
 #: Fixed inputs for the one-shot gates: results stay comparable between runs.
@@ -238,7 +238,7 @@ def default_name(kind: str) -> str:
     """Registry-wide default model of one kind, or "".
 
     Read from `defaults.json` next to the registry. `use` writes it, and the
-    one-shot commands read it, so `mlxshard image "x"` keeps using the model the
+    one-shot commands read it, so `shardly image "x"` keeps using the model the
     user chose instead of guessing again on every invocation.
     """
     from .config import DEFAULTS

@@ -13,18 +13,18 @@ from __future__ import annotations
 
 import pytest
 
-from mlxshard import config, sync
+from shardly import config, sync
 
 
 def _no_ranks(monkeypatch):
     """`prune_peer` imports `pair` inside the function, so patch the module."""
-    from mlxshard import pair as pair_mod
+    from shardly import pair as pair_mod
 
     monkeypatch.setattr(pair_mod, "live_ranks", lambda *a, **k: (False, False))
 
 
 def _ranks_live(monkeypatch):
-    from mlxshard import pair as pair_mod
+    from shardly import pair as pair_mod
 
     monkeypatch.setattr(pair_mod, "live_ranks", lambda *a, **k: (True, False))
 
@@ -56,7 +56,7 @@ def cluster(tmp_path, monkeypatch):
     """
     from dataclasses import replace
 
-    from mlxshard import config
+    from shardly import config
 
     monkeypatch.setattr(config, "REMOVED", tmp_path / "removed.json")
     monkeypatch.setattr(config, "CLUSTER", tmp_path)
@@ -158,7 +158,7 @@ class TestAudit:
     """
 
     def test_audit_reports_each_verdict(self, cluster, monkeypatch):
-        from mlxshard.registry import ModelEntry
+        from shardly.registry import ModelEntry
 
         monkeypatch.setattr(
             sync,
@@ -199,7 +199,7 @@ class TestAudit:
         -- a peer that already has every model. `sync` then printed "peer already
         has every model" and the audit never ran.
         """
-        from mlxshard import cli  # noqa: F401  (import order: cli wires nothing)
+        from shardly import cli  # noqa: F401  (import order: cli wires nothing)
 
         monkeypatch.setattr(sync, "peer_models", lambda shell: {"m": 100})
         monkeypatch.setattr(sync, "missing_on_peer", lambda shell: [])
@@ -279,7 +279,7 @@ class TestTokenMirror:
         """
         import threading
 
-        from mlxshard import agent
+        from shardly import agent
 
         class _PeerToken(agent._Token):
             def load(self, path=None):
@@ -346,7 +346,7 @@ class TestTokenMirror:
         shell = self._Shell("peer@127.0.0.1", peer_cluster)
         monkeypatch.setattr(config, "AGENT_URL", "127.0.0.1:8422")
 
-        from mlxshard import agentclient
+        from shardly import agentclient
 
         seen: list[tuple[str, str]] = []
 
@@ -398,7 +398,7 @@ class TestTokenMirror:
         shell = self._Shell("peer@127.0.0.1", peer_cluster)
         monkeypatch.setattr(config, "AGENT_URL", "127.0.0.1:8422")
 
-        from mlxshard import agentclient
+        from shardly import agentclient
 
         monkeypatch.setattr(agentclient, "command", lambda kind, **kw: agentclient.Result(200, {}))
         assert sync.mirror_token(shell) == 0
@@ -417,7 +417,7 @@ class TestTokenMirror:
     def test_the_token_action_runs_before_the_reachability_gate(self, cluster, monkeypatch):
         """`cmd_sync` must not consult `peer_models` first: that gate returns 1
         on a peer 401, which is the state this action repairs."""
-        from mlxshard import cli  # noqa: F401
+        from shardly import cli  # noqa: F401
 
         called: list[str] = []
         monkeypatch.setattr(sync, "Shell", lambda *a, **k: object())

@@ -11,7 +11,7 @@ Date: 2026-11-27. Branch `image-gen`. Research:
 | Weights | `mflux-community/qwen-image-2-1-turbo-mflux-q4` (9.28 GB, 4-bit encoder) |
 | `list` presentation | **Separate table below text models**, columns `NAME SIZE RUNTIME RESOLUTIONS VERIFIED MODIFIED` |
 | `test` gates | **Two resolutions**: 512² then 1024² |
-| Output directory | **`~/Pictures/mlxshard/`**, printed on completion |
+| Output directory | **`~/Pictures/shardly/`**, printed on completion |
 | Final scope | mflux (Qwen-Image, FHDR) + **Libra-TTS** + **LTX-2.5 video** — 3 runtimes, 3 tables |
 | Oversized models | **Refuse at pull** before downloading (Nemotron needs 29.5 GB / 36 GB Mac) |
 
@@ -53,7 +53,7 @@ Date: 2026-11-27. Branch `image-gen`. Research:
 surface, selected by a predicate rather than caller-side branching. Image gen
 follows it exactly.
 
-### New module: `src/mlxshard/image.py`
+### New module: `src/shardly/image.py`
 
 Pure where possible; the subprocess seam is thin.
 
@@ -93,11 +93,11 @@ nothing else). No migration script: the default IS the migration.
 ### `cli.py` — a new command
 
 ```
-mlxshard image "a red ceramic cup" [-o PATH] [--size 1024x1024]
+shardly image "a red ceramic cup" [-o PATH] [--size 1024x1024]
                 [--steps 8] [--seed N] [--model NAME] [--json]
 ```
 
-Defaults: output `~/Pictures/mlxshard/<slug>-<seed>.png`, size 1024×1024,
+Defaults: output `~/Pictures/shardly/<slug>-<seed>.png`, size 1024×1024,
 steps 8, random seed. Refuses (does not auto-stop) if an LLM is serving —
 `image` is one-shot, and silently killing a resident model mid-session is the
 "switch under the user" failure the auto-stop decision was meant to avoid for
@@ -147,8 +147,8 @@ Integration: `image` produces a PNG at the default path.
 ## Verification
 
 1. `uv run --with pytest pytest tests/unit` — target: existing 199 + new, all green.
-2. `mlxshard image "a red ceramic cup" --size 512x512` → PNG exists, opens, correct dimensions.
-3. `mlxshard test <image-model>` → both resolutions recorded in `show`.
-4. `mlxshard list` → image row with dashes.
-5. `mlxshard use <image-model>` while GLM serves → warns, stops, swaps.
+2. `shardly image "a red ceramic cup" --size 512x512` → PNG exists, opens, correct dimensions.
+3. `shardly test <image-model>` → both resolutions recorded in `show`.
+4. `shardly list` → image row with dashes.
+5. `shardly use <image-model>` while GLM serves → warns, stops, swaps.
 6. Restore GLM afterwards; health 200.

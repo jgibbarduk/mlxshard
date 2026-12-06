@@ -42,12 +42,12 @@ That paragraph is why this plan needs more than "it is faster". What changed:
    so it needs no `mlx-lm` and no packaging beyond copying `agent.py`.
    **Correction (MLXS-20):** that last clause is now false for one path. The
    agent module itself is still stdlib-only, but `sync --action token` sends a
-   program to the peer that does `from mlxshard import config, launchd, store`
+   program to the peer that does `from shardly import config, launchd, store`
    — it resolves the peer's own `AGENT_TOKEN_FILE` and reuses the peer's own
    `token_state` and atomic writer rather than re-implementing either. So the
    peer needs the PACKAGE importable (the `.venv` install, or the repo's
    `src/` on `PYTHONPATH`), not just `agent.py`. That is already true of any
-   pair running `mlxshard` on both Macs; a peer with only a copied `agent.py`
+   pair running `shardly` on both Macs; a peer with only a copied `agent.py`
    would answer reads and fail the token sync with a clear ImportError.
 4. **The remaining objection is honoured, not dodged.** The record's real point
    was that the *interface* was never the problem — supervision was. The agent
@@ -79,7 +79,7 @@ python-pro review findings.
 
 ## Shape
 
-One new module, `src/mlxshard/agent.py`. **Not** in `cli.py` — that file is
+One new module, `src/shardly/agent.py`. **Not** in `cli.py` — that file is
 1,347 lines against a 500-line budget, so this change must not grow it. `cli.py`
 gains only a command group and thin call sites.
 
@@ -96,7 +96,7 @@ POST /shutdown        → loopback or Thunderbolt only; exits 0 so launchd leave
 ```
 
 Running that inside the peer's own agent means `Shell.remote` ssh's from the peer
-*back* to rank 0 (if `MLX_PEER` is set) or returns `NO_PEER_RC` and reports
+*back* to rank 0 (if `SHARDLY_PEER` is set) or returns `NO_PEER_RC` and reports
 `running=False` forever (if unset). Either way `/state` answers about the wrong
 machine — the silent-wrong failure, which is worse than loud-wrong.
 
@@ -166,7 +166,7 @@ working for the mutations that stay on ssh.
 | 1b | handler exception → bare FIN, **not** a `URLError` | wrap handlers; override `handle_error` to one line; client catches `(OSError, http.client.HTTPException)` |
 | 1c | `send_error` emits HTML into a JSON API | `error_content_type = "application/json"` + JSON body |
 | 1d | `HTTP/1.0` default, no keep-alive | keep `HTTP/1.0`; always send `Content-Length` |
-| 1e | `Server: BaseHTTP Python/…` leak | `server_version = "mlxshard-agent/<v>"`, `sys_version = ""` |
+| 1e | `Server: BaseHTTP Python/…` leak | `server_version = "shardly-agent/<v>"`, `sys_version = ""` |
 | 1g | daemon threads not joined at exit | accept: "graceful" = response flushed, not work finished |
 | 1h | `0.0.0.0` is IPv4-only; `::1` clients refused | client pins IPv4 literal; `ipaddress` handles the mapped form |
 | 2 | `compare_digest(b"", b"")` is `True` | bytes both sides; **refuse to start** on missing/empty/`0o077`-permissive token; reject empty header before comparing |
@@ -182,8 +182,8 @@ working for the mutations that stay on ssh.
 | 6c | `/address` needs the client's subnet | `GET /addresses` returns all; client filters (it already computes the prefix) |
 | 6d | import cycle | `agentclient.py` imports nothing from `pair`/`sync`/`models` |
 | 6e | `KeepAlive: true` undoes `/shutdown` in 10s | plist uses `KeepAlive: {SuccessfulExit: false}`; **`/shutdown` exits 0** so the stop sticks. `SuccessfulExit: false` restarts on a NON-ZERO exit and leaves a zero exit stopped (`launchd.plist(5)`: "restarted in the inverse condition"), so exiting non-zero on a deliberate stop is a 10 s relaunch, not an escape hatch. A crash stays 1 via the default unhandled-exception path; SIGINT/SIGTERM stay 1 (a signal is a crash, documented in `_sigint`). Exit 2 on a refused start also relaunches, deliberately: it self-heals once the token is fixed. |
-| 6f | a stale supervisor plist from an earlier release is never removed | `agent install` does a one-time `bootout` + unlink; `doctor` flags any mlxshard/cluster agent whose interpreter or module no longer exists |
-| 6h | `MLX_PEER` is an ssh alias; `urllib` won't read ssh config | explicit peer address override — **`host[:port]`, not a URL** (`10.99.0.2:8421`; an `http://…` spelling breaks `HTTPConnection` with Errno 8). An ssh alias works only if it resolves **to a literal IP**: the Host allowlist admits literal IPs, `localhost` and loopback only, so a DNS name that resolves is still 403'd, and `probe` collapses that to `None` — a silent empty peer. The client must reject a non-literal peer with a diagnosable error rather than hiding it (group D's doctor rider depends on this). |
+| 6f | a stale supervisor plist from an earlier release is never removed | `agent install` does a one-time `bootout` + unlink; `doctor` flags any shardly/cluster agent whose interpreter or module no longer exists |
+| 6h | `SHARDLY_PEER` is an ssh alias; `urllib` won't read ssh config | explicit peer address override — **`host[:port]`, not a URL** (`10.99.0.2:8421`; an `http://…` spelling breaks `HTTPConnection` with Errno 8). An ssh alias works only if it resolves **to a literal IP**: the Host allowlist admits literal IPs, `localhost` and loopback only, so a DNS name that resolves is still 403'd, and `probe` collapses that to `None` — a silent empty peer. The client must reject a non-literal peer with a diagnosable error rather than hiding it (group D's doctor rider depends on this). |
 | 6i | `urlopen` has no default timeout | explicit `timeout=` on every call, slightly above the server-side probe budget |
 | 6j | `/memory` re-inits Metal per request | cache for process lifetime, `?refresh=1` to bust |
 | 6k | `AGENT_PORT` must not collide with 8420 | distinct constant, commented |
@@ -217,7 +217,7 @@ reverse and made a deliberate stop a 10 s relaunch. `/shutdown` returns 0.
 
 | service | job | port | KeepAlive |
 |---|---|---|---|
-| `mlxshard-agent` | CONTROL plane: node state, model start/stop, health | agent port | `{SuccessfulExit: false}` |
+| `shardly-agent` | CONTROL plane: node state, model start/stop, health | agent port | `{SuccessfulExit: false}` |
 | model server (`mlx_lm.server`) | DATA plane: serves completions | api port | supervised **by the agent** |
 
 The agent restarts and controls the model without being restarted itself. The
@@ -251,8 +251,8 @@ Consequences for the implementation:
 
 - `mlx_lm.server` binds the **Thunderbolt interface address** (or `127.0.0.1`
   for local clients), **not** `0.0.0.0`. It must never pick up the
-  `MLX_API_HOST` value — that env var governs the control plane now.
-- The existing `MLX_API_HOST=0.0.0.0` behaviour (verified working earlier this
+  `SHARDLY_API_HOST` value — that env var governs the control plane now.
+- The existing `SHARDLY_API_HOST=0.0.0.0` behaviour (verified working earlier this
   session, LAN clients fetched completions) is **superseded** by this rule for
   the data plane. The agent owns wide binding; the model server does not.
 - The agent proxies model traffic on the Thunderbolt link only. It must not
@@ -279,11 +279,11 @@ as one that can only report. So:
 - **`/shutdown` is LOOPBACK-ONLY (superseded — recorded 2026-11-29, final review).**
   This section originally said "loopback-or-Thunderbolt"; the shipped code is
   loopback-only (`agent.py`, `_fail(403, "/shutdown is loopback-only")`), and
-  `mlxshard agent shutdown` says so in its help. The narrowing is deliberate: an
+  `shardly agent shutdown` says so in its help. The narrowing is deliberate: an
   IP-derived gate on a 0.0.0.0 listener is the thing this section itself warns
   against, so the agent was reduced to the one check that is genuinely local.
   **Consequence, accepted:** a peer cannot restart a wedged agent. That recovery
-  is `ssh <peer> mlxshard agent install` or a re-login, not a remote HTTP verb.
+  is `ssh <peer> shardly agent install` or a re-login, not a remote HTTP verb.
 - `/start` and `/stop` DO work from the LAN for a token holder, and that is
   intentional: the agent lends its wider, token-authenticated listener, and the
   token — not an IP — is the boundary. `agent.py` must say so in a comment so
@@ -309,18 +309,18 @@ as one that can only report. So:
 (transport + agent foundation). It adds a group E, and it re-scopes what
 "supervisor" means in the plan.
 
-## `MLX_PEER` must survive launchd (owner, this session)
+## `SHARDLY_PEER` must survive launchd (owner, this session)
 
 `.envrc` does not work for a daemon: **launchd does not run direnv**, so an agent
-started from a plist sees `MLX_PEER` unset and behaves as a single-Mac install —
+started from a plist sees `SHARDLY_PEER` unset and behaves as a single-Mac install —
 silently, which is the worst kind. The peer setting must reach the process by a
 path launchd actually honours.
 
 Two mechanisms, both required, in this order:
 
-1. **A config file the tool reads itself** — `~/mlx-cluster/config.json`, read at
-   startup, `MLX_PEER` env taking precedence when present. This is the durable
-   one: it works for launchd, for `cron`, for a bare `ssh host mlxshard ...`, and
+1. **A config file the tool reads itself** — `~/shardly-cluster/config.json`, read at
+   startup, `SHARDLY_PEER` env taking precedence when present. This is the durable
+   one: it works for launchd, for `cron`, for a bare `ssh host shardly ...`, and
    for a user who never opened a shell in this repo.
 
    **Correction (group B review):** nothing writes `CLUSTER/config.json` today —
@@ -339,7 +339,7 @@ Rules:
   of a hand-edited file.
 
 - **Resolved conflict — the two mechanisms cannot both be authoritative.** If
-  `agent install` writes `EnvironmentVariables.MLX_PEER` AND env wins over the
+  `agent install` writes `EnvironmentVariables.SHARDLY_PEER` AND env wins over the
   file, then editing `config.json` never reaches the daemon and the "moving the
   cable does not require a reinstall" rule above is false. Since env-wins is
   already implemented and tested (`peer_config`: env, then file), the consistent
@@ -350,14 +350,14 @@ Rules:
   | `config.json` | the peer address | a cable/host moves — no reinstall |
   | plist `EnvironmentVariables` | only `PYTHONPATH` and the log path | `agent install` |
 
-  So: do **not** write `MLX_PEER` into the plist. `agent install` WRITES
+  So: do **not** write `SHARDLY_PEER` into the plist. `agent install` WRITES
   `config.json` from the current setting and the daemon reads that file, which
   keeps one authoritative source and makes a peer change a file edit plus
   `/reload`. If a plist-embedded peer is ever wanted as a fallback, it must be
-  keyed differently (not `MLX_PEER`) so it cannot silently outrank the file.
+  keyed differently (not `SHARDLY_PEER`) so it cannot silently outrank the file.
 - **Missing peer is not an error at startup** — one Mac is a complete install
   (`config.py` says so). It is an error only when a command needs the peer.
-- `doctor` gains a check: if `agent status` is running and `MLX_PEER` resolved
+- `doctor` gains a check: if `agent status` is running and `SHARDLY_PEER` resolved
   empty, report that the agent is in single-Mac mode — otherwise a misconfigured
   daemon looks like a healthy one.
 
@@ -467,8 +467,8 @@ Two riders:
 - **Per-host tokens** — one shared token across both Macs, matching this repo's
   existing `sync` trust model. Stated so nobody assumes per-host later.
 
-Bearer token in `~/mlx-cluster/agent.token`, mode 0600, minted on first
-install on THIS Mac. `mlxshard sync --action token` mirrors it to the peer: it
+Bearer token in `~/shardly-cluster/agent.token`, mode 0600, minted on first
+install on THIS Mac. `shardly sync --action token` mirrors it to the peer: it
 reads the peer's CURRENT bytes first, writes this Mac's token through the same
 atomic 0600 writer `install` uses, reloads the peer's agent with the OLD bytes
 (the only credential that agent accepts until it re-reads), then verifies the

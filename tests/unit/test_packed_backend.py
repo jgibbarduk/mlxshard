@@ -14,8 +14,8 @@ import re
 from pathlib import Path
 
 
-from mlxshard import packed, pair
-from mlxshard.config import SERVER_PATTERN
+from shardly import packed, pair
+from shardly.config import SERVER_PATTERN
 
 
 def write_packed(
@@ -161,7 +161,7 @@ class TestTheDrafterIsFoundBesideTheModel:
 
 class TestServingUsesThePackedRuntime:
     def test_the_launch_is_the_runtime_module_not_mlx_lm(self):
-        from mlxshard.config import LAMQ_PY
+        from shardly.config import LAMQ_PY
 
         argv = packed.serve_argv(model_path="/models/m")
         assert argv[:4] == [str(LAMQ_PY), "-m", "runtime_mlx", "serve"]
@@ -221,7 +221,7 @@ class TestPipelineFlagIsGated:
         import tempfile
         from pathlib import Path as _Path
 
-        from mlxshard import pair
+        from shardly import pair
 
         d = _Path(tempfile.mkdtemp())
         (d / "config.json").write_text(_json.dumps({"model_type": model_type}))
@@ -269,7 +269,7 @@ class TestShardPreflightChecksThePeer:
         There is no ssh branch in the read path any more, so `remote` raises:
         a read that still reached for ssh would fail here, not pass quietly.
         """
-        from mlxshard.shell import Shell
+        from shardly.shell import Shell
 
         answer = {"present": present} if probe is self._DEFAULT else probe
 
@@ -299,12 +299,12 @@ class TestShardPreflightChecksThePeer:
         """
         import dataclasses
 
-        from mlxshard import pair
+        from shardly import pair
 
         return dataclasses.replace(pair.CLUSTER_DEFAULT, peer_override="peer@example.test")
 
     def test_refuses_when_the_peer_lacks_the_model(self, tmp_path):
-        from mlxshard import pair
+        from shardly import pair
 
         refused = pair._shard_preflight(
             self._cluster(), self._model(tmp_path), self._shell(present=False), 0.0
@@ -313,7 +313,7 @@ class TestShardPreflightChecksThePeer:
 
     def test_the_refusal_names_the_sync_command(self, tmp_path):
         """The message must say what to DO — the old failure said nothing useful."""
-        from mlxshard import pair
+        from shardly import pair
 
         refused = pair._shard_preflight(
             self._cluster(), self._model(tmp_path), self._shell(present=False), 0.0
@@ -322,7 +322,7 @@ class TestShardPreflightChecksThePeer:
         assert tmp_path.name in refused.detail
 
     def test_proceeds_when_the_peer_has_the_model(self, tmp_path):
-        from mlxshard import pair
+        from shardly import pair
 
         # write_hostfile will fail without a real link; assert only that the peer
         # check itself did not refuse, by looking at the reason.
@@ -334,7 +334,7 @@ class TestShardPreflightChecksThePeer:
     def test_an_unanswerable_probe_does_not_refuse_the_start(self, tmp_path):
         """No agent answer must not block a launch that might work — the start
         itself fails loudly if the peer genuinely cannot load."""
-        from mlxshard import pair
+        from shardly import pair
 
         broken = self._shell(present=False, probe=None)
         refused = pair._shard_preflight(self._cluster(), self._model(tmp_path), broken, 0.0)
@@ -347,14 +347,14 @@ class TestShardPreflightChecksThePeer:
         right, but treating a real "absent" the same way meant the check never
         fired.
         """
-        from mlxshard import pair
+        from shardly import pair
 
         shell = self._shell(present=False, probe={"present": False})
         assert pair._peer_has_model(self._model(tmp_path), shell) is False
 
     def test_no_answer_means_unknown_and_must_not_refuse(self, tmp_path):
         """An unreachable agent is no answer, not a verdict."""
-        from mlxshard import pair
+        from shardly import pair
 
         shell = self._shell(present=False, probe=None)
         assert pair._peer_has_model(self._model(tmp_path), shell) is True

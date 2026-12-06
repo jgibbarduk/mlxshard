@@ -16,7 +16,8 @@ Hard-won invariants, each from a failure this pair actually produced:
    `mx.distributed.init` runs before the weights load, so rank 0 binds within
    seconds; a rank 1 that starts late burns its 5 connect attempts
    (`CONN_ATTEMPTS`, 1 s exponential) and reports ETIMEDOUT as if the cable
-   were faulty. `MLX_RING_SOURCE_IPS` pins the egress address on both ranks;
+   were faulty. `MLX_RING_SOURCE_IPS` (libmlx's own name) pins the egress address
+on both ranks;
    without it the kernel picks by route lookup and the SYN can leave on Wi-Fi.
 """
 
@@ -34,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-from . import api
+from . import api, config
 from .config import (
     API_HOST,
     LAMQ_PY,
@@ -53,7 +54,7 @@ from .config import (
     model_type_of,
 )
 from .shell import (
-    MLX_WORKING_SET_PROBE,
+    SHARDLY_WORKING_SET_PROBE,
     PROBE_BUDGETS,
     Shell,
     last_integer_line,
@@ -69,21 +70,21 @@ SWAP_DANGER = 0.80
 
 #: How the idle-eviction supervisor appears in `ps`. The pattern is matched
 #: against argv, so it must name the module invocation, and both launchers use
-#: one: the LaunchAgent runs `python -m mlxshard.supervisor --idle N`, the CLI
-#: subcommand runs `python -m mlxshard.cli supervisor`. The dots are escaped so a
+#: one: the LaunchAgent runs `python -m shardly.supervisor --idle N`, the CLI
+#: subcommand runs `python -m shardly.cli supervisor`. The dots are escaped so a
 #: path cannot match -- unescaped, `.` is a wildcard and `vim
-#: src/mlxshard/supervisor.py` read as a live supervisor, which made
+#: src/shardly/supervisor.py` read as a live supervisor, which made
 #: `supervisor_running()` return True and silently turn `use`/`serve` into no-ops.
 #:
-#: The console script (`.venv/bin/mlxshard supervisor`) carries no `-m`, so the
-#: second arm covers it. That arm REQUIRES a slash before `mlxshard`, because a
-#: bare two-token match (`rg mlxshard supervisor`, `man mlxshard supervisor`)
+#: The console script (`.venv/bin/shardly supervisor`) carries no `-m`, so the
+#: second arm covers it. That arm REQUIRES a slash before `shardly`, because a
+#: bare two-token match (`rg shardly supervisor`, `man shardly supervisor`)
 #: would read as a live supervisor, and `find_leaks` treats a running server
 #: beside one as an orphan that `kill_leaks` then kills. A PATH lookup always
 #: yields a pathed argv0, so requiring the slash loses no real invocation.
 SUPERVISOR_PATTERN = (
-    r"(^|[ /])-m +(mlxshard\.supervisor|mlxshard\.cli +supervisor)( |$)"
-    r"|(^|[ /])[^ ]*/mlxshard +supervisor( |$)"
+    r"(^|[ /])-m +(shardly\.supervisor|shardly\.cli +supervisor)( |$)"
+    r"|(^|[ /])[^ ]*/shardly +supervisor( |$)"
 )
 
 #: KV-cache quantization, passed to the server shim. 8-bit roughly halves KV
@@ -147,8 +148,8 @@ PROMPT_CACHE_BYTES = str(3 * 1024**3)
 #: completed at 128 with zero OOM. It does not remove the wall — 46,026 still OOM'd,
 #: at 36,992 (289 x 128) — so 128 is a larger window, not an unbounded one.
 #: Overridable because the right value depends on the model and the pair:
-#:   MLX_PREFILL_STEP=128 mlxshard serve MODEL
-PREFILL_STEP_SIZE = os.environ.get("MLX_PREFILL_STEP", "256").strip() or "256"
+#:   SHARDLY_PREFILL_STEP=128 shardly serve MODEL
+PREFILL_STEP_SIZE = config._env("PREFILL_STEP", "256").strip() or "256"
 
 
 @dataclass
@@ -237,7 +238,7 @@ def _unconfirmed_stop_detail(result: KillResult, cluster: Cluster | None = None)
         f"could not confirm rank 1 stopped: {result.detail}. Starting now could "
         f"bind a second ring. Check the peer with `ssh {peer} "
         f"pgrep -fl mlx_lm.server`, or make the peer agent answer "
-        f"(`mlxshard agent status`)."
+        f"(`shardly agent status`)."
     )
 
 
@@ -413,7 +414,7 @@ def _may_hold_a_ring(mode: str) -> bool:
     where this process launches rank 1 and forms a ring, so a survivor would meet
     the new one there and bind a second ring. A single-Mac start never launches a
     peer process and never joins a ring, so an unreachable peer cannot conflict
-    with it — and refusing there made a supported install (`MLX_PEER` set, agent
+    with it — and refusing there made a supported install (`SHARDLY_PEER` set, agent
     never adopted) unable to start any model at all. A stale local holder is
     still caught by the ring-port check that follows.
     """
@@ -469,7 +470,7 @@ def peer_start(
     return StartResult(
         False,
         "rank 1 exited immediately; its output is in the ssh session's log, not "
-        "on the peer — see the peer's own process list with `mlxshard ps`",
+        "on the peer — see the peer's own process list with `shardly ps`",
         time.time() - started,
     )
 
@@ -507,7 +508,7 @@ def local_working_set() -> int:
         Shell(),
         f"{shlex.quote(str(VENV_PY))} -",
         timeout=PROBE_BUDGETS["memory"],
-        stdin=MLX_WORKING_SET_PROBE,
+        stdin=SHARDLY_WORKING_SET_PROBE,
     )
     return last_integer_line(result.stdout)
 
@@ -618,7 +619,7 @@ def swap_pressure() -> float:
     AT the line, not over it: every consumer tests `>= SWAP_DANGER`, so this
     halves the advertised window and warns before a load, but no gate refuses to
     start. A format nobody has seen degrades to "conservative and loud", never to
-    "mlxshard will not run".
+    "shardly will not run".
     """
     measured = swap_used_fraction()
     return SWAP_DANGER if measured is None else measured
@@ -777,12 +778,12 @@ def is_sharded(mode: str) -> bool:
 
 
 def _pipeline_override() -> bool | None:
-    """`MLX_FORCE_PIPELINE=0|1` as an explicit answer, else None.
+    """`SHARDLY_FORCE_PIPELINE=0|1` as an explicit answer, else None.
 
     Only `task bench:pipeline` sets it: that comparison must run both arms on one
     model, including the arm the architecture check would refuse.
     """
-    forced = os.environ.get("MLX_FORCE_PIPELINE", "").strip()
+    forced = config._env("FORCE_PIPELINE").strip()
     return (forced == "1") if forced in ("0", "1") else None
 
 
@@ -799,7 +800,7 @@ def plan_from_facts(facts: dict, *, fits: bool, peer: bool = True) -> str:
 
     `peer` is whether a second Mac is configured. A model that does not fit here
     and would shard fine is `no-peer`, not `unsupported`: one of those is fixed
-    by setting `MLX_PEER`, and reporting them the same way would tell a
+    by setting `SHARDLY_PEER`, and reporting them the same way would tell a
     single-Mac user their model is impossible when it is not.
     """
     if fits:
@@ -829,7 +830,7 @@ def serve_plan(
     `ps`: both ask "what would starting this do?", and the launcher answers it
     with the same two inputs — `_serving_mode`, then whether the architecture
     implements `pipeline()` (via `plan_from_facts`, which also owns the
-    `MLX_FORCE_PIPELINE` override).
+    `SHARDLY_FORCE_PIPELINE` override).
 
     `facts` lets a caller that already holds a `capability_table` row skip the
     probe; `list` passes one per model from a single bulk probe. `peer` defaults
@@ -910,7 +911,7 @@ def rank0_command(cluster: Cluster, model_path: str, *, mode: str = "single") ->
 
     Runs upstream `mlx_lm.server` directly: as of mlx-lm 0.32.2 it has native
     `--kv-bits`, `--kv-group-size` and `--quantized-kv-start`, which is exactly
-    what `mlxshard.server_shim` patched in by hand on 0.31.3.
+    what `shardly.server_shim` patched in by hand on 0.31.3.
 
     KV quantization is skipped for MLA architectures. `glm4_moe_lite`'s attention
     calls `.swapaxes` on what `cache.update_and_fetch` returns, but
@@ -1052,7 +1053,7 @@ def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> 
     # $HOME-relative, not absolute: the peer may have a different home path,
     # and rank 0 must not bake its own path into rank 1's command. Derived from
     # cluster.hostfile so a non-default hostfile is still honoured, rather than
-    # hardcoding ~/mlx-cluster/hosts.json and silently ignoring the cluster.
+    # hardcoding ~/shardly-cluster/hosts.json and silently ignoring the cluster.
     hostfile = "$HOME/" + str(cluster.hostfile).replace(str(HOME) + "/", "", 1)
 
     # A plain `env VAR=... python ...` command, deliberately: remote_detached
@@ -1092,7 +1093,7 @@ def write_hostfile(cluster: Cluster, shell: Shell) -> str:
             f"{cluster.local_iface} has an address"
         )
     if not cluster.peer_configured:
-        raise RuntimeError("no peer configured: set MLX_PEER to the second Mac's ssh target")
+        raise RuntimeError("no peer configured: set SHARDLY_PEER to the second Mac's ssh target")
     theirs = _peer_address(cluster)
     if not theirs:
         raise RuntimeError(
@@ -1209,7 +1210,7 @@ def start(
     exceeds ~750 tokens (measured crossover 690-760, cache defeated), because
     sharding loses on short prompts -- every token crosses Thunderbolt -- and
     wins once prefill dominates: 1.77s vs 1.70s at 950 tokens, 6.79s vs 5.45s
-    at 3.5k. A model too large for one Mac always shards. `MLX_MODE_BY=fit`
+    at 3.5k. A model too large for one Mac always shards. `SHARDLY_MODE_BY=fit`
     restores the older size-only rule.
     """
     shell = shell or Shell(cluster)
@@ -1371,7 +1372,7 @@ def _server_env(cluster: Cluster, mode: str) -> dict[str, str]:
     """Environment for rank 0, with this repo importable and the rank set.
 
     PYTHONPATH is set explicitly rather than inherited: the server runs
-    `python -m mlxshard.server_shim`, and a launch from another directory
+    `python -m shardly.server_shim`, and a launch from another directory
     would otherwise fail with ModuleNotFoundError *after* the model had already
     been unloaded.
 
@@ -1464,9 +1465,9 @@ def _shard_preflight(
         return StartResult(
             False,
             "cannot shard: no peer is configured, and this model does not fit "
-            "this Mac alone. Set MLX_PEER to the second Mac's ssh target "
-            "(e.g. MLX_PEER=me@10.0.0.2) and copy the weights there with "
-            "`mlxshard sync mirror`, or pick a model that fits one Mac.",
+            "this Mac alone. Set SHARDLY_PEER to the second Mac's ssh target "
+            "(e.g. SHARDLY_PEER=me@10.0.0.2) and copy the weights there with "
+            "`shardly sync mirror`, or pick a model that fits one Mac.",
             time.time() - started,
         )
 
@@ -1474,8 +1475,8 @@ def _shard_preflight(
         name = Path(model_path).name
         return StartResult(
             False,
-            f"the peer does not have {name}. Sync it first: mlxshard sync mirror "
-            f"(mlxshard sync status lists what is missing).",
+            f"the peer does not have {name}. Sync it first: shardly sync mirror "
+            f"(shardly sync status lists what is missing).",
             time.time() - started,
         )
 
@@ -1739,9 +1740,9 @@ def _supervisor_pids() -> set[int]:
 def supervisor_running() -> bool:
     """True when the idle-eviction supervisor owns the client port.
 
-    Matched on both module invocations: the CLI entry (`python -m mlxshard.cli
+    Matched on both module invocations: the CLI entry (`python -m shardly.cli
     supervisor`) and the module path used by the LaunchAgent, which is the form
-    the plist writes. Matching only `mlxshard.supervisor` missed every supervisor
+    the plist writes. Matching only `shardly.supervisor` missed every supervisor
     started through the CLI -- measured here 2026-11-29, a supervisor running for
     9+ minutes returned False, which made `find_leaks` treat a supervised pair as
     unsupervised.

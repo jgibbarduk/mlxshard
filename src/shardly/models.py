@@ -24,7 +24,7 @@ from . import api, pair
 from .pair import SHARD_RANK_BUDGET
 from .config import (
     CLUSTER_DEFAULT,
-    MLX_ALLOW_PATTERNS,
+    SHARDLY_ALLOW_PATTERNS,
     VENV_PY,
     Cluster,
     entry_path,
@@ -33,7 +33,7 @@ from .config import (
 )
 from .registry import ModelEntry
 from .shell import (
-    MLX_WORKING_SET_PROBE,
+    SHARDLY_WORKING_SET_PROBE,
     PROBE_BUDGETS,
     Shell,
     int_field,
@@ -188,7 +188,7 @@ ACTIVATION_RESERVE_BYTES = 1_073_741_824
 #: arithmetic claims.
 SHARD_PREFILL_CEILING = 32_000
 
-#: Ceiling when `MLX_PREFILL_STEP` is lowered, which raises the wall by shrinking
+#: Ceiling when `SHARDLY_PREFILL_STEP` is lowered, which raises the wall by shrinking
 #: transient attention memory per step. Measured at step 128: a 40,030-token prompt
 #: completed with zero OOM against failures at every step-256 setting, and 46,026
 #: still OOM'd at 36,992. 40,000 is the largest size actually proven at 128.
@@ -350,12 +350,12 @@ def _wanted(path: str) -> bool:
     """True when MLX's allowlist would download this file."""
     from fnmatch import fnmatchcase
 
-    return any(fnmatchcase(path, pattern) for pattern in MLX_ALLOW_PATTERNS)
+    return any(fnmatchcase(path, pattern) for pattern in SHARDLY_ALLOW_PATTERNS)
 
 
 def _patterns(plan: PullPlan) -> list[str]:
     """Exact filenames to fetch, or the glob allowlist when nothing was resolved."""
-    return list(plan.files) or list(MLX_ALLOW_PATTERNS)
+    return list(plan.files) or list(SHARDLY_ALLOW_PATTERNS)
 
 
 def download(plan: PullPlan, *, local_dir=None) -> str:
@@ -405,7 +405,7 @@ def verify_complete(name: str, revision: str, *, repo: str = "", local_dir=None)
         )
     target = local_dir or model_dir(name)
     indexed = _local_index_shards(target)
-    patterns = sorted(indexed) if indexed else list(MLX_ALLOW_PATTERNS)
+    patterns = sorted(indexed) if indexed else list(SHARDLY_ALLOW_PATTERNS)
     try:
         snapshot_download(
             repo,
@@ -606,7 +606,7 @@ def local_working_set_of(python: str, shell: Shell | None = None) -> int:
         shell or Shell(),
         f"{shlex.quote(python)} -",
         timeout=PROBE_BUDGETS["memory"],
-        stdin=MLX_WORKING_SET_PROBE,
+        stdin=SHARDLY_WORKING_SET_PROBE,
     )
     return last_integer_line(result.stdout)
 
@@ -842,7 +842,7 @@ def _effective_prefill_step(configured: str) -> int:
     """The prefill step the model server is ACTUALLY running with.
 
     The ceiling is a function of this number, and the configured value is not it:
-    `MLX_PREFILL_STEP` is read at import, so a server started before the export
+    `SHARDLY_PREFILL_STEP` is read at import, so a server started before the export
     (or by a different shell) runs at 256 while every later `context_budget` call
     in this process believes 128. That direction is the dangerous one — it
     advertises the 40k step-128 ceiling for a server whose measured wall is 32k,

@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import image, pair, proc
-from mlxshard.config import VENV_PY
+from shardly import image, pair, proc
+from shardly.config import VENV_PY
 
 #: Resolved once: the checkpoint is 9.4 GB and mflux is not in the tool env.
 CHECKPOINT = Path.home() / "mlx-cluster" / "models" / "qwen-image-2.1-turbo-q4"
@@ -261,7 +261,7 @@ class TestGenerateSurfacesTheRealCause:
 
     def test_exit_zero_without_a_result_line_is_still_a_failure(self, monkeypatch):
         self._stub(monkeypatch, returncode=0, stdout="done\n", stderr="")
-        with pytest.raises(image.GenerationFailed, match="no MLXSHARD_RESULT line"):
+        with pytest.raises(image.GenerationFailed, match="no SHARDLY_RESULT line"):
             image.generate(
                 "/py", "/m", prompt="p", out="/a.png", width=512, height=512, steps=8, seed=1
             )
@@ -335,10 +335,10 @@ def test_the_child_source_compiles_in_the_serving_interpreter(tmp_path):
 
 
 def test_the_tool_env_still_does_not_import_mflux():
-    """The module-level import list is the reason `mlxshard --help` works in a
+    """The module-level import list is the reason `shardly --help` works in a
     tool env that has no mflux, no PIL and no mlx."""
     code = (
-        "import sys; import mlxshard.image; "
+        "import sys; import shardly.image; "
         "bad = [m for m in ('mflux', 'mlx', 'PIL') if m in sys.modules]; "
         "print(bad); sys.exit(1 if bad else 0)"
     )

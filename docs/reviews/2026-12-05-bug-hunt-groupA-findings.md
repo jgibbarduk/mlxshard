@@ -1,15 +1,17 @@
 # Bug hunt: Group A (pair lifecycle / supervisor): 2026-12-05
 
-Scope: `src/mlxshard/pair.py`, `src/mlxshard/supervisor.py`,
-`src/mlxshard/launchd.py`, `src/mlxshard/shell.py`. Read-only: no source edits,
+Scope: `src/shardly/pair.py`, `src/shardly/supervisor.py`,
+`src/shardly/launchd.py`, `src/shardly/shell.py`. Read-only: no source edits,
 no services started/stopped, nothing killed. Every `file:line` was read in the
 file at HEAD `aa4d7c4`.
 
 Dynamic checks used this machine's live supervisor (`pid 40936`, launchd job
-`local.mlxshard.supervisor`)` allow-private-domain, its supervised upstream on `127.0.0.1:8421`, the
-peer's ssh holder, the real `~/mlx-cluster/logs/supervised.log`, and throwaway
-processes under `/tmp` for `pgrep`/`pkill`/`subprocess` semantics. Findings that
-are reasoned from code but not directly observed carry `[INFERENCE]`.
+`local.mlxshard.supervisor` — the legacy label, `dev.shardly.supervisor` since  # allow-private-domain: records the label in force on the day
+2026-12-06)` allow-private-domain, its supervised upstream on `127.0.0.1:8421`,
+the peer's ssh holder, the real `~/shardly-cluster/logs/supervised.log`, and
+throwaway processes under `/tmp` for `pgrep`/`pkill`/`subprocess` semantics.
+Findings that are reasoned from code but not directly observed carry
+`[INFERENCE]`.
 
 Ordered by severity. Schema:
 `id, file:line, description, severity, confidence, evidence, repro/verification`.
@@ -29,10 +31,10 @@ correctness, and together they defeat the supervisor's whole purpose) → **A2**
 **A11**, **A12**, **A13** (usability, latent today).
 
 ### A1: the repair probe goes through the client port and resets the idle clock, so idle eviction never fires in shard mode
-**file:line** `src/mlxshard/supervisor.py:292-294` (the probe), `src/mlxshard/pair.py:1247-1252`
-(`api.chat`), `src/mlxshard/config.py:486` (`api_base`), `src/mlxshard/supervisor.py:523,538`
-(`idle.begin()` / `idle.end()`), `src/mlxshard/supervisor.py:256-260` (loop order),
-`src/mlxshard/supervisor.py:94-97` (`Idle.end` writes `last_activity`).
+**file:line** `src/shardly/supervisor.py:292-294` (the probe), `src/shardly/pair.py:1247-1252`
+(`api.chat`), `src/shardly/config.py:486` (`api_base`), `src/shardly/supervisor.py:523,538`
+(`idle.begin()` / `idle.end()`), `src/shardly/supervisor.py:256-260` (loop order),
+`src/shardly/supervisor.py:94-97` (`Idle.end` writes `last_activity`).
 
 **severity** correctness (the documented product behaviour "unloads after N seconds idle" never happens) / performance (a one-token completion every 5 s, forever)
 **confidence** high (code); medium that it is the *only* cause of the observed non-eviction
@@ -85,7 +87,7 @@ against this machine's registry).
 
 **repro/verification sketch** Run the supervisor on a sharded model, send one
 completion, then stop. Watch `supervised.log`: a `POST /v1/chat/completions`
-appears every ~6 s. Run `mlxshard ps` and observe the model still resident well
+appears every ~6 s. Run `shardly ps` and observe the model still resident well
 past `--idle`. Unit-level: monkeypatch `pair.is_wedged` to assert it is *called*
 on an idle healthy pair (it is), and note that `api.chat` resolves to
 `CLUSTER_DEFAULT.api_port`, i.e. the proxy's own listener.
@@ -93,11 +95,11 @@ on an idle healthy pair (it is), and note that `api.chat` resolves to
 ---
 
 ### A2: `Supervisor.start()` treats any HTTP 200 on the upstream port as "our model started", so a foreign listener is adopted and survives eviction forever
-**file:line** `src/mlxshard/supervisor.py:158-203` (no upstream-port check, then
-`_await_health(self.upstream, ...)`), `src/mlxshard/supervisor.py:433-446`
-(`_await_health` asks only the port), `src/mlxshard/supervisor.py:138-139`
-(`running()` is `self._process.poll() is None`), `src/mlxshard/supervisor.py:230-234`
-(`evict` gates on `running()`), `src/mlxshard/supervisor.py:525-526` (start again
+**file:line** `src/shardly/supervisor.py:158-203` (no upstream-port check, then
+`_await_health(self.upstream, ...)`), `src/shardly/supervisor.py:433-446`
+(`_await_health` asks only the port), `src/shardly/supervisor.py:138-139`
+(`running()` is `self._process.poll() is None`), `src/shardly/supervisor.py:230-234`
+(`evict` gates on `running()`), `src/shardly/supervisor.py:525-526` (start again
 on every request).
 
 **severity** correctness (a model the supervisor no longer tracks keeps 8421, keeps the weights resident, and cannot be unloaded by the thing whose job is unloading)
@@ -121,7 +123,7 @@ There is no `_port_free(self.upstream)` precheck anywhere in `start()` (contrast
 *something else* already listens on 8421: an earlier supervisor instance's
 child, or one whose `Popen` was overwritten: the newly spawned rank 0 dies with
 `OSError: [Errno 48] Address already in use` (present twice in
-`~/mlx-cluster/logs/supervised.log`, at 13:23:16 and 19:53:01, each followed by
+`~/shardly-cluster/logs/supervised.log`, at 13:23:16 and 19:53:01, each followed by
 `GET /health … 200` from the *old* server), `_await_health` sees the old
 server's 200, and `start()` returns `True` while `self._process` points at a
 corpse. `running()` is then `False` (poll() != None), so `evict()` is a no-op
@@ -150,7 +152,7 @@ sequence: restart supervisor → orphan still holds 8421 → new child dies on
 ---
 
 ### A2b: the supervisor installs no SIGTERM handler and spawns its server with `start_new_session=True`, so `launchctl bootout` / `kill` leaves the model server running on 8421 (hypothesis A2, concrete mechanism)
-**file:line** `src/mlxshard/supervisor.py:648-662` (only `KeyboardInterrupt`/`finally`), `src/mlxshard/shell.py:253-268` (`spawn`, `start_new_session=True` at 265), `src/mlxshard/launchd.py:397-400` (`_bootout` → SIGTERM), `src/mlxshard/supervisor.py:198-203` (the health-wait that then adopts it).
+**file:line** `src/shardly/supervisor.py:648-662` (only `KeyboardInterrupt`/`finally`), `src/shardly/shell.py:253-268` (`spawn`, `start_new_session=True` at 265), `src/shardly/launchd.py:397-400` (`_bootout` → SIGTERM), `src/shardly/supervisor.py:198-203` (the health-wait that then adopts it).
 
 **severity** correctness (evict/restart of the supervisor does not unload the model; the weights stay resident and the next supervisor adopts a server it cannot manage)
 **confidence** high for the code path; high that it produced the observed bind failures
@@ -170,7 +172,7 @@ finally:
     supervisor.stop()
 ```
 
-`grep -n "import signal\|SIGTERM" src/mlxshard/supervisor.py` → none (only
+`grep -n "import signal\|SIGTERM" src/shardly/supervisor.py` → none (only
 `agent.py:40,614` installs SIGTERM handling). Python's default SIGTERM action
 terminates the process *without* unwinding, so `supervisor.stop()` never runs : 
 verified directly: a child with a `try/finally` writing a file, sent
@@ -197,37 +199,37 @@ Fix shape: install a SIGTERM handler that sets `_stopping` and runs `stop()` (or
 ---
 
 ### A3: `supervisor_running()` matches on an unanchored regex with `.` wildcards, so unrelated processes are read as a supervisor and `use`/`serve` silently do nothing
-**file:line** `src/mlxshard/pair.py:72` (`SUPERVISOR_PATTERN`), `src/mlxshard/pair.py:1362-1378`
-(`supervisor_running`), `src/mlxshard/pair.py:1381-1407` (`_supervisor_children`),
-consumers `src/mlxshard/cli.py:708-716` and `:820-822` (hand-off), `:831-846`
+**file:line** `src/shardly/pair.py:72` (`SUPERVISOR_PATTERN`), `src/shardly/pair.py:1362-1378`
+(`supervisor_running`), `src/shardly/pair.py:1381-1407` (`_supervisor_children`),
+consumers `src/shardly/cli.py:708-716` and `:820-822` (hand-off), `:831-846`
 (`_hand_to_supervisor`).
 
-**severity** correctness (a wrong `True` turns `mlxshard use`/`serve` into a silent no-op, and exempts unrelated pids from leak detection)
+**severity** correctness (a wrong `True` turns `shardly use`/`serve` into a silent no-op, and exempts unrelated pids from leak detection)
 **confidence** high
 
 **evidence**
 
 ```python
 # pair.py:72
-SUPERVISOR_PATTERN = "mlxshard.supervisor|mlxshard.cli supervisor"
+SUPERVISOR_PATTERN = "shardly.supervisor|shardly.cli supervisor"
 ```
 
 `pgrep -f` compiles this as a regex, so every `.` matches any character and
 there is no anchor. Controlled test (throwaway processes under `/tmp`):
 
 ```
-$ pgrep -fl "mlxshard.supervisor|mlxshard.cli supervisor"
-40936 … -m mlxshard.supervisor --idle 300          # real
-51188 vim /x/mlxshard/supervisor.py 4              # FALSE POSITIVE
-51189 tail -f /tmp/mlxshard/supervisor.log 4       # FALSE POSITIVE
-51194 python -m mlxshard.supervisor 4
-51195 python -m mlxshard.cli supervisor 4
+$ pgrep -fl "shardly.supervisor|shardly.cli supervisor"
+40936 … -m shardly.supervisor --idle 300          # real
+51188 vim /x/shardly/supervisor.py 4              # FALSE POSITIVE
+51189 tail -f /tmp/shardly/supervisor.log 4       # FALSE POSITIVE
+51194 python -m shardly.supervisor 4
+51195 python -m shardly.cli supervisor 4
 ```
 
-and the escaped form `mlxshard[.]supervisor` matched only the three real
+and the escaped form `shardly[.]supervisor` matched only the three real
 spellings, confirming `.` (not anchoring) is the cause. The false positive is
-reachable in ordinary use: `vim src/mlxshard/supervisor.py`, `grep -rn …
-mlxshard/supervisor`, `tail -f …/supervisor.log`.
+reachable in ordinary use: `vim src/shardly/supervisor.py`, `grep -rn …
+shardly/supervisor`, `tail -f …/supervisor.log`.
 
 False positive consequence: `cmd_use`/`cmd_serve` (cli.py:708, 820) take the
 hand-off branch, which calls `_hand_to_supervisor` → `pair.stop()` and
@@ -237,34 +239,34 @@ success. `_supervisor_children` (1387-1407) likewise treats the editor's
 children as "owned by the supervisor" and excludes them from leak detection.
 
 False negative: measured and then disproven by the same experiment: the console
-entry `mlxshard supervisor` (`[project.scripts]`, pyproject.toml:39) was
-returned by the unescaped pattern (`77239 mlxshard supervisor --idle 300`),
-because the `.` between `mlxshard` and `supervisor` matches the space. It is
+entry `shardly supervisor` (`[project.scripts]`, pyproject.toml:39) was
+returned by the unescaped pattern (`77239 shardly supervisor --idle 300`),
+because the `.` between `shardly` and `supervisor` matches the space. It is
 matched *by accident*: escaping the dot alone drops it (`pgrep -f
-"mlxshard[.]supervisor|mlxshard[.]cli supervisor"` returned only 40936 and
-`python -m mlxshard.cli supervisor`). So the correct fix must add an explicit
+"shardly[.]supervisor|shardly[.]cli supervisor"` returned only 40936 and
+`python -m shardly.cli supervisor`). So the correct fix must add an explicit
 console-script alternative; a naive escape would introduce the false negative:
-`(^|/)mlxshard supervisor\b` matched it when added. The false negative is
+`(^|/)shardly supervisor\b` matched it when added. The false negative is
 therefore latent in *any* regex-tightening fix, not present today.
 
 **repro/verification sketch** The pgrep invocations above, run against
-throwaway processes: with `vim /x/mlxshard/supervisor.py`, `tail -f
-/tmp/mlxshard/supervisor.log`, and `exec -a "mlxshard supervisor --idle 300"
+throwaway processes: with `vim /x/shardly/supervisor.py`, `tail -f
+/tmp/shardly/supervisor.log`, and `exec -a "shardly supervisor --idle 300"
 sleep` live, the unescaped pattern returned all three plus the real supervisor;
 the escaped form returned only the real supervisor and `python -m
-mlxshard.cli supervisor`. Fix shape: anchor and escape and add the console form,
-e.g. `(^|/)(python -m )?mlxshard[.]supervisor\b|mlxshard[.]cli supervisor\b|(^|/)mlxshard supervisor\b`.
+shardly.cli supervisor`. Fix shape: anchor and escape and add the console form,
+e.g. `(^|/)(python -m )?shardly[.]supervisor\b|shardly[.]cli supervisor\b|(^|/)shardly supervisor\b`.
 
 ---
 
 ### A4: every `/health` read of the client port cold-starts the model, so `ps`, `doctor`, `find_leaks` and `media` load 15.7 GiB as a side effect; and `find_leaks`' early return hides orphans whenever the upstream is unhealthy
-**file:line** `src/mlxshard/supervisor.py:510-529` (all non-control requests go
-through `start()`), `src/mlxshard/supervisor.py:198-203` + `:427` (`start`
+**file:line** `src/shardly/supervisor.py:510-529` (all non-control requests go
+through `start()`), `src/shardly/supervisor.py:198-203` + `:427` (`start`
 returns as soon as the *upstream* answers `/health`, which upstream answers
-before the weights load), `src/mlxshard/api.py:98-104` (`healthy` → client port),
-`src/mlxshard/pair.py:1273-1285` (`status` → `healthy`), `src/mlxshard/pair.py:1491-1496`
-(`find_leaks` early return), `src/mlxshard/cli.py:435-441`, `:478`, `:1197-1200`,
-`src/mlxshard/media.py:187-195`.
+before the weights load), `src/shardly/api.py:98-104` (`healthy` → client port),
+`src/shardly/pair.py:1273-1285` (`status` → `healthy`), `src/shardly/pair.py:1491-1496`
+(`find_leaks` early return), `src/shardly/cli.py:435-441`, `:478`, `:1197-1200`,
+`src/shardly/media.py:187-195`.
 
 **severity** correctness (a "read" probe loads a 15.7 GiB model: the supervisor exists to avoid exactly that: and a leak check that is supposed to be diagnostic starts the thing it is checking for)
 **confidence** high for the cold start (code path is unconditional); high for the early return
@@ -325,7 +327,7 @@ healthy server plus a second orphan reports "none leaked".
 **repro/verification sketch** With the supervisor up and no model loaded,
 `curl -s http://127.0.0.1:8420/health` and then watch `supervised.log` for
 `Starting httpd` plus a multi-minute prompt-processing run; `ps` shows a new
-`mlx_lm.server`. `mlxshard ps` does the same (`pair.status` → `api.healthy`), so
+`mlx_lm.server`. `shardly ps` does the same (`pair.status` → `api.healthy`), so
 merely inspecting an idle pair loads the model. For the leak half, SIGSTOP the
 upstream (health 503) with a stray local server present and call `find_leaks`:
 `[]`. Fix shape: special-case `GET /health` (and `/v1/models`) to answer from
@@ -335,9 +337,9 @@ table, not the API.
 ---
 
 ### A5: `kill_leaks` kills by blanket pattern plus a peer kill, not by the pids it reported, so a live supervised pair can be torn down for one local orphan
-**file:line** `src/mlxshard/pair.py:1528-1536` (`kill_leaks`),
-`src/mlxshard/pair.py:1497-1500` (own child excluded from the list),
-`src/mlxshard/shell.py:389-391` (`peer_kill`), callers `src/mlxshard/cli.py:707`,
+**file:line** `src/shardly/pair.py:1528-1536` (`kill_leaks`),
+`src/shardly/pair.py:1497-1500` (own child excluded from the list),
+`src/shardly/shell.py:389-391` (`peer_kill`), callers `src/shardly/cli.py:707`,
 `:819`, `:864-865`, `:1244-1248`.
 
 **severity** correctness (a healthy model and its peer rank 1 are killed without being reported; an in-flight request is lost)
@@ -373,8 +375,8 @@ orphan; `kill_leaks` → the supervisor's child and the peer rank 1 are gone too
 ---
 
 ### A6: TOCTOU in `_repair_if_collapsed`: `in_flight` is sampled once, then a request arriving during the 10 s probe is read as "hung", and the pair is killed
-**file:line** `src/mlxshard/supervisor.py:286-298`, `src/mlxshard/pair.py:1234-1260`
-(`expect_idle` turns a timeout into `True`), `src/mlxshard/supervisor.py:223-228`
+**file:line** `src/shardly/supervisor.py:286-298`, `src/shardly/pair.py:1234-1260`
+(`expect_idle` turns a timeout into `True`), `src/shardly/supervisor.py:223-228`
 (the kill that follows).
 
 **severity** correctness (a healthy pair and an in-flight generation are destroyed)
@@ -417,8 +419,8 @@ or re-check `in_flight` after a failed probe before killing.
 ---
 
 ### A7: a wedged *single-Mac* model is never repaired
-**file:line** `src/mlxshard/supervisor.py:281-282` (`self._mode != "shard"` gate),
-`src/mlxshard/supervisor.py:240-260` (the loop), `src/mlxshard/config.py:267-268`
+**file:line** `src/shardly/supervisor.py:281-282` (`self._mode != "shard"` gate),
+`src/shardly/supervisor.py:240-260` (the loop), `src/shardly/config.py:267-268`
 (the documented "generation thread died → 404 until restarted").
 
 **severity** correctness (the repair path is the only automatic recovery; a one-Mac install has none)
@@ -448,8 +450,8 @@ justified; the `_mode` half is not.
 ---
 
 ### A8: `_read_request` trusts `Content-Length` with no size cap
-**file:line** `src/mlxshard/supervisor.py:565-577` (header cap only at 552-553),
-`src/mlxshard/supervisor.py:642-646` (non-loopback bind is a supported option).
+**file:line** `src/shardly/supervisor.py:565-577` (header cap only at 552-553),
+`src/shardly/supervisor.py:642-646` (non-loopback bind is a supported option).
 
 **severity** security (memory exhaustion on the unauthenticated client port)
 **confidence** medium (needs a client that sends/holds a large body; loopback-only by default)
@@ -489,7 +491,7 @@ at a stated maximum and answer 413.
 ---
 
 ### A9: `launchd._launchctl` runs without a timeout
-**file:line** `src/mlxshard/launchd.py:402-422`; callers `:284` (`bootstrap`),
+**file:line** `src/shardly/launchd.py:402-422`; callers `:284` (`bootstrap`),
 `:299` (`print`), `:397-400` (`bootout`).
 
 **severity** usability (a hung `launchctl` hangs `doctor`, `autostart status/install`, `agent status/install` indefinitely)
@@ -511,7 +513,7 @@ existing convention.
 ---
 
 ### A10: `weights_bytes` returns 0 on any `OSError` mid-walk, inverting the single/shard decision
-**file:line** `src/mlxshard/pair.py:385-391`, used by `fit_report` (`:421`)
+**file:line** `src/shardly/pair.py:385-391`, used by `fit_report` (`:421`)
 and `_serving_mode` (`:1067`, decision at `:1089-1090`); the supervisor calls
 `_serving_mode` at `supervisor.py:412-421`.
 
@@ -549,7 +551,7 @@ return 0 when nothing could be stat'ed.
 ---
 
 ### A11: `peer_kill` reports "gone" when it merely cannot ask
-**file:line** `src/mlxshard/pair.py:230-244`, `src/mlxshard/shell.py:366-387`
+**file:line** `src/shardly/pair.py:230-244`, `src/shardly/shell.py:366-387`
 (`peer_running` returns False when the agent cannot answer).
 
 **severity** usability (a false "rank 1 is gone" hides a live peer process)
@@ -577,15 +579,15 @@ verification (`pkill` exit 0 ≠ dead). Callers currently ignore the value
 the same "probe answers one question, callers read another" class the file's
 docstrings are built around.
 
-**repro/verification sketch** Point `MLX_PEER` at an unreachable host with the
+**repro/verification sketch** Point `SHARDLY_PEER` at an unreachable host with the
 token file present; `pair.peer_kill()` returns True in ~0 s while the peer's
 rank 1 (if it exists) is untouched.
 
 ---
 
 ### A12: `_state_command` takes `head -1` of `pgrep`, which can be the local ssh wrapper rather than the server
-**file:line** `src/mlxshard/pair.py:170-185` (`pgrep -f … | head -1`),
-`:200-208` (`local_state`), `src/mlxshard/agent.py:299-300` (`/state` uses
+**file:line** `src/shardly/pair.py:170-185` (`pgrep -f … | head -1`),
+`:200-208` (`local_state`), `src/shardly/agent.py:299-300` (`/state` uses
 `local_state`).
 
 **severity** usability (a wrong pid/model is reported as this Mac's rank 1)
@@ -595,7 +597,7 @@ rank 1 (if it exists) is untouched.
 mlx_lm.server … --model …`), verifiably:
 
 ```
-$ pgrep -f "mlx_lm.server|mlxshard.server_shim"
+$ pgrep -f "mlx_lm.server|shardly.server_shim"
 40538 … -m mlx_lm.server …        # real
 41054 … -m mlx_lm.server …        # real
 41076 ssh -o BatchMode=yes … python -m mlx_lm.server … --model …   # wrapper
@@ -618,9 +620,9 @@ filtering on `comm`; `_state_command` did not.
 ---
 
 ### A13: `live_ranks`/`local_running` count the ssh holder as "this Mac has a server"
-**file:line** `src/mlxshard/pair.py:1288-1296`, `src/mlxshard/shell.py:109-134`;
-consumers `src/mlxshard/cli.py:784`, `src/mlxshard/sync.py:281`,
-`src/mlxshard/media.py:187-195`.
+**file:line** `src/shardly/pair.py:1288-1296`, `src/shardly/shell.py:109-134`;
+consumers `src/shardly/cli.py:784`, `src/shardly/sync.py:281`,
+`src/shardly/media.py:187-195`.
 
 **severity** usability (one-shots and prune refuse, and `media` claims "a stopped pair still holds memory", on a Mac whose only matching process is an ssh client holding no weights)
 **confidence** high (reproduced)
@@ -630,7 +632,7 @@ consumers `src/mlxshard/cli.py:784`, `src/mlxshard/sync.py:281`,
 today:
 
 ```
-$ pgrep -f "mlx_lm.server|mlxshard.server_shim"
+$ pgrep -f "mlx_lm.server|shardly.server_shim"
 40538, 41054, 41076
 $ ps -o comm= -p 41076
 ssh
@@ -710,9 +712,9 @@ call. (It does leave the grandchild running; no caller in these files uses
 (A9), not in the model spawn.
 
 ### Historical bug check: `SUPERVISOR_PATTERN` missing a supervisor spelling: DISPROVEN for the two spellings it names
-The live launchd job runs `python -m mlxshard.supervisor --idle 300`
+The live launchd job runs `python -m shardly.supervisor --idle 300`
 (`launchctl print` output), which the pattern matches (verified: pid 40936), and
-`python -m mlxshard.cli supervisor` matches directly. The console script
-`mlxshard supervisor` is also matched, but only by accident: the `.` wildcard
+`python -m shardly.cli supervisor` matches directly. The console script
+`shardly supervisor` is also matched, but only by accident: the `.` wildcard
 matches the space. The real defect in this predicate is the unanchored dot
 (recorded as A3), not a missing alternative.

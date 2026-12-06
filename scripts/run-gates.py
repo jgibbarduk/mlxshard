@@ -3,7 +3,7 @@
 
 Why this exists rather than `python3 -m pytest` in the hook: the hook runs under
 whatever `python3` PATH resolves to (here, Homebrew 3.15), which has no pytest.
-The project's interpreter is the serving venv at `~/mlxshard/.venv`, and a
+The project's interpreter is the serving venv at `~/shardly/.venv`, and a
 pre-commit hook must not assume it exists — a fresh clone, or a machine that has
 not run `shardly install` yet, would then be unable to commit anything.
 
@@ -24,7 +24,7 @@ from pathlib import Path
 #: Candidate interpreters, most correct first. `MLXSHARD_PYTEST_PY` overrides.
 CANDIDATES = [
     os.environ.get("MLXSHARD_PYTEST_PY", ""),
-    str(Path.home() / "mlxshard" / ".venv" / "bin" / "python"),
+    str(Path.home() / "shardly" / ".venv" / "bin" / "python"),
     sys.executable,
 ]
 

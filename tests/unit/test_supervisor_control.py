@@ -24,10 +24,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from mlxshard import config
-from mlxshard import control
-from mlxshard import supervisor as sup
-from mlxshard.config import Cluster
+from shardly import config
+from shardly import control
+from shardly import supervisor as sup
+from shardly.config import Cluster
 
 
 def _free_port() -> int:
@@ -141,7 +141,7 @@ def control_server(tmp_path, monkeypatch):
     monkeypatch.setattr(sup, "_resident_mode", lambda path: "single")
     monkeypatch.setattr(sup, "_supervised_argv", lambda c, p, port, *, mode="single": ["stub"])
     monkeypatch.setattr(sup, "_await_health", lambda *a, **k: True)
-    monkeypatch.setattr("mlxshard.pair._server_env", lambda c, m: {}, raising=False)
+    monkeypatch.setattr("shardly.pair._server_env", lambda c, m: {}, raising=False)
 
     # A SMALL NON-ZERO idle, so eviction is LIVE in every control test. An
     # `idle_seconds=0` fixture disables eviction entirely and made the suite
@@ -365,7 +365,7 @@ class TestControlAuth:
         supervisor, port, _model, _token = control_server
 
         def boom() -> bool:
-            raise RuntimeError("no verified model — run: mlxshard test <name>")
+            raise RuntimeError("no verified model — run: shardly test <name>")
 
         monkeypatch.setattr(supervisor, "start", boom)
         status, payload = _post_control(port, {"action": "start"}, token="control-token")

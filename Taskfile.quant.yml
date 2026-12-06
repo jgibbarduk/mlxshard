@@ -71,7 +71,7 @@ tasks:
         echo "  HTTP $code"
         if [ "$code" != 200 ]; then
           echo '  -> no root config: this repo needs a tier subfolder, which'
-          echo '     `mlxshard pull` cannot handle yet. Use quant:prebuilt.'
+          echo '     `shardly pull` cannot handle yet. Use quant:prebuilt.'
         fi
 
   # ─── Path 1: download an existing MLX tier ───────────────────────────────────
@@ -142,7 +142,7 @@ tasks:
         name=${2:-{{.QUANT_NAME}}}
         tier=${3:-bf16}
         dest="{{.MODELS_DIR}}/$name"
-        src="$HOME/mlx-cluster/sources/$name"
+        src="$HOME/shardly-cluster/sources/$name"
         # A literal `$HOME` in one of these means go-task did not expand a var
         # (it happens when a template sits inside single quotes) and 11 GB of
         # weights lands in a directory named "$HOME" that git will happily take.
@@ -165,7 +165,7 @@ tasks:
         {{.PY}} - <<'PY'
         import json, os, pathlib, sys, urllib.request
         sys.path.insert(0, os.environ.get("SRC_DIR", "src"))
-        from mlxshard import pair
+        from shardly import pair
 
         bits, group = int(os.environ["BITS"]), int(os.environ["GROUP"])
         mode = os.environ["MODE"]
@@ -255,7 +255,7 @@ tasks:
         SRC='{{.ROOT_DIR}}/src' DEST="$dest" {{.PY}} - <<'PY'
         import json, os, pathlib, sys
         sys.path.insert(0, os.environ["SRC"])
-        from mlxshard import pair
+        from shardly import pair
 
         d = pathlib.Path(os.environ["DEST"])
         # Ask the library, never re-derive the budget: one constant, one place.
@@ -270,7 +270,7 @@ tasks:
         else:
             print(f"  DOES NOT fit: {-r['headroom_gib']:.2f} GiB over -> sharded only")
         PY
-        echo 'Next: mlxshard test '"$name"
+        echo 'Next: shardly test '"$name"
 
   # ─── Path 3: accuracy recovery on an existing quantized model ────────────────
 
@@ -316,4 +316,4 @@ tasks:
         echo
         echo '== result'
         du -sh "$out" | sed 's/^/  /'
-        echo 'Next: mlxshard test '"$name"'-dwq'
+        echo 'Next: shardly test '"$name"'-dwq'

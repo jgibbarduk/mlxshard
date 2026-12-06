@@ -53,7 +53,7 @@ from . import launchd, pair, sync
 #: has no dist metadata and must not crash the server over a cosmetic header.
 def _version() -> str:
     try:
-        return importlib.metadata.version("mlxshard")
+        return importlib.metadata.version("shardly")
     except importlib.metadata.PackageNotFoundError:
         return "source"
 
@@ -92,7 +92,7 @@ class _Token:
 
     The default path is resolved at CALL time from `config`, never bound as a
     default argument: a default argument freezes the import-time value, so a
-    `/reload` after `MLX_AGENT_TOKEN` (or the config constant) changed would
+    `/reload` after `SHARDLY_AGENT_TOKEN` (or the config constant) changed would
     re-read the old file and report success. That is precisely the
     re-invocable-config property this holder exists to provide.
     """
@@ -157,7 +157,7 @@ class AgentHandler(BaseHTTPRequestHandler):
     """
 
     timeout = 10
-    server_version = f"mlxshard-agent/{_VERSION}"
+    server_version = f"shardly-agent/{_VERSION}"
     sys_version = ""
 
     # --- plumbing ---------------------------------------------------------
@@ -439,13 +439,13 @@ class AgentHandler(BaseHTTPRequestHandler):
                     503,
                     "the supervisor is not running; its launchd job is "
                     "KeepAlive false, so it is not restarted automatically — "
-                    "fix: mlxshard autostart install (or log in again)",
+                    "fix: shardly autostart install (or log in again)",
                 )
             else:
                 self._fail(
                     504,
                     f"the supervisor did not answer within {budget:.0f}s; the "
-                    "operation may still be running — check: mlxshard ps",
+                    "operation may still be running — check: shardly ps",
                 )
             return
         if result.ok:

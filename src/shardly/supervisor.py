@@ -263,7 +263,7 @@ class Supervisor:
         `pair.start` does it: inside an ssh session this process holds open,
         after rank 0 is listening. Without that the supervisor only ever started
         rank 0, so an autostarted sharded model could not form a ring at all —
-        `mlxshard ps` showed "rank 1 is down" forever, and nothing could bring it
+        `shardly ps` showed "rank 1 is down" forever, and nothing could bring it
         up because the supervisor owned the port.
 
         Ordered exactly like `pair.start`: spawn rank 0, wait for the ring
@@ -284,7 +284,7 @@ class Supervisor:
                 # rather than a missing setting.
                 raise RuntimeError(
                     "the resident model does not fit this Mac and no peer is "
-                    "configured to shard it across: set MLX_PEER to the second "
+                    "configured to shard it across: set SHARDLY_PEER to the second "
                     "Mac's ssh target, or pick a model that fits here"
                 )
             self._mode = mode
@@ -555,12 +555,12 @@ def _resident_path() -> str:
     if len(verified) == 1:
         return str(weights_dir(verified[0].path or verified[0].name))
     if not verified:
-        raise RuntimeError("no verified model — run: mlxshard test <name>")
+        raise RuntimeError("no verified model — run: shardly test <name>")
     if chosen:
         raise RuntimeError(
-            f"the recorded default {chosen!r} is not in the registry — run: mlxshard use <name>"
+            f"the recorded default {chosen!r} is not in the registry — run: shardly use <name>"
         )
-    raise RuntimeError("several verified models and no default recorded — run: mlxshard use <name>")
+    raise RuntimeError("several verified models and no default recorded — run: shardly use <name>")
 
 
 def _model_named_in_omp() -> str:
@@ -608,9 +608,9 @@ def _supervised_argv(
     `0.0.0.0` for a non-supervised LAN launch. The supervisor only ever forwards
     to `127.0.0.1:<port>` — it is the authenticated-in-nothing client port, not
     the model — so a supervised upstream has no reason to be reachable off this
-    Mac. Without the pin, `MLX_API_HOST=0.0.0.0` left over from an old setup would
+    Mac. Without the pin, `SHARDLY_API_HOST=0.0.0.0` left over from an old setup would
     silently publish the unauthenticated `mlx_lm.server` on every interface.
-    A non-supervised `mlxshard use` still honours `MLX_API_HOST`; that is the
+    A non-supervised `shardly use` still honours `SHARDLY_API_HOST`; that is the
     user's explicit choice and is documented in `config.API_HOST`.
 
     A packed LookAtMyQuant checkpoint is not `mlx_lm.server` at all: it decodes in
@@ -769,7 +769,7 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     `/health` is answered WITHOUT starting the model. This port is unauthenticated
     (`auth: none` in the client's provider block) and is polled by every liveness
     check, so a health read that loaded 15.7 GiB turned a monitor into a trigger:
-    `mlxshard ps`, `doctor`, `api.healthy` and the repair probe each cold-started
+    `shardly ps`, `doctor`, `api.healthy` and the repair probe each cold-started
     the model. The contract clients already rely on is:
     * child running — the upstream's own answer is passed through (200 healthy,
       its 503 otherwise), so a sharded pair with a dead rank 1 still reads 503;
@@ -886,7 +886,7 @@ def _answer_metadata(
         {
             "error": {
                 "message": "supervisor is up but no model is loaded; send a "
-                "completion request to load it, or run: mlxshard use <name>"
+                "completion request to load it, or run: shardly use <name>"
             }
         }
     ).encode("utf-8")
@@ -1075,10 +1075,10 @@ def run(idle: float = 300.0, host: str = "127.0.0.1") -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Entry point for `python -m mlxshard.supervisor`.
+    """Entry point for `python -m shardly.supervisor`.
 
     Kept as a module entry point because launchd starts this as a long-lived
-    daemon with a ProgramArguments list; routing it through the `mlxshard`
+    daemon with a ProgramArguments list; routing it through the `shardly`
     console script would make the plist depend on PATH resolution, and a job
     that fails to launch is a silent autostart failure.
 

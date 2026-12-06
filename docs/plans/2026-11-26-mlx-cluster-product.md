@@ -8,7 +8,7 @@ Research: `docs/research/2026-11-26-mlx-cluster-product-research.md`
 |---|---|
 | Model residency when a different model is requested | **Restart the pair** (~20 s). One model resident, guaranteed; no Metal OOM. |
 | Verification before omp may use a model | All five: both ranks agree, generates coherently, real tool call parses, long prompt survives, per-rank memory fits with KV headroom. |
-| Where downloaded models live | **Both Macs, same path** — `~/mlx-cluster/models/<Name>` resolves identically (local symlink, peer real dir), required because the model path travels through the collective. |
+| Where downloaded models live | **Both Macs, same path** — `~/shardly-cluster/models/<Name>` resolves identically (local symlink, peer real dir), required because the model path travels through the collective. |
 | Command surface | ollama's basic usage: `pull`, `list`, `rm`, `run`, `ps`, `show`, `serve`, `stop`, plus `test` and `use`. |
 
 ## Design in one paragraph
@@ -46,7 +46,7 @@ the only model id upstream maps to the configured weights.
 Single Python CLI (no bash quoting hazards across ssh). Pure functions for
 registry/paths/render; thin imperative shell for subprocess + ssh.
 
-- Model registry file `~/mlx-cluster/registry.json`: `{name: {repo, path, verified_at, gates}}`.
+- Model registry file `~/shardly-cluster/registry.json`: `{name: {repo, path, verified_at, gates}}`.
 - `serve <name>`: stop both ranks, launch upstream `mlx_lm.server` on rank 0 and
   rank 1 with identical `--model`, wait for readiness, assert both alive.
 - `stop`, `ps`, `list`, `show`, `rm`.
@@ -99,8 +99,8 @@ registry/paths/render; thin imperative shell for subprocess + ssh.
 |---|---|---|---|
 | `serve.sh` passed Qwen3-32B weights under `--served-model-name glm4` | "glm4" ran the wrong model | Deleted; the CLI derives one path from one name | `test_both_ranks_get_a_byte_identical_model_path` |
 | Rank 1 launched without `--served-model-name` | rank 1 treated a normal request as a switch → different collectives → permanent hang | Deleted with the custom server; upstream broadcasts identically to both ranks | — (surface removed) |
-| `~/mlx-cluster/hosts.json` held stale link-local `169.254.x` addresses | MLX failed with `Couldn't bind socket (error: 49)`, which reads like a missing Thunderbolt link | `pair.write_hostfile` discovers live addresses from the interfaces on every start | `test_start_rewrites_hostfile_instead_of_trusting_a_stale_one` |
-| `~/mlx-cluster/backends` did not exist | `FileNotFoundError` on the venv interpreter | Symlinked into place; `VENV_PY` points at the cluster path | — (environment) |
+| `~/shardly-cluster/hosts.json` held stale link-local `169.254.x` addresses | MLX failed with `Couldn't bind socket (error: 49)`, which reads like a missing Thunderbolt link | `pair.write_hostfile` discovers live addresses from the interfaces on every start | `test_start_rewrites_hostfile_instead_of_trusting_a_stale_one` |
+| `~/shardly-cluster/backends` did not exist | `FileNotFoundError` on the venv interpreter | Symlinked into place; `VENV_PY` points at the cluster path | — (environment) |
 | A stuck rank 0 kept :5555 bound across a restart | same misleading error 49 | `start` refuses with the port holder named | — |
 
 ## Revision: serving mode (after measurement)

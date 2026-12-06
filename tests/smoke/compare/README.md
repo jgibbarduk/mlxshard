@@ -8,7 +8,7 @@ answer that merely looks plausible scores zero.
 python tests/smoke/compare/run.py --a <model> --b <model>
 ```
 
-Both models must be verified. Each is served in turn with `mlx use`, so the pair
+Both models must be verified. Each is served in turn with `shardly use`, so the pair
 stops and starts between candidates, and `--mode single` is forced so the two
 candidates are measured on identical terms — one machine each, no rank waiting
 on a peer. (The original reason recorded here was that GLM's MLA attention

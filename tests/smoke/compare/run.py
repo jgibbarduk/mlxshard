@@ -24,8 +24,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 sys.path.insert(0, str(REPO / "src"))
 
-from mlxshard import api, pair  # noqa: E402
-from mlxshard.config import CLUSTER_DEFAULT  # noqa: E402
+from shardly import api, pair  # noqa: E402
+from shardly.config import CLUSTER_DEFAULT  # noqa: E402
 
 TASKS = [
     (
@@ -65,7 +65,7 @@ def serve(name: str, mode: str = "") -> bool:
 
 
 def _path_for(name: str) -> Path:
-    from mlxshard.config import model_dir
+    from shardly.config import model_dir
 
     return model_dir(name)
 

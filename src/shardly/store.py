@@ -1,11 +1,11 @@
 """One way to rewrite a shared JSON file.
 
-Four files under `~/mlx-cluster` are read-modify-written by short-lived CLI
+Four files under `~/shardly-cluster` are read-modify-written by short-lived CLI
 processes: the registry, `removed.json`, `defaults.json` and omp's models file.
 Every one of them used to do its own `path.with_suffix(".tmp")` + `replace`, which
 has three failure modes that all read as data loss rather than as an error:
 
-* **One temp name for every writer.** Two `mlxshard` commands writing at once
+* **One temp name for every writer.** Two `shardly` commands writing at once
   interleave in the same `registry.tmp`; whichever renames second publishes a
   half-written file, and `load_registry` reads that as "nothing was ever
   verified".

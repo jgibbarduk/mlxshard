@@ -58,7 +58,7 @@ reports for the run's largest request:
 
 The same 20,679-token window therefore failed at 31.5k and worked at 18.1k on
 *identical weights* — the requirement belongs to the client's config, which
-`mlxshard` cannot see. That is why `use` warns rather than refuses.
+`shardly` cannot see. That is why `use` warns rather than refuses.
 
 Confirmed end to end after trimming: `omp -p --model mlx-shard/default_model
 "Reply with exactly: GLM_OMP_OK"` → `GLM_OMP_OK`, through the pipelined pair.
@@ -179,7 +179,7 @@ line for the run, sum the distinct totals, and report the largest.
 
 ## gpt-oss-20b: fast, and not an agent (yet)
 
-Measured on this pair after `mlxshard pull mlx-community/gpt-oss-20b-MXFP4-Q4`
+Measured on this pair after `shardly pull mlx-community/gpt-oss-20b-MXFP4-Q4`
 (11.2 GB, fits one Mac):
 
 | Gate | Result |
@@ -254,8 +254,8 @@ supervised server made the pair look healthy. It now compares parentage: a
 server whose parent is not the supervisor is a leak, however healthy the pair is.
 
 **`supervisor_running()` matched the wrong command line.** It grepped for
-`mlxshard.supervisor`, the spelling the LaunchAgent uses, but a supervisor
-started by hand is `python -m mlxshard.cli supervisor`. A supervisor that had
+`shardly.supervisor`, the spelling the LaunchAgent uses, but a supervisor
+started by hand is `python -m shardly.cli supervisor`. A supervisor that had
 been up for nine minutes reported False. Both spellings are now
 `SUPERVISOR_PATTERN`.
 

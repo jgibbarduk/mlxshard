@@ -1,5 +1,5 @@
 [project]
-name = "mlxshard"
+name = "shardly"
 version = "0.1.0"
 description = "Run one MLX model on your Mac, or pipeline-sharded across two, and point coding agents at it"
 readme = "README.md"
@@ -19,7 +19,7 @@ classifiers = [
 ]
 
 # The tool itself is nearly dependency-free by design: every third-party import in
-# the package is function-local, so `mlxshard --help`, `list`, `ps`, `stop` and
+# the package is function-local, so `shardly --help`, `list`, `ps`, `stop` and
 # `doctor` run on a bare interpreter. huggingface_hub is needed only by the pull
 # paths, and is pinned exactly because `uv tool install` does NOT read uv.lock --
 # it re-resolves from these lower bounds on install day.
@@ -37,11 +37,11 @@ Issues = "https://gitlab.com/devbytesuk/shardly/-/issues"
 Documentation = "https://shardly.dev/docs/"
 
 [project.scripts]
-mlxshard = "mlxshard.cli:main"
-# The site, the docs and every example use `shardly`. Without this entry point
-# `uv tool install` puts only `mlxshard` on PATH, so the second command a reader
-# types fails. One `main`, two names: the distribution stays `mlxshard`.
-shardly = "mlxshard.cli:main"
+shardly = "shardly.cli:main"
+# The old command, kept as a console-script alias so an existing shell history,
+# alias or script does not break on the rename. It is the same `main`, and it
+# goes away once the deprecation in `cli.main` is.
+mlxshard = "shardly.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
@@ -93,8 +93,8 @@ requires = ["uv_build>=0.13.10,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# Source lives in src/mlxshard/ (uv's own recommended layout), so the defaults apply.
-module-name = "mlxshard"
+# Source lives in src/shardly/ (uv's own recommended layout), so the defaults apply.
+module-name = "shardly"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]

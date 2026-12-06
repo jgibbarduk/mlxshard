@@ -96,7 +96,7 @@ one read for consistency rather than five patch notes.
 ## Resolution (commit `a00a4ee`)
 
 Controller-verified after the last edit: **657 passed** (`pytest tests/unit -q`, 150 s),
-`ruff check src tests` clean, and `mlxshard agent start` against no supervisor exits **1**
+`ruff check src tests` clean, and `shardly agent start` against no supervisor exits **1**
 on stderr with an empty stdout (no success claimed).
 
 ### The real bug this review found
@@ -121,7 +121,7 @@ asserts `not should_evict()`, and drives one tick with real `evict` replaced by
 |---|---|
 | S1 bearer duplication | one `launchd.bearer_ok(headers, path, expected)`; **exactly one `compare_digest` in `src/`** (verified by grep) |
 | S2 control catch-all | both `start()` and `evict()` wrapped, plus the branch guarded; 503 with the text |
-| S4 dishonest budgets | `START_BUDGET = 2*STARTUP_TIMEOUT + 60`, `STOP_BUDGET ≈ 181 s`, derived where the waits are; `Result.refused` set only on `ConnectionRefusedError`; timeout → **504 "may still be running — check `mlxshard ps`"**; refused → 503 naming the real remedy (`autostart install`, not "launchd owns it") |
+| S4 dishonest budgets | `START_BUDGET = 2*STARTUP_TIMEOUT + 60`, `STOP_BUDGET ≈ 181 s`, derived where the waits are; `Result.refused` set only on `ConnectionRefusedError`; timeout → **504 "may still be running — check `shardly ps`"**; refused → 503 naming the real remedy (`autostart install`, not "launchd owns it") |
 | GET /control proxied | matched on path alone; non-POST → **405**, never forwarded to the model |
 | `ACTIONS` decorative | replaced by `HANDLERS: dict[str, Callable]`; the 400 message is built from its keys |
 | port test shadowed | asserts pairwise distinctness of clients/upstream/agent/ring/**bench 8423** first, then the derivations |
@@ -136,7 +136,7 @@ asserts `not should_evict()`, and drives one tick with real `evict` replaced by
 
 ### Routed, not fixed
 
-`mlxshard stop` (direct rank kill) and `mlxshard agent stop` (the supervised path) are two
+`shardly stop` (direct rank kill) and `shardly agent stop` (the supervised path) are two
 true answers to "stop the model" with different safety properties. Reconciling them is a
 behaviour change with its own review; `agent stop`'s help now says which is supervised.
 

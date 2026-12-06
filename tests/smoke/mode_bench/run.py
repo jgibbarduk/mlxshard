@@ -37,7 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "src"))
 
-from mlxshard.config import CLUSTER_DEFAULT, model_dir  # noqa: E402
+from shardly.config import CLUSTER_DEFAULT, model_dir  # noqa: E402
 
 API = f"{CLUSTER_DEFAULT.api_base}/v1/chat/completions"
 HEALTH = f"{CLUSTER_DEFAULT.api_base}/health"
@@ -158,7 +158,7 @@ def serve(model: str, mode: str, *, pipeline: bool | None = None) -> bool:
     pipelined sharding against tensor-parallel on the same model.
     """
     subprocess.run(
-        [sys.executable, "-m", "mlxshard.cli", "stop"],
+        [sys.executable, "-m", "shardly.cli", "stop"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -168,7 +168,7 @@ def serve(model: str, mode: str, *, pipeline: bool | None = None) -> bool:
     if pipeline is not None:
         env = {**_os.environ, "MLX_FORCE_PIPELINE": "1" if pipeline else "0"}
     subprocess.Popen(
-        [sys.executable, "-m", "mlxshard.cli", "serve", model, "--mode", mode],
+        [sys.executable, "-m", "shardly.cli", "serve", model, "--mode", mode],
         cwd=ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -411,8 +411,8 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not importlib.util.find_spec("mlxshard"):
-        print(f"mlxshard not importable from {ROOT / 'src'}", file=sys.stderr)
+    if not importlib.util.find_spec("shardly"):
+        print(f"shardly not importable from {ROOT / 'src'}", file=sys.stderr)
         return 2
     if not model_dir(args.model).exists():
         print(f"model not on disk: {model_dir(args.model)}", file=sys.stderr)

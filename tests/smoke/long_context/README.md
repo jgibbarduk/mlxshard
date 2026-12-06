@@ -5,7 +5,7 @@ when the bug sits tens of thousands of tokens back?** Passing the `context` gate
 only proves a prompt of that length completes, not that the model can use it.
 
 ```sh
-mlx use <name>                                   # serve a verified model
+shardly use <name>                               # serve a verified model
 task smoke:longctx                               # ~9 min, ~52k-token prompt
 ```
 
@@ -55,7 +55,7 @@ suite went green. ~9 min per run, dominated by prefill at 256 tokens/step.
 
 - **Memory pressure is inherited.** Repeat runs leave the compressor holding many
   GiB, and the next 52k prefill then OOMs at ~26k tokens looking exactly like a
-  config regression. `mlx stop`, wait, then rerun. 16 GiB free is comfortable.
+  config regression. `shardly stop`, wait, then rerun. 16 GiB free is comfortable.
 - **A pass is not a quality verdict.** One task, one seeded corpus. It shows the
   model can retrieve and repair at depth; it says little about how reliably it
   does so over ten consecutive turns.

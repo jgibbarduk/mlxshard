@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import config
+from shardly import config
 
 
 @pytest.fixture
@@ -107,7 +107,7 @@ class TestIsDeletable:
 
 @pytest.fixture
 def cli_modules(models):
-    from mlxshard import cli
+    from shardly import cli
 
     return cli
 
@@ -195,8 +195,8 @@ class TestDeleteOnPeerAndDrafter:
 
 def test_cmd_rm_refuses_the_root_before_scans_for_a_drafter(models, tmp_path, monkeypatch):
     """`drafter_for` iterates `resolved.parent`; a root target scans the cluster."""
-    from mlxshard import cli, packed
-    from mlxshard.registry import ModelEntry
+    from shardly import cli, packed
+    from shardly.registry import ModelEntry
 
     scanned: list[object] = []
     monkeypatch.setattr(packed, "drafter_for", lambda target: scanned.append(target) or None)
@@ -209,8 +209,8 @@ def test_cmd_rm_refuses_the_root_before_scans_for_a_drafter(models, tmp_path, mo
 
 
 def test_cmd_rm_refuses_a_symlink_entry_that_resolves_to_the_root(models, tmp_path, monkeypatch):
-    from mlxshard import cli
-    from mlxshard.registry import ModelEntry
+    from shardly import cli
+    from shardly.registry import ModelEntry
 
     link = tmp_path / "entry-link"
     link.symlink_to(models)
@@ -246,8 +246,8 @@ def prune_env(tmp_path, monkeypatch):
     """Temp models root, temp tombstone file, and a peer that is not serving."""
     from dataclasses import replace
 
-    from mlxshard import pair as pair_mod
-    from mlxshard import sync
+    from shardly import pair as pair_mod
+    from shardly import sync
 
     root = tmp_path / "models"
     root.mkdir()
@@ -331,8 +331,8 @@ class TestPeerPullUsesTheChosenFiles:
     """
 
     def _run(self, monkeypatch, files):
-        from mlxshard import cli
-        from mlxshard.models import PullPlan
+        from shardly import cli
+        from shardly.models import PullPlan
 
         sent: dict[str, str] = {}
 
