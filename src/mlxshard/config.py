@@ -147,7 +147,11 @@ AGENT_TOKEN_FILE = Path(os.environ.get("MLX_AGENT_TOKEN") or CLUSTER / "agent.to
 
 #: launchd label for the per-node agent. Distinct from the supervisor's so both
 #: services can be installed at once.
-AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "net.dingous.mlxshard-agent")
+#:
+#: Reverse-DNS in a domain the project actually controls (`shardly.dev`), so no
+#: third party's namespace is claimed and nothing ties the service to one
+#: person's private domain.
+AGENT_LABEL = os.environ.get("MLX_AGENT_LABEL", "dev.shardly.agent")
 
 #: Optional explicit target for the peer's agent: `host[:port]`, NOT a URL, e.g.
 #: `MLX_AGENT_URL=10.99.0.2:8422`. `MLX_PEER` is an ssh target, and an ssh alias

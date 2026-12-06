@@ -35,9 +35,13 @@ from pathlib import Path
 
 from . import config, store
 
-#: Reverse-DNS label. `local.` is not a registrable domain, so no third party's
-#: namespace is claimed and nothing ties the agent to one person's domain.
-LABEL = "local.mlxshard.supervisor"
+#: Reverse-DNS label in the project's own domain (`shardly.dev`). A registrable
+#: domain the project controls, so no third party's namespace is claimed.
+#:
+#: `local.mlxshard.supervisor` was the previous spelling. `local.` is not a  # allow-private-domain
+#: registrable TLD, so it could never collide, but it also did not match the
+#: agent's naming and read as an accident rather than a convention.
+SUPERVISOR_LABEL = "dev.shardly.supervisor"
 #: Where the supervisor writes its own stdout. Aliases `config.SUPERVISOR_LOG` so
 #: the launchd service and a manual `mlxshard supervisor` run land in ONE file —
 #: they previously wrote to `~/Library/Logs/` and `~/mlx-cluster/logs/`
@@ -45,12 +49,19 @@ LABEL = "local.mlxshard.supervisor"
 #: process was started.
 LOG = config.SUPERVISOR_LOG
 
-#: The label an earlier release used for the agent service. The installer
-#: (`install_agent`) sweeps it (bootout + unlink) so a renamed service cannot
-#: leave two agents fighting over the port. It is the only label in
-#: `SWEEPABLE_LABELS`; the supervisor's current label is a different service the
-#: user may be running deliberately and is never swept.
-LEGACY_AGENT_LABEL = "net.dingous.mlx-supervisor"
+#: Program arguments that identify a service this tool owns, regardless of the
+#: label it was installed under. A rename changes the label but never the entry
+#: point, so this is the stable identity: any plist whose `ProgramArguments`
+#: launches one of these is ours to remove, and nothing else is.
+#:
+#: The alternative — naming each retired label — hardcodes a string per rename
+#: and leaves the source carrying vocabulary that no longer belongs anywhere.
+OURS_ARGV = (
+    ("-m", "mlxshard.supervisor"),
+    ("-m", "mlxshard.agent"),
+    ("mlxshard", "supervisor"),
+    ("mlxshard", "agent"),
+)
 
 #: Every plist this module writes is 0600. launchd reads it as the user, so the
 #: tighter mode costs nothing, and one constant beats a mode per call site.
@@ -272,8 +283,8 @@ def supervisor(repo: Path, python: Path, idle_seconds: int = DEFAULT_IDLE_SECOND
     from .supervisor import EXIT_TIMEOUT
 
     return Service(
-        label=LABEL,
-        plist=_launch_agents() / f"{LABEL}.plist",
+        label=SUPERVISOR_LABEL,
+        plist=_launch_agents() / f"{SUPERVISOR_LABEL}.plist",
         log=LOG,
         keep_alive=False,
         program=[str(python), "-m", "mlxshard.supervisor", "--idle", str(idle_seconds)],
@@ -314,6 +325,12 @@ def install(service: Service) -> Installed:
     to have to guess at. `bootout` stays best-effort (a job that was never
     loaded is the normal first-install case).
     """
+    # A renamed service must not outlive the rename: the old supervisor would
+    # keep :8420 bound while this one fails to start. Every stale plist this tool
+    # owns is removed before the new one is written. Idempotent, so a fresh
+    # machine pays one `launchctl bootout` that reports "not loaded".
+    for stale in stale_plists():
+        sweep_stale(stale)
     service.log.parent.mkdir(parents=True, exist_ok=True)
     service.plist.parent.mkdir(parents=True, exist_ok=True)
     store.write_bytes_atomic(service.plist, render(service), PLIST_MODE)
@@ -347,7 +364,10 @@ def status(service: Service) -> tuple[bool, str]:
 
 
 def install_agent(repo: Path, python: Path) -> Installed:
-    """The installer behind `agent install`: sweep, token, peer, load.
+    """The installer behind `agent install`: token, peer, then load.
+
+    The legacy-label sweep happens inside `install()`, so this path and
+    `autostart --action install` share one migration and cannot drift.
 
     The token is minted HERE, never at agent start: two agents booting together
     must not mint two tokens and de-authenticate each other. The peer is recorded
@@ -357,7 +377,6 @@ def install_agent(repo: Path, python: Path) -> Installed:
     """
     from . import config
 
-    sweep_stale(LEGACY_AGENT_LABEL)
     ensure_token()
     peer = config.peer_config()
     if peer or config.CLUSTER_CONFIG.exists():
@@ -409,27 +428,54 @@ def ensure_token(path: Path | None = None) -> Path:
         raise TokenRefused(f"refusing to replace {target}: {_reason}")
 
 
-#: The ONLY labels `sweep_stale` will ever remove. An allowlist, not "everything
-#: except these two": a label reaching the function from anywhere else — a
-#: future caller, a typo, a value read from a file — must be refused, and a
-#: blacklist of two known-good labels cannot express that.
-SWEEPABLE_LABELS = frozenset({LEGACY_AGENT_LABEL})
+def is_ours(plist: Path) -> bool:
+    """True when `plist` launches this tool, whoever installed it.
 
-
-def sweep_stale(label: str) -> bool:
-    """Boot out and delete an allowlisted legacy plist. True when it existed.
-
-    Refuses every label outside `SWEEPABLE_LABELS`: the current supervisor and
-    the agent are services the user may be running deliberately, and any other
-    label was never ours to delete. Idempotent — a second call finds nothing.
+    Content, not name: a service renamed in a later release is still ours, and a
+    service that merely shares our namespace is not. An unreadable or malformed
+    plist is not ours — a diagnostic must not delete something it cannot read.
     """
-    if label not in SWEEPABLE_LABELS:
+    try:
+        payload = plistlib.loads(plist.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError):
         return False
-    plist = _launch_agents() / f"{label}.plist"
-    existed = plist.exists()
+    argv = payload.get("ProgramArguments")
+    if not isinstance(argv, list):
+        return False
+    tokens = [str(a) for a in argv]
+    return any(
+        any(tokens[i : i + len(marker)] == list(marker) for i in range(len(tokens) - len(marker) + 1))
+        for marker in OURS_ARGV
+    )
+
+
+def sweep_stale(plist: Path) -> bool:
+    """Boot out and delete a stale plist belonging to this tool. True when removed.
+
+    Refuses anything `is_ours` does not recognise, and refuses the label this
+    process is currently installing: a running supervisor must not boot itself
+    out between writing its plist and loading it.
+    """
+    if not plist.exists() or not is_ours(plist):
+        return False
+    label = plist.stem
+    if label in (SUPERVISOR_LABEL, config.AGENT_LABEL):
+        return False
     _bootout(label)
     plist.unlink(missing_ok=True)
-    return existed
+    return True
+
+
+def stale_plists() -> list[Path]:
+    """Every plist in the LaunchAgents directory that belongs to this tool and is
+    not a current label. The one source of "what should be removed"."""
+    directory = _launch_agents()
+    current = {f"{SUPERVISOR_LABEL}.plist", f"{config.AGENT_LABEL}.plist"}
+    try:
+        entries = sorted(directory.glob("*.plist"))
+    except OSError:
+        return []
+    return [p for p in entries if p.name not in current and is_ours(p)]
 
 
 def _bootout(label: str) -> None:

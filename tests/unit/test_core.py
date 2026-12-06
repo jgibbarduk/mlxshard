@@ -219,7 +219,7 @@ class TestPairCommands:
         models with HTTP 200 and no error anywhere.
         """
         cluster = Cluster()
-        path = "/Users/you/mlx-cluster/models/Qwen3-14B-4bit"
+        path = "/Users/you/mlx-cluster/models/Qwen3-14B-4bit"  # allow-private-domain: placeholder
         rank0 = pair.rank0_command(cluster, path)
         rank1 = pair.rank1_command(cluster, path)
         assert rank0[rank0.index("--model") + 1] == path
@@ -823,7 +823,7 @@ class TestPromptCacheHoldsMoreThanOneConversation:
 
     def test_rank0_passes_the_entry_count(self):
         argv = pair.rank0_command(
-            pair.CLUSTER_DEFAULT, "/Users/you/mlx-cluster/models/Qwen3-14B-4bit", mode="single"
+            pair.CLUSTER_DEFAULT, "/Users/you/mlx-cluster/models/Qwen3-14B-4bit", mode="single"  # allow-private-domain: placeholder
         )
         at = argv.index("--prompt-cache-size") + 1
         assert argv[at] == pair.PROMPT_CACHE_ENTRIES
@@ -831,7 +831,7 @@ class TestPromptCacheHoldsMoreThanOneConversation:
     def test_rank1_passes_the_same_entry_count(self):
         """Both ranks must agree or the pair forms different caches."""
         cmd = pair.rank1_command(
-            pair.CLUSTER_DEFAULT, "/Users/you/mlx-cluster/models/Qwen3-14B-4bit", mode="shard"
+            pair.CLUSTER_DEFAULT, "/Users/you/mlx-cluster/models/Qwen3-14B-4bit"  # allow-private-domain: placeholder, mode="shard"
         )
         assert f"--prompt-cache-size {pair.PROMPT_CACHE_ENTRIES}" in cmd
 
