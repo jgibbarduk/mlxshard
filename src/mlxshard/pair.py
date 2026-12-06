@@ -197,18 +197,62 @@ def stop(shell: Shell | None = None) -> KillResult:
     return result
 
 
-def _unconfirmed_stop_detail(result: KillResult) -> str:
+def _stop_refusal(stopped: KillResult, mode: str, cluster: Cluster) -> str:
+    """Why this start must not proceed over `stopped`, or "" when it may.
+
+    Two ways a peer rank 1 blocks a start, and only one was ever checked. The
+    other is worse, because it is not a gap in knowledge but a fact:
+
+    * **Unconfirmed** (`unknown`) — the agent never answered. A survivor is
+      possible, so a start that joins the ring refuses rather than binding a
+      second one.
+    * **Confirmed live** (`gone` False, `unknown` False) — the peer answered and
+      its rank 1 survived SIGKILL. Starting now binds a second ring against a
+      process we know is there; the ring-port check cannot see it, because that
+      port is on this Mac.
+
+    Both only matter to `_may_hold_a_ring` modes. A single-Mac start launches no
+    peer process and joins no ring, so neither can conflict with it.
+    """
+    if stopped.gone or not _may_hold_a_ring(mode):
+        return ""
+    if stopped.unknown:
+        return _unconfirmed_stop_detail(stopped, cluster)
+    return _surviving_rank1_detail(stopped, cluster)
+
+
+def _unconfirmed_stop_detail(result: KillResult, cluster: Cluster | None = None) -> str:
     """The refusal a caller returns when it could not confirm rank 1 is gone.
 
     Naming the fix matters: "could not stop the peer" on its own reads as a
     broken cable, and the two real causes (no agent token on the peer, an agent
     that is down) both have a one-line check.
+
+    `cluster` is taken rather than read from `CLUSTER_DEFAULT`, so the message
+    names the peer the caller is actually using — it used to name the default
+    one even when the start was against another cluster.
     """
+    peer = (cluster or CLUSTER_DEFAULT).peer or "<peer>"
     return (
         f"could not confirm rank 1 stopped: {result.detail}. Starting now could "
-        f"bind a second ring. Check the peer with `ssh {CLUSTER_DEFAULT.peer or '<peer>'} "
+        f"bind a second ring. Check the peer with `ssh {peer} "
         f"pgrep -fl mlx_lm.server`, or make the peer agent answer "
         f"(`mlxshard agent status`)."
+    )
+
+
+def _surviving_rank1_detail(result: KillResult, cluster: Cluster | None = None) -> str:
+    """The refusal for a peer rank 1 CONFIRMED to have outlived SIGKILL.
+
+    Distinct from `_unconfirmed_stop_detail` on purpose: there is nothing to
+    check. The peer answered, so "make the agent answer" is not the fix — the
+    process has to go, by hand.
+    """
+    peer = (cluster or CLUSTER_DEFAULT).peer or "<peer>"
+    return (
+        f"rank 1 is still running on the peer ({result.detail}). Starting now "
+        f"would bind a second ring against a live rank 1. Kill it first with "
+        f"`ssh {peer} pkill -9 -f mlx_lm.server`, then retry."
     )
 
 
@@ -1204,17 +1248,16 @@ def start(
     _warn_swap(swap_used_fraction())
 
     stopped = stop(shell)
-    if stopped.unknown and _may_hold_a_ring(mode):
-        return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
-    if stopped.unknown:
-        # The peer's agent did not answer, so a rank 1 that outlived an earlier
-        # SHARDED run cannot be ruled out. A single-Mac start does not touch the
-        # ring, so it must not be refused over that -- but staying silent would
-        # let the survivor surprise the next sharded start, which is why this is
-        # said out loud and names the follow-up.
+    refusal = _stop_refusal(stopped, mode, cluster)
+    if refusal:
+        return StartResult(False, refusal, time.time() - started)
+    if not stopped.gone:
+        # Not refused (a single-Mac start), but not silent either: a peer rank 1
+        # that outlived a kill would surprise the next SHARDED start, and that
+        # is the start which refuses.
         log(
-            f"peer state unconfirmed ({stopped.detail}); starting anyway. "
-            "A sharded start will refuse until the peer answers"
+            f"peer rank 1 not confirmed stopped ({stopped.detail}); starting anyway. "
+            "A sharded start will refuse until it is gone"
         )
 
     # A previous run's rank 0 can survive a kill long enough to keep 5555 bound;
@@ -1251,10 +1294,11 @@ def start(
                 f"rank 0 never listened on {cluster.ring_port}; no peer was "
                 f"launched, see {RANK0_LOG}"
             )
-            if stopped.unknown:
+            if not stopped.gone:
                 # Already a failure, but say the ranks may not be clean: the
-                # next start's stop is the one that has to refuse.
-                detail += f" (and {_unconfirmed_stop_detail(stopped)})"
+                # next start's stop is the one that has to refuse. `unknown` and
+                # a confirmed survivor both mean an unclean peer.
+                detail += f" (and {_stop_refusal(stopped, mode, cluster)})"
             return StartResult(False, detail, time.time() - started)
         log("rank 1: joining")
         shell.remote_detached(rank1_command(cluster, model_path, mode=mode), timeout=60)
@@ -1305,8 +1349,9 @@ def _start_packed(
     _warn_swap(swap_used_fraction())
 
     stopped = stop(shell)
-    if stopped.unknown:
-        return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
+    refusal = _stop_refusal(stopped, "single", cluster)
+    if refusal:
+        return StartResult(False, refusal, time.time() - started)
 
     argv = packed.serve_argv(cluster, model_path, drafter=packed.drafter_for(model_path))
     log(f"this Mac: loading {model_path}")
@@ -1560,11 +1605,14 @@ def is_wedged(
 def restart(
     cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None, model_path: str = ""
 ) -> StartResult:
-    """Stop a wedged pair and start it again on the same weights."""
-    shell = shell or Shell(cluster)
-    stopped = stop(shell)
-    if stopped.unknown:
-        return StartResult(False, _unconfirmed_stop_detail(stopped), 0.0)
+    """Stop a wedged pair and start it again on the same weights.
+
+    The stop is `start`'s own: it runs `stop` first and decides from the outcome
+    via `_stop_refusal`, which needs the serving mode that only `start` resolves.
+    A second stop-and-refuse here had the same bug this ticket fixed
+    (unconditionally refusing a single-Mac start) and could disagree with it, so
+    there is one decision rather than two.
+    """
     return start(cluster, model_path, shell=shell)
 
 
@@ -1824,12 +1872,17 @@ def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None
     """
     shell = shell or Shell(cluster)
     leaks: list[Leak] = []
-    if supervisor_running():
+    supervised = supervisor_running()
+    if supervised:
         # One server belongs to the supervisor; any beyond that lost their client.
         # Matched by ppid rather than by position in `pgrep` output, which is not
         # ordered by age.
-        if not api.healthy(cluster):
-            return leaks
+        #
+        # This used to return early unless `api.healthy` — but an idle supervisor
+        # with no model loaded IS unhealthy (it answers 503 by design), so every
+        # quiet morning hid the orphans this function exists to find. The
+        # supervisor's own child is identified by parentage, not by health, so
+        # health is not needed to exclude it.
         own = _supervisor_children()
         for pid, age, lstart in _local_server_pids():
             if pid in own:
@@ -1841,6 +1894,23 @@ def find_leaks(cluster: Cluster = CLUSTER_DEFAULT, *, shell: Shell | None = None
                     age=age,
                     lstart=lstart,
                     detail="orphaned beside a live supervisor",
+                )
+            )
+        # A ring port held by someone OTHER than the supervisor's own rank 0
+        # still breaks the next start, so it is reported here too. It must be
+        # the holder that decides, not the port: a supervised SHARDED pair
+        # legitimately holds 5555, and reporting the port alone would flag every
+        # healthy pair.
+        # `_listening_pids` answers with lsof's text, `_supervisor_children`
+        # with ints from `ps`; compare as text so the two agree.
+        holders = {str(pid) for pid in _listening_pids(cluster.ring_port)}
+        stray = holders - {str(pid) for pid in own}
+        if stray:
+            leaks.append(
+                Leak(
+                    pid=0,
+                    where=f"port {cluster.ring_port}",
+                    detail=f"ring port held by pid(s) {', '.join(sorted(stray))}, not the supervisor's rank 0",
                 )
             )
         return leaks
