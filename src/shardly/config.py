@@ -373,7 +373,12 @@ LAMQ_PY = Path(_env("LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin" / "python"))
 #: Context window a packed model is served with. `lamq serve` defaults to the
 #: same number, but it is passed explicitly so omp's fallback (used when a model's
 #: config.json declares no window) agrees with what the server actually enforces.
-LAMQ_CONTEXT = _int_env("LAMQ_CONTEXT", 32768)
+#:
+#: Forced positive. `packed.context_window()` is this value and nothing else, and
+#: `omp._hard_ceiling` reads 0 as "unknown, clamp nothing" — so a stray `0` here
+#: did not disable the limit, it removed the clamp entirely and let `--context`
+#: write any window at all to a server that enforces this one (C21).
+LAMQ_CONTEXT = _int_env("LAMQ_CONTEXT", 32768) or 32768
 
 #: `manifest.json` format prefix identifying a packed runtime model. Presence of
 #: the file, not the model name, is what selects the runtime.

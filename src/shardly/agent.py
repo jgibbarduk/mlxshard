@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import launchd, pair, sync
+from . import config, launchd, pair, sync
 
 
 #: The package version, or "source" when running from a checkout. `/health`
@@ -320,14 +320,29 @@ class AgentHandler(BaseHTTPRequestHandler):
         self._send(200, {"present": pair.local_has_model(name)})
 
     def _processes(self, params: dict) -> None:
-        """`pgrep -f` with the pattern as an argv element, NEVER a shell string.
+        """Which pids here match `pattern`, filtered to real servers.
+
+        `pgrep -f` matches any command line containing the pattern, and rank 1 is
+        launched as `ssh <peer> ... mlx_lm.server ...`, so an ssh CLIENT matches
+        while being a client rather than a server. The local half learned this
+        (`pair._local_server_pids` keeps only python processes); the peer's answer
+        did not, so `Shell.peer_running` saw a wrapper as a server and `peer_kill`
+        waited out all ten retries before reporting "still running after SIGKILL".
+
+        When the pattern names no server at all (a diagnostic pattern), the
+        unfiltered answer is the honest one: "nothing matches this" is the
+        question, not "no python process matches this". That is why the filter is
+        keyed on `SERVER_PATTERN` rather than applied blindly.
 
         A NUL is refused before it reaches execve (`local_running`'s contract),
         and the pattern travels as data because the endpoint takes a REGEX from
         the wire — interpolating it into `sh -c` would let a caller run code.
         """
         pattern = params.get("pattern", [""])[0]
-        pids = pair.local_pids(pattern)
+        if pattern == config.SERVER_PATTERN:
+            pids = [str(pid) for pid, _, _ in pair._local_server_pids(stamps=False)]
+        else:
+            pids = pair.local_pids(pattern)
         self._send(200, {"running": bool(pids), "pids": pids})
 
     # --- POST -------------------------------------------------------------

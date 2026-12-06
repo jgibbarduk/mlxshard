@@ -364,3 +364,21 @@ class TestHealthNeverLoads:
         finally:
             upstream.shutdown()
             upstream.server_close()
+
+
+def test_the_bound_admits_a_multimodal_turn():
+    """A vision turn must not be refused by a text-only derivation.
+
+    A 4.5 MB image is ~6 MiB as base64; an 8 MiB bound (the text-only figure)
+    would have rejected a request with a couple of them, the moment an
+    `image_url` part exists. The bound is a ceiling on the absurd, not a
+    budget for text.
+    """
+    four_and_a_half_mb_image_as_base64 = 4.5 * 1024 * 1024 * 4 / 3
+    assert sup.MAX_BODY_BYTES > 3 * four_and_a_half_mb_image_as_base64
+
+
+def test_the_bound_is_still_far_below_the_absurd():
+    """The point of the bound: a 2^63 Content-Length must not allocate."""
+    assert sup.MAX_BODY_BYTES <= 64 * 1024 * 1024
+    assert sup.MAX_BODY_BYTES * 10**6 < 2**63

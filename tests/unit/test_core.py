@@ -3958,3 +3958,44 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
             listener.wait(timeout=30)
 
         assert calls == [port, port + 1], f"probed per row: {calls}"
+
+
+class TestACrashedChildIsRepaired:
+    """MLXS-6: a pair that died mid-prefill was left unservable.
+
+    `running()` is False for a deliberate unload AND for a crash; only the first
+    means "leave it alone". The repair returned on both, so a rank 0 that exited
+    on a Metal OOM sat there until an idle eviction happened to unload it.
+    """
+
+    def _sup(self, monkeypatch, poll_result):
+        from shardly import supervisor as sup
+
+        s = sup.Supervisor()
+        s._mode = "shard"
+        s._process = type("P", (), {"poll": lambda self: poll_result})()
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
+        return s, sup
+
+    def test_a_crashed_child_is_restarted(self, monkeypatch):
+        s, _ = self._sup(monkeypatch, poll_result=1)
+        rebuilt: list = []
+        monkeypatch.setattr(
+            s, "_kill", lambda: (rebuilt.append("kill"), setattr(s, "_process", None))
+        )
+        monkeypatch.setattr(s, "start", lambda: rebuilt.append("start") or True)
+        s._repair_if_collapsed()
+        assert rebuilt == ["kill", "start"]
+
+    def test_a_deliberately_unloaded_model_stays_unloaded(self, monkeypatch):
+        s, _ = self._sup(monkeypatch, poll_result=None)
+        s._process = None
+        monkeypatch.setattr(s, "_kill", lambda: pytest.fail("nothing to kill"))
+        monkeypatch.setattr(s, "start", lambda: pytest.fail("a stopped model stays stopped"))
+        s._repair_if_collapsed()
+
+    def test_a_warming_model_is_not_a_crash(self, monkeypatch):
+        s, _ = self._sup(monkeypatch, poll_result=None)
+        s._loading.set()
+        monkeypatch.setattr(s, "start", lambda: pytest.fail("a load in progress is not a crash"))
+        s._repair_if_collapsed()

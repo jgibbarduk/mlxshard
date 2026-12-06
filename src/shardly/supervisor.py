@@ -97,13 +97,19 @@ EXIT_TIMEOUT = int(STOP_BUDGET) + 60
 #:
 #:     262,144 tokens x 16 B/token = 4 MiB
 #:
-#: 8 MiB is double that, leaving room for the chat template and tool schemas. It
-#: is ~10x what the 48,000-token servable window needs (~768 KiB), so no request
-#: the pair can actually answer is refused — while a `Content-Length` of 2^63 can
-#: no longer make the supervisor allocate until the machine dies. Only the REQUEST
-#: is bounded: the response is whatever the model produced, capped upstream by its
-#: own `--max-tokens`, not by this constant.
-MAX_BODY_BYTES = 8 * 1024 * 1024
+#: The bound is 32 MiB, and the extra 24 is for MULTIMODAL, which text math
+#: alone would have refused:
+#:
+#:   a 4.5 MB image is ~6 MiB as base64, and a vision turn may carry a few
+#:   (a screenshot plus a reference), so 8 MiB could refuse a legitimate request
+#:   the moment an `image_url` part is added — a ceiling that is latent now and
+#:   would be a silent 413 later.
+#:
+#: 32 MiB is still four orders of magnitude below the 2^63 `Content-Length` that
+#: made this proxy allocate until the machine died, and text requests use ~768 KiB
+#: of it. Only the REQUEST is bounded: the response is whatever the model
+#: produced, capped upstream by its own `--max-tokens`, not by this constant.
+MAX_BODY_BYTES = 32 * 1024 * 1024
 
 #: How long one liveness probe may take before the pair is called hung.
 #:
@@ -288,6 +294,7 @@ class Supervisor:
                     "Mac's ssh target, or pick a model that fits here"
                 )
             self._mode = mode
+            path_for_omp = path
             shell = Shell(self.cluster)
             self._shell = shell
             log_path = SUPERVISED_LOG
@@ -341,6 +348,7 @@ class Supervisor:
         finally:
             self._loading.clear()
         self._started_at = time.monotonic()
+        self._refresh_omp_window(path_for_omp)
         return True
 
     def _kill(self) -> None:
@@ -434,6 +442,34 @@ class Supervisor:
             self._probe_cluster(), probe_timeout=REPAIR_PROBE_TIMEOUT, expect_idle=True
         )
 
+    def _refresh_omp_window(self, path: str) -> None:
+        """Re-advertise omp's window for the model that just came up.
+
+        `models.yml` is written by `use`, so a window derived from the prefill
+        step was a SNAPSHOT: change `SHARDLY_PREFILL_STEP`, restart, and omp kept
+        planning turns against the old ceiling while `ps` reported the new one.
+        The supervisor is the component that actually started the model, so it is
+        the one that knows the live step — refreshing here makes every start
+        re-derive rather than trusting a file from a previous configuration.
+
+        Never raises: a supervisor that died because omp's config was read-only
+        would be a worse outcome than a stale window, and `write_omp_entry`
+        already reports failure with a value.
+        """
+        from pathlib import Path
+
+        from . import omp
+        from .registry import load_registry
+
+        try:
+            entry = load_registry().get(Path(path).name)
+            if entry is None:
+                return
+            if omp.write_omp_entry(entry, mode=self._mode):
+                log(f"omp: window re-advertised for {entry.name} ({self._mode})")
+        except Exception as exc:  # noqa: BLE001 - a stale window must not stop serving
+            log(f"warning: could not re-advertise the omp window: {exc}")
+
     def _settling(self) -> bool:
         """Whether a load is still warming, making the liveness probe a lie.
 
@@ -493,9 +529,34 @@ class Supervisor:
         healthy sharded one. Excluding single mode meant a single-Mac model that
         froze mid-generation stayed wedged until something else restarted it.
         """
-        if not self.running():
-            return
         if self._settling():
+            return
+        if not self.running():
+            # Three different facts hide behind `running()` being False, and only
+            # one of them means "leave it alone":
+            #
+            #   * deliberately unloaded — `_kill` cleared `_process`
+            #   * never started — same
+            #   * CRASHED — the child exited on its own, so `_process` is still
+            #     here and `poll()` returns a code
+            #
+            # The last is MLXS-6: a sharded pair that dies mid-prefill (ring
+            # socket EBADF, then a Metal OOM) left rank 0 alive-but-exited, and
+            # this early return treated that as a deliberate stop, so nothing
+            # restarted it until an idle eviction happened to. Restarting is the
+            # repair's whole job, so a crash is now repaired here; a crash loop
+            # is bounded by `_settling`, which the next `start()` re-arms.
+            if self._process is None:
+                return
+            if self._process.poll() is None:
+                return  # alive after all; `running()` raced with the reaper
+            log(f"supervisor: the model exited (code {self._process.poll()}); restarting")
+            try:
+                self._kill()
+                self.start()
+                self._repairs += 1
+            except Exception:  # noqa: BLE001 - a repair must not kill the supervisor
+                pass
             return
         with self.idle.lock:
             if self.idle.in_flight:
