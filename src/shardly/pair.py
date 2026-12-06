@@ -1070,11 +1070,44 @@ def rank1_command(cluster: Cluster, model_path: str, *, mode: str = "shard") -> 
         # that case, so its last words are the ones that matter. Same flags as
         # rank 0 by contract, but rank 0 writes to a file and this writes to a
         # pipe, so only this side needs it.
+        # `tee` as well as the pipe: stdout here reaches rank1.log only through
+        # the local ssh child, so a crash that kills the channel before it
+        # flushes loses exactly the lines that explain the crash. A copy on the
+        # PEER survives the channel — measured 2026-11-29: after a Metal OOM the
+        # peer's own rank1.log was 0 bytes, so nothing was there to read.
+        # `mkdir -p` FIRST: `tee` cannot create its target's directory, and the
+        # peer's logs dir may not exist on a fresh checkout.
+        f'mkdir -p "$HOME/{_peer_log_relative(cluster, logs_only=True)}"; '
         f"env PYTHONUNBUFFERED=1 MLX_HOSTFILE={hostfile} MLX_RANK=1 "
         f"MLX_RING_SOURCE_IPS={_ring_source_ip(cluster, rank=1)} "
         f"{cluster.peer_python()} "
-        f"-m mlx_lm.server " + shlex.join(rank1_flags(model_path, mode=mode))
+        f"-m mlx_lm.server "
+        + shlex.join(rank1_flags(model_path, mode=mode))
+        # The path must be the PEER's, spelled so the peer's own shell resolves
+        # it: `RANK1_LOG` is absolute on THIS Mac, and an ssh command carrying it
+        # would either fail or (worse) write into a same-named local file. The
+        # peer's root is `~`-relative, so it goes through `$HOME` — a quoted `~`
+        # is a literal directory named `~`. `mkdir` runs FIRST because `tee`
+        # cannot create its target's directory.
+        + ' 2>&1 | tee -a "$HOME'
+        + f"/{_peer_log_relative(cluster)}"
+        + '"'
     )
+
+
+def _peer_log_relative(cluster: Cluster, *, logs_only: bool = False) -> str:
+    """`logs/rank1.log` (or `logs`), relative to the peer's own root.
+
+    The peer expands `$HOME` itself, so this never carries an absolute path from
+    this Mac — the two machines need not agree on where home is.
+    """
+    root = cluster.peer_root.rstrip("/")
+    if root.startswith("~/"):
+        root = root[2:]
+    elif root == "~":
+        root = ""
+    suffix = "logs" if logs_only else "logs/rank1.log"
+    return f"{root}/{suffix}" if root else suffix
 
 
 def write_hostfile(cluster: Cluster, shell: Shell) -> str:

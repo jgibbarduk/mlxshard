@@ -3999,3 +3999,42 @@ class TestACrashedChildIsRepaired:
         s._loading.set()
         monkeypatch.setattr(s, "start", lambda: pytest.fail("a load in progress is not a crash"))
         s._repair_if_collapsed()
+
+
+class TestRank1KeepsItsOwnStderr:
+    """MLXS-4: rank 1's log lived only in the ssh channel.
+
+    A crash that kills the channel before it flushes loses exactly the lines
+    that explain the crash — measured after a Metal OOM, the peer's own
+    rank1.log was 0 bytes.
+    """
+
+    def _cmd(self, **kw):
+        from shardly import pair
+        from shardly.config import Cluster
+
+        return pair.rank1_command(Cluster(peer_override="p@h.invalid", **kw), "/m", mode="shard")
+
+    def test_the_command_tees_to_the_peers_own_log(self):
+        assert "tee -a" in self._cmd()
+
+    def test_the_log_path_is_the_peers_not_this_macs(self):
+        """`RANK1_LOG` is absolute here; carrying it would write the wrong machine."""
+        cmd = self._cmd()
+        assert "$HOME/" in cmd
+        assert str(pair_module().RANK1_LOG) not in cmd
+
+    def test_the_logs_directory_is_created_before_tee_runs(self):
+        """`tee` cannot make its target's directory."""
+        cmd = self._cmd()
+        assert cmd.index("mkdir -p") < cmd.index("tee -a")
+
+    def test_a_non_default_peer_root_is_respected(self):
+        cmd = self._cmd(peer_root="/opt/shardly")
+        assert "/opt/shardly/logs/rank1.log" in cmd
+
+
+def pair_module():
+    from shardly import pair
+
+    return pair
