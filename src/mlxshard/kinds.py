@@ -187,20 +187,39 @@ def is_model_dir(path: str | Path) -> bool:
     return (Path(path) / "config.json").is_file() or kind_of_path(path) != DEFAULT_KIND
 
 
-def pick(models: dict, kind: str, name: str = "") -> object | None:
+def pick(models: dict, kind: str, name: str = "", *, verified: bool = False) -> object | None:
     """The entry to run: named, else the kind's default, else the only one.
 
     Returning None rather than raising keeps the caller's message about *how* to
     choose, which is the part a user needs.
+
+    The default branch checks the entry's KIND. Measured: with `defaults.json`
+    naming an image entry, `pick(models, "llm")` returned it — `defaults.json` is
+    hand-editable, so that was a real path to serving a diffusion checkpoint as
+    an LLM. A default of another kind (or one that no longer exists) falls
+    through to the only-one rule instead of being served.
+
+    `verified` is opt-in because the two callers ask different questions. `serve`
+    starts a long-lived server, so an unverified default must lose to the one
+    verified model (the supervisor learned this after an idle eviction served the
+    alphabetical model). The one-shot runtimes already had their own post-pick
+    message — `media._one_shot_entry` says "X is not verified (failed: …)", which
+    is more specific than the "no {kind} model chosen" that filtering here would
+    leave — so they pass the default `False`. The named branch ignores the flag:
+    naming a model is an explicit choice, and its caller keeps the kind check.
     """
     wanted = normalize(kind)
     if name:
         entry = models.get(name)
         return entry if entry is not None and normalize(entry.kind) == wanted else None
+
+    def usable(entry) -> bool:
+        return normalize(entry.kind) == wanted and (not verified or entry.verified)
+
     default = default_name(wanted)
-    if default and default in models:
+    if default and default in models and usable(models[default]):
         return models[default]
-    same = [m for m in models.values() if normalize(m.kind) == wanted]
+    same = [m for m in models.values() if usable(m)]
     return same[0] if len(same) == 1 else None
 
 

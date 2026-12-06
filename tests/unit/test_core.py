@@ -1363,6 +1363,112 @@ class TestANonPositiveContextIsAUsageError:
         assert writes and writes[0]["context"] == 40000
 
 
+class TestServeStartsWhatUseRecorded:
+    """`serve` with no name served the alphabetically first verified model.
+
+    The registry is written name-sorted, so the old inline `next(...)` here was
+    `sorted()[0]`, not what `use` recorded — while `supervisor._resident_path`
+    had already been fixed for the identical defect. The two commands could thus
+    start different models from one `defaults.json`.
+    """
+
+    def _run(self, monkeypatch, models, default):
+        from mlxshard import cli
+
+        started: list = []
+
+        class Ok:
+            ok = True
+            detail = ""
+
+        monkeypatch.setattr(cli, "with_disk", lambda: models)
+        monkeypatch.setattr(cli.kinds, "default_name", lambda kind: default)
+        monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+        monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(a) or Ok())
+        return cli, started
+
+    def _verified(self, name):
+        return ModelEntry(name=name, path=f"/tmp/{name}", gates=dict.fromkeys(GATES, "pass"))
+
+    def _unverified(self, name):
+        return ModelEntry(name=name, path=f"/tmp/{name}")
+
+    def test_the_recorded_default_wins_over_the_alphabetical_first(self, monkeypatch, capsys):
+        """Fails at HEAD: registry order A,B and default B served A."""
+        models = {"A": self._verified("A"), "B": self._verified("B")}
+        cli, started = self._run(monkeypatch, models, "B")
+
+        assert cli.cmd_serve() == cli.EXIT_OK
+        assert started and started[0][1] == "/tmp/B", "served the default, not A"
+        assert "serving B" in capsys.readouterr().out
+
+    def test_several_verified_and_no_default_refuses(self, monkeypatch, capsys):
+        """Fails at HEAD: it silently picked A and started it."""
+        models = {"A": self._verified("A"), "B": self._verified("B")}
+        cli, started = self._run(monkeypatch, models, "")
+
+        assert cli.cmd_serve() == cli.EXIT_FAIL
+        assert not started, "a guess must not start a server"
+        assert "no verified model" in capsys.readouterr().err
+
+    def test_a_stale_default_is_named_as_stale(self, monkeypatch, capsys):
+        """Fails at HEAD: it printed "no verified model", hiding the real state.
+
+        Two verified models are needed for resolution to fail: with exactly one,
+        `pick` falls through to it (the supervisor's source 3, the correct
+        fallthrough for a start command), and the stale sentence would be false.
+        """
+        models = {"A": self._verified("A"), "B": self._verified("B")}
+        cli, started = self._run(monkeypatch, models, "Qwen3-8B")
+
+        assert cli.cmd_serve() == cli.EXIT_FAIL
+        assert not started
+        err = capsys.readouterr().err
+        assert "the recorded default 'Qwen3-8B' is not in the registry" in err
+        assert "no verified model" not in err
+
+    def test_a_default_of_the_wrong_kind_is_named_not_called_missing(self, monkeypatch, capsys):
+        """Measured: an image default printed "no verified model", which is false.
+
+        Three states reach the failure branch and only one of them is actually
+        "no verified model": the default names a model that is absent (stale), a
+        model of another kind (here), or nothing usable of this kind. Naming the
+        wrong one sends the operator looking for weights that are already on disk.
+        """
+        models = {"Pic": ModelEntry(name="Pic", kind="image", path="/tmp/Pic")}
+        cli, started = self._run(monkeypatch, models, "Pic")
+
+        assert cli.cmd_serve() == cli.EXIT_FAIL
+        assert not started
+        err = capsys.readouterr().err
+        assert "the recorded default 'Pic' is a image model" in err
+        assert "no verified model" not in err
+
+    def test_an_unverified_default_loses_to_the_one_verified_model(self, monkeypatch, capsys):
+        """Fails at HEAD only via `pick`: HEAD's own branch did skip unverified
+        defaults, so this pins that the `verified=True` port kept that property."""
+        models = {"Dubious": self._unverified("Dubious"), "Proven": self._verified("Proven")}
+        cli, started = self._run(monkeypatch, models, "Dubious")
+
+        assert cli.cmd_serve() == cli.EXIT_OK
+        assert started and started[0][1] == "/tmp/Proven"
+        assert "serving Proven" in capsys.readouterr().out
+
+    def test_serving_a_non_llm_by_name_still_prints_the_run_hint(self, monkeypatch, capsys):
+        """The kind gate is NOT dead: through `pick`'s named branch a mismatch is
+        None, which would print "no verified model" instead of the run hint."""
+        models = {"Pic": ModelEntry(name="Pic", kind="image", path="/tmp/Pic")}
+        cli, started = self._run(monkeypatch, models, "")
+
+        assert cli.cmd_serve("Pic") == cli.EXIT_FAIL
+        assert not started
+        err = capsys.readouterr().err
+        assert "Pic is a image model" in err
+        assert "mlxshard image" in err
+        assert "no verified model" not in err
+
+
 class TestShardedModelsAreSizedByTheirShare:
     """The biggest model was showing the smallest window, because of this.
 
@@ -3028,3 +3134,183 @@ class TestARecordedDefaultThatPointsNowhere:
             sup._resident_path()
         assert "not in the registry" in str(err.value)
         assert "no default recorded" not in str(err.value)
+
+
+class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
+    """`pgrep -f SERVER_PATTERN | head -1` chose a PID with no check at all.
+
+    Measured on this machine: three PIDs matched the pattern while `lsof` showed
+    one listener on 8420. The ssh child holding rank 1 carries the remote
+    command, so it matches; an "Address already in use" loser is alive and
+    matches too; and under the supervisor the process bound to `api_port` is the
+    SUPERVISOR, whose argv matches none of the four launch forms but whose
+    `comm` is `python`. The probe now asks `lsof` for listeners on the two
+    candidate ports and keeps only the one whose argv matches.
+
+    Every port here is fake and `pair._listening_pids` is monkeypatched: this
+    machine has real listeners on both 8420 and 8421.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _open_scope(self):
+        """Tests read the probe the way `cmd_list` does: inside a scope.
+
+        That is the one path where a port answers twice. Outside a scope the
+        answer is deliberately not kept, so a restart is observed — pinned
+        separately below.
+        """
+        from mlxshard import cli
+
+        cli._PROBE_SCOPE.clear()
+        cli._PROBE_SCOPE_OPEN = True
+        yield
+        cli._PROBE_SCOPE_OPEN = False
+        cli._PROBE_SCOPE.clear()
+
+    def test_a_restarted_server_is_seen_outside_a_list_scope(self, monkeypatch):
+        """P1 from review: a process-lifetime memo described the OLD server.
+
+        `serve` probes through `_warn_if_window_short` BEFORE `pair.start` stops
+        and replaces the server, so every later read in that command returned the
+        previous argv — including the window written to omp via `context_budget`.
+        The advertised window would be derived from a prefill step that is no
+        longer running: the stale-config failure C11 exists to prevent.
+        """
+        from mlxshard import cli, pair
+
+        port = self._fake_port()
+        cli._PROBE_SCOPE_OPEN = False
+        cli._PROBE_SCOPE.clear()
+        answers = iter([[], ["python", "-m", "mlx_lm.server", "--prefill-step-size", "128"]])
+
+        monkeypatch.setattr(pair, "_listening_pids", lambda p: [str(1)] if p == port else [])
+        monkeypatch.setattr(
+            cli, "_probe_server_argv", lambda p: tuple(next(answers, ())) if p == port else ()
+        )
+
+        assert cli._server_argv(port) == []  # nothing up yet
+        assert cli._server_argv(port)[-1] == "128"  # the replacement is seen
+
+    def _fake_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+
+    def _spawn(self, extra):
+        import sys
+
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(120)", *extra],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def test_a_decoy_started_first_does_not_win(self, monkeypatch):
+        """Fails at HEAD (which also has no port argument). The decoy starts
+        FIRST so a `pids[0]` probe has every chance to pick it, and the listener
+        is a python process whose argv carries `mlx_lm.server` and its own
+        `--prefill-step-size` — not a bare socket, whose `ps args` would be the
+        pytest command line and would fail the pattern filter itself."""
+        from mlxshard import cli, pair
+
+        port = self._fake_port()
+        decoy = self._spawn(
+            ["-m", "mlx_lm.server", "--model", "/decoy", "--prefill-step-size", "999"]
+        )
+        listener = self._spawn(
+            ["-m", "mlx_lm.server", "--model", "/real", "--prefill-step-size", "128"]
+        )
+        try:
+            monkeypatch.setattr(
+                pair,
+                "_listening_pids",
+                lambda p: [str(listener.pid)] if p == port else [],
+            )
+            argv = cli._server_argv(port)
+        finally:
+            for proc in (decoy, listener):
+                proc.kill()
+                proc.wait(timeout=30)
+
+        assert "--prefill-step-size" in argv
+        assert argv[argv.index("--prefill-step-size") + 1] == "128"
+        assert "999" not in argv, "returned the decoy's argv"
+
+    def test_the_supervisor_on_the_client_port_loses_to_the_model(self, monkeypatch):
+        """Fails at HEAD. The supervisor binds `api_port` in its own process and
+        the model binds `api_port + 1`; a `comm` filter would let the supervisor
+        win and silently drop `--prefill-step-size`."""
+        from mlxshard import cli, pair
+
+        port = self._fake_port()
+        supervisor = self._spawn(["-m", "mlxshard.supervisor", "--idle", "300"])
+        model = self._spawn(
+            [
+                "-m",
+                "mlx_lm.server",
+                "--model",
+                "/real",
+                "--port",
+                str(port + 1),
+                "--prefill-step-size",
+                "256",
+            ]
+        )
+        try:
+            monkeypatch.setattr(
+                pair,
+                "_listening_pids",
+                lambda p: [str(supervisor.pid)] if p == port else [str(model.pid)],
+            )
+            argv = cli._server_argv(port)
+        finally:
+            for proc in (supervisor, model):
+                proc.kill()
+                proc.wait(timeout=30)
+
+        assert "--prefill-step-size" in argv
+        assert argv[argv.index("--prefill-step-size") + 1] == "256"
+        assert "supervisor" not in argv
+
+    def test_no_matching_listener_returns_empty(self, monkeypatch):
+        """Fails at HEAD: with a decoy alive `pgrep`'s first hit was returned;
+        the answer must be [] — every consumer handles it, and a wrong argv is
+        worse than none."""
+        from mlxshard import cli, pair
+
+        port = self._fake_port()
+        supervisor = self._spawn(["-m", "mlxshard.supervisor", "--idle", "300"])
+        decoy = self._spawn(["-m", "mlx_lm.server", "--prefill-step-size", "999"])
+        try:
+            monkeypatch.setattr(pair, "_listening_pids", lambda p: [str(supervisor.pid)])
+            argv = cli._server_argv(port)
+        finally:
+            for proc in (supervisor, decoy):
+                proc.kill()
+                proc.wait(timeout=30)
+
+        assert argv == []
+
+    def test_the_probe_runs_once_per_port_pair(self, monkeypatch):
+        """`cmd_list` asks once per row; two `lsof` per row would make `list`
+        slower. The memo is keyed on the port pair, so three reads probe once."""
+        from mlxshard import cli, pair
+
+        port = self._fake_port()
+        listener = self._spawn(["-m", "mlx_lm.server", "--prefill-step-size", "64"])
+        calls: list[int] = []
+
+        def fake(p):
+            calls.append(p)
+            return [str(listener.pid)] if p == port else []
+
+        try:
+            monkeypatch.setattr(pair, "_listening_pids", fake)
+            for _ in range(3):
+                assert cli._server_argv(port)[-1] == "64"
+        finally:
+            listener.kill()
+            listener.wait(timeout=30)
+
+        assert calls == [port, port + 1], f"probed per row: {calls}"

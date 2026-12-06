@@ -805,6 +805,56 @@ class TestPick:
         models = {"a": ModelEntry("a", kind="image"), "b": ModelEntry("b", kind="image")}
         assert kinds.pick(models, "image") is None
 
+    def test_a_default_of_another_kind_is_not_served_as_this_one(self, monkeypatch):
+        """Fails at HEAD. Measured: `defaults.json` naming an image entry made
+        `pick(models, "llm")` return `ModelEntry(name='Pic', kind='image')`, so a
+        hand-edited defaults file could have a diffusion checkpoint served as an
+        LLM."""
+        monkeypatch.setattr(kinds, "default_name", lambda kind: "Pic")
+        models = {"Pic": ModelEntry("Pic", kind="image"), "LLM": ModelEntry("LLM")}
+        assert kinds.pick(models, "llm").name == "LLM"
+
+    def test_a_default_of_another_kind_with_nothing_else_refuses(self, monkeypatch):
+        """Fails at HEAD: the old default branch returned the image entry."""
+        monkeypatch.setattr(kinds, "default_name", lambda kind: "Pic")
+        models = {"Pic": ModelEntry("Pic", kind="image")}
+        assert kinds.pick(models, "llm") is None
+
+    def test_a_stale_default_falls_through_to_the_only_model(self, monkeypatch):
+        """Fails at HEAD only in the sense that HEAD returned None here: the
+        guard is what makes `verified=True` reachable after an old default."""
+        monkeypatch.setattr(kinds, "default_name", lambda kind: "Gone")
+        models = {"A": ModelEntry("A", gates=dict.fromkeys(GATES, "pass"))}
+        assert kinds.pick(models, "llm", verified=True).name == "A"
+
+    def test_verified_skips_an_unverified_default(self, monkeypatch):
+        """Fails at HEAD: `pick` had no `verified` filter, so it returned the
+        unverified default while `cmd_serve` required a verified one."""
+        monkeypatch.setattr(kinds, "default_name", lambda kind: "Dubious")
+        models = {
+            "Dubious": ModelEntry("Dubious"),
+            "Proven": ModelEntry("Proven", gates=dict.fromkeys(GATES, "pass")),
+        }
+        assert kinds.pick(models, "llm", verified=True).name == "Proven"
+
+    def test_verified_still_honours_a_verified_default(self, monkeypatch):
+        monkeypatch.setattr(kinds, "default_name", lambda kind: "B")
+        models = {
+            "A": ModelEntry("A", gates=dict.fromkeys(GATES, "pass")),
+            "B": ModelEntry("B", gates=dict.fromkeys(GATES, "pass")),
+        }
+        assert kinds.pick(models, "llm", verified=True).name == "B"
+
+    def test_verified_does_not_touch_the_named_branch(self):
+        """`serve <name>` is an explicit choice; the caller keeps the kind gate
+        and prints the run hint, so an unverified name still resolves here."""
+        models = {"a": ModelEntry("a", kind="image")}
+        assert kinds.pick(models, "image", "a", verified=True).name == "a"
+
+    def test_verified_refuses_when_no_model_is_proven(self):
+        models = {"a": ModelEntry("a"), "b": ModelEntry("b")}
+        assert kinds.pick(models, "llm", verified=True) is None
+
 
 class TestSizeParsing:
     @pytest.mark.parametrize(

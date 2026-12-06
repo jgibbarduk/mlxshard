@@ -9,6 +9,7 @@ makes a proven model the one omp talks to.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -286,7 +288,19 @@ def cmd_list() -> int:
     # `pull --name .`) has no directory to plan for; leave it out of the probe so
     # one bad row cannot abort the table.
     plans = pair.serve_plans({name: m for name, m in llms.items() if paths[name] is not None})
-    rows = _llm_rows(llms, paths, sizes, facts, plans)
+    # One probe for the whole table. `_context_cell` reaches `context_budget` →
+    # `_effective_prefill_step` → `_server_argv` once per row, and two `lsof` per
+    # row would fight this function's own "one bulk probe serves the whole table"
+    # rule. The scope is closed in `finally` because it must never outlive the
+    # table: a frozen answer in `serve` would describe the server it replaced.
+    global _PROBE_SCOPE_OPEN
+    _PROBE_SCOPE.clear()
+    _PROBE_SCOPE_OPEN = True
+    try:
+        rows = _llm_rows(llms, paths, sizes, facts, plans)
+    finally:
+        _PROBE_SCOPE_OPEN = False
+        _PROBE_SCOPE.clear()
     grouped = kinds.table_rows(models, sizes)
     print(
         model_report(
@@ -863,21 +877,43 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
     # Disk-aware: `list` shows hand-placed weights, so
     # a NAME command that cannot find them disagrees with it.
     models = with_disk()
+    # `pick` is the same rule the supervisor applies on a reload: the recorded
+    # default first, never "whichever verified entry sorts first". The registry
+    # is written name-sorted, so the old inline `next(...)` here served the
+    # alphabetically first model after `use` had chosen another -- the same
+    # defect supervisor._resident_path was fixed for.
     entry = (
-        models.get(name)
-        if name
-        else next(
-            (
-                m
-                for m in models.values()
-                if m.verified and kinds.normalize(m.kind) == kinds.DEFAULT_KIND
-            ),
-            None,
-        )
+        models.get(name) if name else kinds.pick(models, kinds.DEFAULT_KIND, name, verified=True)
     )
     if entry is None:
-        log("no verified model — run: mlxshard pull <repo> && mlxshard test <name>")
+        stale = kinds.default_name(kinds.DEFAULT_KIND)
+        # Three different states reach here, and "no verified model" is only true
+        # of one of them. Naming the actual state is the difference between an
+        # operator fixing `defaults.json` and an operator re-pulling weights that
+        # are already on disk and already passing.
+        recorded = models.get(stale) if stale else None
+        if not name and stale and recorded is None:
+            # Mirror supervisor.py:439-445: a default naming a model this registry
+            # does not have sends the operator hunting for a missing setting.
+            log(f"the recorded default {stale!r} is not in the registry — run: mlxshard use <name>")
+        elif (
+            not name
+            and recorded is not None
+            and kinds.normalize(recorded.kind) != kinds.DEFAULT_KIND
+        ):
+            # It exists, it is just not this command's kind. Measured: an image
+            # default printed "no verified model", which is false.
+            log(
+                f"the recorded default {stale!r} is a {recorded.kind} model: {kinds.run_hint(recorded.kind)}"
+            )
+        else:
+            log("no verified model — run: mlxshard pull <repo> && mlxshard test <name>")
         return EXIT_FAIL
+    # Kept on purpose: `pick`'s named branch returns None on a kind mismatch, so
+    # without this gate `mlxshard serve SomeImageModel` would print "no verified
+    # model" instead of the run hint. It also catches a hand-edited
+    # `defaults.json` naming a non-LLM, which the default branch now filters but
+    # the NAMED branch deliberately does not (naming is an explicit choice).
     if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND:
         log(f"{entry.name} is a {entry.kind} model: {kinds.run_hint(entry.kind)}")
         return EXIT_FAIL
@@ -936,19 +972,93 @@ def cmd_stop() -> int:
     return EXIT_OK
 
 
-def _server_argv() -> list[str]:
-    """argv of the running model server, or [] when none is up."""
-    import subprocess
+def _probe_server_argv(api_port: int) -> tuple[str, ...]:
+    """argv of the model server LISTENING for `api_port`'s cluster, or ().
 
-    pids = subprocess.run(
-        ["pgrep", "-f", SERVER_PATTERN], capture_output=True, text=True, check=False
-    ).stdout.split()
-    if not pids:
-        return []
-    out = subprocess.run(
-        ["ps", "-o", "args=", "-p", pids[0]], capture_output=True, text=True, check=False
-    ).stdout
-    return out.split()
+    Two ports, because the mode decides which one the model owns. Under the
+    supervisor, the supervisor binds `api_port` in its OWN process and starts the
+    model on `api_port + 1` (config.API_PORT's comment). In single mode the model
+    binds `api_port` itself. Asking both covers both modes without a mode probe.
+
+    The listener list is then intersected with `SERVER_PATTERN` on the process
+    ARGV, not on `comm`. Measured on this machine: the supervisor's `comm`
+    contains `python` (so a `comm` filter lets it win) while its argv is
+    `-m mlxshard.supervisor --idle 300`, which matches none of the four launch
+    forms; the real server's argv is `-m mlx_lm.server … --port 8421`, which does.
+    Picking the supervisor would silently drop `--prefill-step-size` and hand
+    `models._effective_prefill_step` the configured value — the stale-config
+    failure C11 exists to prevent.
+
+    `pgrep -f SERVER_PATTERN | head -1` was the old probe and it returned three
+    PIDs on this machine while `lsof` showed one listener: the ssh child holding
+    rank 1 carries the remote command (so it matches), and an "Address already in
+    use" loser is still alive and still matches. Order meant nothing.
+
+    NOT process-cached. A first attempt used `functools.cache` on the port pair,
+    reasoning that a CLI process is one command. That was wrong, and measurably:
+    `serve` probes here through `_warn_if_window_short` BEFORE `pair.start` calls
+    `pair.stop` (pair.py:936) and launches the replacement, so every later read in
+    that same command returned the PREVIOUS server's argv — including the window
+    `write_omp_entry` then wrote to omp. The advertised window would be derived
+    from a prefill step that is no longer running, which is the stale-config
+    failure C11 exists to prevent, manufactured by the cache.
+
+    The per-row cost is real but belongs to `cmd_list` alone, so `cmd_list` asks
+    once and passes the answer down (`_context_cell(argv=...)`). One probe per
+    table, and a restart inside any other command is observed.
+
+    `_server_pids` / `_is_server_process` are deliberately NOT unified with this:
+    they answer `_check_duplicate_servers`'s different question — "how many
+    candidate server processes exist", where the ssh holder must count as a
+    possible duplicate. This function answers "which single listener is serving".
+
+    Consequence of dropping the pgrep fallback: a server started under a
+    different `MLX_API_PORT` is no longer discoverable here. That is the trade
+    the finding asks for — a wrong argv is worse than none, and all three
+    consumers already handle ().
+    """
+    pids = pair._listening_pids(api_port) + pair._listening_pids(api_port + 1)
+    for pid in dict.fromkeys(pids):  # a pid can hold both ports; ask ps once
+        out = subprocess.run(
+            ["ps", "-o", "args=", "-p", pid], capture_output=True, text=True, check=False
+        ).stdout
+        argv = out.split()
+        if argv and re.search(SERVER_PATTERN, " ".join(argv)):
+            return tuple(argv)
+    return ()
+
+
+#: True only while `cmd_list` is building one table.
+_PROBE_SCOPE_OPEN = False
+
+#: Answers already probed by the command currently running, keyed by port.
+#: `cmd_list` fills this for the length of one table; every other command leaves
+#: it alone and pays one probe. Deliberately NOT a process-lifetime memo: `serve`
+#: probes before it restarts the server, so a frozen answer would describe the
+#: previous process (see `_probe_server_argv`).
+_PROBE_SCOPE: dict[int, list[str]] = {}
+
+
+def _server_argv(api_port: int | None = None) -> list[str]:
+    """argv of the running model server, or [] when none is listening.
+
+    `api_port` is injectable so a test passes fake ports instead of reading this
+    machine's real 8420/8421 — both have listeners on a developer's Mac.
+
+    Within a `_PROBE_SCOPE` (only `cmd_list` opens one) a port answers once, so a
+    table does not run two `lsof` per row. Outside one — every other command — it
+    probes live, because a command that restarts the server must see the new one.
+    """
+    port = CLUSTER_DEFAULT.api_port if api_port is None else api_port
+    if port in _PROBE_SCOPE:
+        return _PROBE_SCOPE[port]
+    answer = list(_probe_server_argv(port))
+    # Fill only when a command opened a scope. Outside one the answer is not
+    # kept, so a later call in the same process (after `pair.start` restarted
+    # the server) probes again and sees the new process.
+    if _PROBE_SCOPE_OPEN:
+        _PROBE_SCOPE[port] = answer
+    return answer
 
 
 def pgrep_count(pattern: str) -> int:
