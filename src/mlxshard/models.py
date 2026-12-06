@@ -714,6 +714,41 @@ def resident_weights(path: str, mode: str = "") -> int:
     return int(min(layers, max(1, affordable)) * per_layer)
 
 
+def prefill_ceiling(mode: str) -> int:
+    """The largest prompt this pair can prefill in `mode`, or 0 when not sharded.
+
+    0 is the whole "does not apply" answer: an unsharded (or unknown) mode has no
+    pair term, so every caller guards with `if ceiling` and one comparison covers
+    both "not sharded" and "unknown". Returning a number for single mode would
+    silently cap a machine that has no peer at all.
+
+    The peer is the 16 GiB half (11.84 GiB of Metal working set against this Mac's
+    17.76) and holds most of the layers, so IT is the rank that runs out, and
+    `context_budget`'s local headroom arithmetic cannot see that. Measured with
+    append-mode logs so every crash left a traceback: a 40,028-token prompt killed
+    rank 1 with
+      [METAL] Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)
+    at 20,224 tokens of prefill, while 37,033 had completed minutes earlier on the
+    same pair. So cap at the last window actually proven here rather than at what
+    this Mac's headroom suggests.
+
+    The step is resolved HERE, never supplied: two callers able to pass different
+    steps is the hazard `_effective_prefill_step` exists to close — a server
+    started before the export runs at 256 while the configured value says 128, and
+    trusting the configured one advertises the 40k wall for a server that dies at
+    32k.
+    """
+    if not pair.is_sharded(mode):
+        return 0
+    from .pair import PREFILL_STEP_SIZE
+
+    return (
+        SHARD_PREFILL_CEILING_SMALL_STEP
+        if _effective_prefill_step(PREFILL_STEP_SIZE) <= 128
+        else SHARD_PREFILL_CEILING
+    )
+
+
 def context_budget(name: str, *, kv_bits: int | None = None, mode: str = "") -> int:
     """Prompt size the `context` gate should use, in tokens.
 
@@ -785,23 +820,13 @@ def context_budget(name: str, *, kv_bits: int | None = None, mode: str = "") -> 
     affordable = int(headroom / per_token)
     budget = min(CONTEXT_TARGET_TOKENS, window, affordable)
 
-    if pair.is_sharded(mode):
+    ceiling = prefill_ceiling(mode)
+    if ceiling:
         # The arithmetic above describes this Mac. On a sharded load the peer is a
-        # 16 GiB machine (11.84 GiB of Metal working set against this one's 17.76)
-        # holding most of the layers, and it is the rank that dies. Measured with
-        # logging that survives the crash: a 40,028-token prompt killed rank 1 with
-        #   [METAL] Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)
-        # at 20,224 tokens of prefill, while 37,033 had completed minutes earlier on
-        # the same pair. The local figure cannot see that, so cap at the last
-        # window actually proven here rather than at what this Mac's headroom
-        # suggests.
-        from .pair import PREFILL_STEP_SIZE
-
-        ceiling = (
-            SHARD_PREFILL_CEILING_SMALL_STEP
-            if _effective_prefill_step(PREFILL_STEP_SIZE) <= 128
-            else SHARD_PREFILL_CEILING
-        )
+        # 16 GiB machine holding most of the layers, and it is the rank that dies;
+        # see `prefill_ceiling` for the measurements. 0 means "not sharded", so
+        # one guard covers both that and "unknown" — and `min(budget, 0)` would
+        # collapse the window to the 1024 floor.
         budget = min(budget, ceiling)
 
     if _swap_pressure() >= pair.SWAP_DANGER:

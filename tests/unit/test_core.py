@@ -1342,7 +1342,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(k) or Ok())
         monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
-        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n, **kw: True)
 
         assert cli.cmd_use("m") == cli.EXIT_OK
         assert started, "a small window must not block a working setup"
@@ -1361,7 +1361,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
         monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
-        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n, **kw: True)
 
         cli.cmd_use("m")
         err = capsys.readouterr().err
@@ -1383,7 +1383,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
         monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
-        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n, **kw: True)
 
         cli.cmd_use("m")
         assert "warning" not in capsys.readouterr().err
@@ -1454,7 +1454,7 @@ class TestANonPositiveContextIsAUsageError:
         monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
         monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
-        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n, **kw: True)
         monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: writes.append(k) or True)
 
         assert cli.cmd_use("m", context=40000) == cli.EXIT_OK
@@ -2454,7 +2454,7 @@ class TestOmpConfigGetsTheWindowThePairActuallyServes:
             cli, "servable_context", lambda e, **k: 48000 if k.get("mode") == "shard" else 20679
         )
         monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
-        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n, **kw: True)
 
         cli.cmd_use("GLM")
         assert "warning" not in capsys.readouterr().err

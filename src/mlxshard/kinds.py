@@ -250,19 +250,64 @@ def default_name(kind: str) -> str:
     return str(blob.get(normalize(kind)) or "")
 
 
-def set_default(kind: str, name: str) -> bool:
+def default_choice(kind: str) -> tuple[str, int | None]:
+    """The recorded `(mode, context)` for one kind, or `("", None)` when absent.
+
+    Read from the SIBLING keys `set_default` writes (`llm_mode`, `llm_context`).
+    They are siblings, not a nested object, because `defaults.json` is a flat
+    `{kind: name}` map and `default_name` does `str(blob.get(kind))` — an object
+    there renders as `"{'name': 'Foo', ...}"` and every reader of the default
+    breaks. Keys are per-kind rather than global so a vision model's window can
+    never apply to the LLM.
+
+    `("", None)` is the honest answer for a file written before this existed: the
+    supervisor then resolves the mode and the window exactly as it did before.
+    """
+    from .config import DEFAULTS
+    from .store import read_json
+
+    blob = read_json(DEFAULTS, {})
+    if not isinstance(blob, dict):
+        return ("", None)
+    key = normalize(kind)
+    mode = str(blob.get(f"{key}_mode") or "")
+    try:
+        context = int(blob[f"{key}_context"])
+    except (KeyError, TypeError, ValueError):
+        context = None
+    return (mode, context if context is not None and context > 0 else None)
+
+
+def set_default(kind: str, name: str, *, mode: str = "", context: int | None = None) -> bool:
     """Persist the default model of one kind. False when the file cannot be read.
 
     A damaged defaults file is repaired rather than fatal: it holds preferences,
     not evidence, and refusing to record one leaves `use` unable to say what it
     just made the default.
+
+    `mode` and `context` are the decision `use` made about HOW to serve it, and
+    they are recorded alongside the name as sibling keys so the supervisor —
+    which reads this file for *which* model to load — can honour them instead of
+    discarding them. Both default to empty, so every existing caller is unchanged
+    and an old file keeps reading as `("", None)`. The name key stays a plain
+    string: `default_name` depends on that.
     """
     from .config import DEFAULTS
     from .store import update_json
 
     def set_kind(current):
         blob = current if isinstance(current, dict) else {}
-        blob[normalize(kind)] = name
+        key = normalize(kind)
+        blob[key] = name
+        # Sibling keys, never an object under `key`: see `default_choice`.
+        if mode:
+            blob[f"{key}_mode"] = mode
+        else:
+            blob.pop(f"{key}_mode", None)
+        if context:
+            blob[f"{key}_context"] = context
+        else:
+            blob.pop(f"{key}_context", None)
         return blob
 
     try:

@@ -523,11 +523,22 @@ def _resident_mode(path: str) -> str:
 
     Asked of `pair._serving_mode` rather than guessed, so the supervisor picks the
     same mode `use`/`serve` would for the same model — an autostarted pair that
-    chose differently from a hand-started one would be a second policy.
+    chose differently from a hand-started one would be a second policy. What it
+    was NOT given is the decision `use` made: it resolved from the path alone, so
+    `use --context 40000` (which makes a fitting model shard) still loaded single.
+    The mode and window `use` recorded are the request now.
+
+    Packed weights answer "single" outright: there is no peer ring to form, and a
+    "shard" answer here would make `start` launch a rank 1 the runtime cannot
+    join.
     """
+    from . import kinds, packed
     from .pair import _serving_mode
 
-    return _serving_mode(path, "")
+    if packed.is_packed(path):
+        return "single"
+    mode, context = kinds.default_choice(kinds.DEFAULT_KIND)
+    return _serving_mode(path, mode, context_tokens=context)
 
 
 def _healthy_once(port: int, timeout: float = 5.0) -> bool:

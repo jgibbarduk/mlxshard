@@ -49,7 +49,7 @@ from .formatting import (
     size_text,
     terminal_width,
 )
-from .omp import omp_context_window, write_omp_entry
+from .omp import _hard_ceiling, omp_context_window, write_omp_entry
 from .registry import (
     ModelEntry,
     context_window,
@@ -635,12 +635,29 @@ def servable_context(entry: ModelEntry, *, mode: str = "") -> int:
     but this function derived 24000 from live swap, so `ps` printed 24000 for a
     pair omp had been told to plan 40000 turns against. An explicit window is a
     recorded decision, not something to re-derive behind the user's back.
+
+    The recorded number is bounded by the same hard ceiling the writer uses,
+    because it is a number a user can hand-edit and a model can outgrow: a stale
+    `contextWindow: 100000` in omp's file would otherwise flow into `ps`, `list`,
+    `show` and `_warn_if_window_short` as if it were servable. The `if ceiling`
+    guard matters as much here as on the write path: in single mode with an
+    unreadable config the ceiling is 0 (unknown), and `min(advertised, 0)` would
+    report a window of **0 tokens** for a machine that works.
+
+    `_served_window` is deliberately NOT bounded the same way: it answers for a
+    model that is serving but not in the registry, so there is no entry to price
+    and no known mode — any ceiling there would be invented.
     """
     from .omp import advertised_window
 
     advertised = advertised_window(entry.name)
-    if advertised:
-        return advertised
+    # `> 0`, not truthiness: a hand-edited `contextWindow: -5` is truthy, and
+    # `min(-5, 32000)` is `-5`, so `ps`, `list` and `show` printed a negative
+    # window. The writer refuses negatives; the reader must too, and treating one
+    # as absent falls back to the derived figure, which is the honest answer.
+    if advertised > 0:
+        ceiling = _hard_ceiling(entry, mode=mode)
+        return min(advertised, ceiling) if ceiling else advertised
     return omp_context_window(entry, mode=mode)
 
 
@@ -790,8 +807,15 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     # sharded model holds only its own stage and serves much more KV than the
     # whole-model figure. Measuring it single-Mac here warned about a 20,679
     # window on a pair that actually serves 48,000.
+    #
+    # Resolved ONCE, with the same `context_tokens` `pair.start` will use: mode is
+    # chosen by context length, so asking without it and then starting with it
+    # answered differently exactly when the flag mattered — measured,
+    # `_serving_mode(p, "")` = single but `_serving_mode(p, "", context_tokens=
+    # 40000)` = shard, and omp was told the single-Mac window for a sharded pair.
     path = _weights_path(entry)
-    serving_mode = pair._serving_mode(path, mode)
+    packed_model = _is_packed(path)
+    serving_mode = _start_mode(path, mode, context)
     _warn_if_window_short(name, entry, serving_mode)
     _report_and_clear_leaks()
     if pair.supervisor_running():
@@ -802,8 +826,22 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
         if not write_omp_entry(entry, mode=serving_mode, context=context):
             log("omp config could not be updated")
             return EXIT_FAIL
-        return _hand_to_supervisor(entry)
-    started = pair.start(CLUSTER_DEFAULT, path, mode=mode, context_tokens=context)
+        # The user's flag, not the resolved mode, when packed: `_start_mode`
+        # answers "" for a packed checkpoint because `pair.start` owns that
+        # decision, but the supervisor needs to know an explicit `--mode shard`
+        # was REFUSED, not silently dropped. Passing "" would lose it.
+        recorded_mode = mode if packed_model else serving_mode
+        return _hand_to_supervisor(entry, mode=recorded_mode, context=context)
+    # `serving_mode` is passed, not the flag: `pair.start` recomputes
+    # `_serving_mode` from it, and an explicit "single"/"shard" short-circuits
+    # that recomputation, so the two cannot disagree (`_start_mode` answers "" for
+    # packed weights, where the user's flag is the authority).
+    started = pair.start(
+        CLUSTER_DEFAULT,
+        path,
+        mode=serving_mode if not packed_model else mode,
+        context_tokens=context,
+    )
     if not started.ok:
         log(f"could not start: {started.detail}")
         return EXIT_FAIL
@@ -847,7 +885,16 @@ def _record_and_point_omp(
     alphabetically first verified registry entry, which after `use Qwen3...` was a
     different model entirely.
     """
-    if started and not kinds.set_default(entry.kind, entry.name):
+    # The decision, not just the name. A bare default means a later
+    # supervisor-owned load (the launchd daemon, or `serve` after it starts)
+    # re-resolves the mode from the path with no context and loads single while
+    # omp still advertises this run's sharded window -- the same lie C13 closed
+    # on the supervised path, one path over. For packed weights `serving_mode` is
+    # "" and the supervisor short-circuits to single regardless, so that path is
+    # unaffected.
+    if started and not kinds.set_default(
+        entry.kind, entry.name, mode=serving_mode, context=context
+    ):
         log("serving, but the default could not be recorded next to the registry")
     if not write_omp_entry(entry, mode=serving_mode, context=context):
         log("pair is running but omp config could not be updated")
@@ -932,8 +979,10 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
     path = _weights_path(entry)
     _report_and_clear_leaks()
     if pair.supervisor_running():
-        # Same port conflict as `use`: one owner for the client port.
-        return _hand_to_supervisor(entry)
+        # Same port conflict as `use`: one owner for the client port. The
+        # resolved mode and the window travel with the handoff for the same
+        # reason as in `use` — the supervisor would otherwise resolve its own.
+        return _hand_to_supervisor(entry, mode=_start_mode(path, mode, context), context=context)
     started = pair.start(CLUSTER_DEFAULT, path, mode=mode, context_tokens=context)
     if not started.ok:
         log(started.detail)
@@ -942,7 +991,7 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
     return EXIT_OK
 
 
-def _hand_to_supervisor(entry: ModelEntry) -> int:
+def _hand_to_supervisor(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> int:
     """Make `entry` the model the supervisor loads, without starting a second rank 0.
 
     The supervisor binds the client port for its whole life and starts the real
@@ -951,13 +1000,44 @@ def _hand_to_supervisor(entry: ModelEntry) -> int:
     which surfaced as a 420 s "pair did not generate" rather than as a port
     conflict. Killing the child it holds makes the next request reload; recording
     the default makes that reload this model.
+
+    `mode` and `context` are the decision `use` made and would otherwise be
+    discarded here: the supervisor resolved its own mode from the weights path
+    with no context at all, so `use --context 40000` advertised sharded-sized
+    windows while the supervisor loaded the model single-Mac, and `--mode shard`
+    vanished. They are recorded in `defaults.json` beside the name, because that
+    is the one file both processes already agree on and it survives a supervisor
+    restart. A recorded mode that no longer fits is a *request*: the supervisor
+    passes it as `mode=` to `_serving_mode`, which honours it only when valid.
     """
     pair.stop()
-    if not kinds.set_default(entry.kind, entry.name):
+    if not kinds.set_default(entry.kind, entry.name, mode=mode, context=context):
         log("could not record the default next to the registry")
         return EXIT_FAIL
     print(f"{entry.name} is the default — the supervisor loads it on the next request")
     return EXIT_OK
+
+
+def _is_packed(path: str) -> bool:
+    """True for a LookAtMyQuant checkpoint, which has no `shard()` at all."""
+    from . import packed
+
+    return packed.is_packed(path)
+
+
+def _start_mode(path: str, mode: str, context: int | None) -> str:
+    """The mode `use` will actually start, resolved once from the inputs used to start it.
+
+    `_serving_mode` decides by context length, which assumes sharding is
+    available. A packed checkpoint has none — it decodes on one Mac — so its
+    answer ("shard" for any context past the crossover) is meaningless there and
+    would make `pair.start` refuse a model that serves fine today. The empty
+    string is what `pair.start` expects to make its own decision, which for packed
+    weights is always single and always refuses a genuine `--mode shard` itself.
+    """
+    if _is_packed(path):
+        return ""
+    return pair._serving_mode(path, mode, context_tokens=context)
 
 
 def _weights_path(entry: ModelEntry) -> str:

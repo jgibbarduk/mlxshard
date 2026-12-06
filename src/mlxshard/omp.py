@@ -26,34 +26,60 @@ _PLAIN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9 ._()+/-]*\Z")
 
 
 def _advertised_window(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> int:
-    """The `contextWindow` to write: an explicit request, clamped by the model.
+    """The `contextWindow` to write: an explicit request, clamped by what can serve it.
 
     Unset (`None`) derives the window from the serving mode, exactly as before.
     A given value is the user's own decision and is honoured — but only up to the
-    model's hard ceiling, never past it. The ceiling is a fact about the model,
-    not about current machine pressure: `registry.context_window` already returns
-    the packed server's enforced `--context` for packed weights and the trained
-    window otherwise, so one call covers both. Clamping by `context_budget`
-    instead would fold live swap back in and make `--context` inert again, which
-    is the bug `514b2ab` fixed.
+    hard ceiling for the mode it will run in, never past it. That ceiling is
+    `_hard_ceiling`: the model's own window AND the pair's prefill wall, whichever
+    is smaller, because a model trained to 40,960 tokens still dies at 40,000
+    tokens of prefill on this pair. Clamping by `context_budget` instead would
+    fold live swap back in and make `--context` inert again, which is the bug
+    `514b2ab` fixed.
 
-    `context_window` returns 0 when the config is unreadable; 0 means *unknown*
-    and clamps nothing, because `min(context, 0)` would write `contextWindow: 0`.
+    A ceiling of 0 means *unknown*, and unknown clamps nothing: `min(context, 0)`
+    would write `contextWindow: 0`, the exact bug C16 opens with.
 
-    The asymmetry is deliberate and must not be "fixed": the derive path goes
-    through `context_budget`, so it inherits the sharded prefill ceiling, while an
-    explicit value does not. Folding the budget back in here is the exact change
-    that made `--context` inert in the first place. An explicit value above the
-    fp16 prefill wall is still possible and is a real OOM risk on this pair; that
-    is hunt finding C5 (MLXS-45), which owns the KV-pricing fix.
-
-    A value <= 0 is a usage error, rejected by the caller while the `int | None`
-    is still in hand; this helper only sees `None` or a positive value.
+    The value must be positive. `0` and negatives are rejected here rather than
+    written: `write_omp_entry` reports write failures with `False`, so a bad flag
+    must not reach it looking like one, and a silently-corrected window is how the
+    `0`-means-unset bug hid in the first place. `_reject_bad_context` is the
+    user-facing guard; this is the invariant.
     """
+    if context is not None and context <= 0:
+        raise ValueError(f"context must be positive, not {context}")
     if context is None:
         return omp_context_window(entry, mode=mode)
-    ceiling = context_window(_model_path(entry))
+    ceiling = _hard_ceiling(entry, mode=mode)
     return min(context, ceiling) if ceiling else context
+
+
+def _hard_ceiling(entry: ModelEntry, *, mode: str = "") -> int:
+    """The largest window this model can be served at, in this mode.
+
+    Two independent facts, whichever is smaller: what the model accepts (its
+    trained window, or a packed server's enforced `--context`), and what the pair
+    survives. The second is not a property of the checkpoint — a 40,960-token
+    model still dies at 40,000 tokens of prefill on this pair — so it cannot come
+    from `context_window`.
+
+    A packed checkpoint is the exception to the pair term, not an example of it:
+    it decodes on one Mac and has no `shard()` at all, so the pair ceiling can
+    never apply whatever a stray `mode` says. Its enforced `--context` IS its
+    ceiling, so that is returned outright rather than min'd with a pair figure
+    that would cut a packed server's 32,768 down to 32,000.
+
+    `0` means "unknown" for both, and unknown clamps nothing: `min(v, 0)` would
+    write `contextWindow: 0`.
+    """
+    from . import models, packed
+
+    path = _model_path(entry)
+    if packed.is_packed(path):
+        return packed.context_window()
+    pair_ceiling = models.prefill_ceiling(mode)
+    known = [c for c in (context_window(path), pair_ceiling) if c]
+    return min(known) if known else 0
 
 
 def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> bool:
@@ -74,9 +100,16 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = 
     `context` is an explicit window from `--context`: unset derives one, and a
     given value beats that derived figure — the flag was inert before `514b2ab`
     because every write recomputed the window from live swap. It does NOT beat the
-    model's own ceiling: `_advertised_window` clamps it to the window the model can
-    actually serve. A ceiling of 0 means the config was unreadable, so it clamps
-    nothing rather than clamping to a default.
+    hard ceiling: `_advertised_window` clamps it to the smaller of the model's own
+    window and the pair's prefill wall for the mode it will run in. A ceiling of 0
+    means unknown, so it clamps nothing rather than clamping to a default.
+
+    The value must be POSITIVE. A `0` or negative is a `ValueError`, not a silent
+    fallback or a verbatim write: `0` used to read as "not given" and a negative
+    was written as `contextWindow: -5`. There is deliberately no upper bound
+    beyond the ceiling check above — the contract is "positive", not "[1024,
+    window]", because a 1-token window is silly but it is still the caller's
+    decision.
     """
     window = _advertised_window(entry, mode=mode, context=context)
     try:

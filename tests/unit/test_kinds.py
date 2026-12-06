@@ -390,7 +390,7 @@ def test_use_on_an_image_model_never_starts_the_llm_pair(monkeypatch, capsys):
     monkeypatch.setattr(pair, "live_ranks", lambda *a, **k: (True, False))
     monkeypatch.setattr(cli.pair, "stop", lambda *a, **k: stopped.append(True))
     monkeypatch.setattr(
-        kinds, "set_default", lambda kind, name: default.update({kind: name}) or True
+        kinds, "set_default", lambda kind, name, **kw: default.update({kind: name}) or True
     )
     monkeypatch.setattr(cli.pair, "start", lambda *a, **k: pytest.fail("no rank may be launched"))
 
@@ -431,7 +431,7 @@ def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
     # that write lands in the developer's real `~/mlx-cluster/defaults.json` --
     # measured: reaching this line rewrote it to Qwen3-8B and the supervisor then
     # could not reload the GLM that had been serving.
-    monkeypatch.setattr(cli.kinds, "set_default", lambda kind, name: True)
+    monkeypatch.setattr(cli.kinds, "set_default", lambda kind, name, **kw: True)
     # This test is about the launch path, not supervisor handoff. Without the
     # patch it read the real machine: a supervisor running on the developer's Mac
     # (correctly detected since `SUPERVISOR_PATTERN` was fixed) took the handoff

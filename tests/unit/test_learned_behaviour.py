@@ -652,6 +652,124 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         )
         assert omp._advertised_window(entry, mode="shard", context=None) == 48000
 
+    def test_an_explicit_window_is_clamped_by_the_shard_prefill_ceiling(
+        self, tmp_path, monkeypatch
+    ):
+        """Measured on Qwen3-14B-4bit: trained 40,960, pair dies past 32,000.
+
+        `--context 40000` on a sharded pair was written verbatim, so omp planned
+        8,000 tokens that die at prefill — `SHARD_PREFILL_CEILING` records a
+        40,028-token prompt OOM'ing rank 1 at 20,224 tokens of prefill.
+        """
+        from mlxshard import models as model_ops, omp
+
+        monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
+        entry = self._model(tmp_path / "trained", 40960)
+        assert omp._advertised_window(entry, mode="shard", context=40000) == 32000
+        assert omp._advertised_window(entry, mode="shard", context=40000) == (
+            model_ops.SHARD_PREFILL_CEILING
+        )
+
+    def test_an_explicit_window_is_not_clamped_by_swap(self, tmp_path, monkeypatch):
+        """A GUARD, and it passes at base: the flag must stay not-inert.
+
+        `514b2ab` made `--context` the user's decision instead of a re-derivation
+        of live swap. Pinning swap far above the danger line must NOT halve an
+        explicit 30,000 down to 15,000 — that is the regression the flag exists to
+        escape, and `_hard_ceiling` must only apply the pair's PREFILL wall.
+        """
+        from mlxshard import models as model_ops, omp
+
+        monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
+        monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.99)
+        entry = self._model(tmp_path / "trained", 40960)
+        assert omp._advertised_window(entry, mode="shard", context=30000) == 30000
+
+    def test_a_packed_server_clamps_to_its_enforced_context(self, tmp_path, monkeypatch):
+        """A GUARD (passes at base): packed weights never shard, so the pair wall
+        must not cut their own enforced `--context` — 32,768 is not overridden by
+        the 32,000 shard figure even if a stray mode says "shard"."""
+        from mlxshard import packed
+        from mlxshard.config import LAMQ_CONTEXT
+
+        monkeypatch.setattr(packed, "is_packed", lambda path: True)
+        entry = self._packed(tmp_path / "packed")
+        assert omp._advertised_window(entry, mode="shard", context=100000) == LAMQ_CONTEXT
+
+    def test_a_hand_edited_window_is_not_reported_as_servable(self, tmp_path, monkeypatch):
+        """A stale `contextWindow: 100000` flowed into `ps`/`list`/`show` verbatim.
+
+        The file is an honest mirror of what was configured, but every consumer
+        must read a window that can actually be served: 40,960 trained and 32,000
+        at the pinned step means 100,000 reports 32,000.
+        """
+        from mlxshard import cli, models as model_ops, omp
+
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (2 Macs, sharded)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 24000)
+        monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
+        entry = self._model(tmp_path / "trained", 40960)
+        assert omp.write_omp_entry(entry, mode="shard", context=40000) is True
+        assert "contextWindow: 32000" in target.read_text()
+
+        # Hand-edit past both ceilings, then read it back the way `ps`/`list` do.
+        target.write_text(
+            target.read_text().replace("contextWindow: 32000", "contextWindow: 100000")
+        )
+        assert omp.advertised_window(entry.name) == 100000, "the file is read verbatim"
+        assert cli.servable_context(entry, mode="shard") == 32000
+
+    def test_a_hand_edited_negative_window_falls_back_to_the_derived_one(
+        self, tmp_path, monkeypatch
+    ):
+        """Found in review: the read guard tested truthiness, so `-5` passed.
+
+        `min(-5, 32000)` is `-5`, so a hand-edited negative reached `ps`, `list`
+        and `show` verbatim — printing a window of minus five tokens and
+        "(-5) trim agent prompt". The writer refuses a negative; the reader was
+        only checking that the value was non-zero.
+        """
+        from mlxshard import cli, models as model_ops, omp
+
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (2 Macs, sharded)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 24000)
+        monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
+        entry = self._model(tmp_path / "trained", 40960)
+        assert omp.write_omp_entry(entry, mode="shard", context=40000) is True
+
+        target.write_text(target.read_text().replace("contextWindow: 32000", "contextWindow: -5"))
+        assert omp.advertised_window(entry.name) == -5, "the file is read verbatim"
+        served = cli.servable_context(entry, mode="shard")
+        assert served > 0, "a negative never reaches ps/list/show"
+        assert served != -5
+
+    def test_a_single_mode_read_with_an_unreadable_config_reports_no_zero(
+        self, tmp_path, monkeypatch
+    ):
+        """The read path's `if ceiling` guard, and it passes at base.
+
+        In single mode with an unreadable config `_hard_ceiling` is 0 (unknown);
+        `min(advertised, 0)` would report a 0-token window for a machine that
+        works. This is why the guard is not defensive noise.
+        """
+        from mlxshard import cli, omp
+
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 24000)
+        entry = self._unknown(tmp_path / "unknown")
+        assert omp.write_omp_entry(entry, mode="single", context=20000) is True
+
+        assert cli.servable_context(entry, mode="single") == 20000
+
 
 # --------------------------------------------------------------------------
 # Swap pressure: the OOM that looked like a too-large model
