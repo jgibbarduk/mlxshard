@@ -70,15 +70,26 @@ class TokenRefused(RuntimeError):
     """An existing token is too permissive to keep and too precious to replace."""
 
 
+#: The remedy for a token no client can present, worded once. A bad token is not
+#: repairable in place — the user does not know what a good one is — so the
+#: instruction is the one that mints a fresh secret.
+INVALID_TOKEN_FIX = "delete it and run `mlxshard agent install`"
+
+
 def token_state(path: Path) -> tuple[str, str]:
     """`(code, reason)`: the ONE token-validity policy, in one place.
 
     `code` is `"ok"` or one of `"missing"`, `"unreadable"`, `"empty"`,
-    `"permissive"`; `reason` is the human sentence (empty when ok). Every
-    caller — `_Token.load`, `ensure_token`, `agent token` — answers from here,
-    so a diagnostic verb cannot certify a token the daemon refuses (an empty
-    0600 file was exactly that divergence). `ensure_token` needs the CODE, not
-    a substring of the message, to decide between "mint" and "refuse".
+    `"invalid"`, `"permissive"`; `reason` is the human sentence (empty when ok).
+    Every caller — `_Token.load`, `ensure_token`, `agent token` — answers from
+    here, so a diagnostic verb cannot certify a token the daemon refuses (an
+    empty 0600 file was exactly that divergence). `ensure_token` needs the CODE,
+    not a substring of the message, to decide between "mint" and "refuse".
+
+    `"invalid"` is the content check, and it runs BEFORE the mode check because
+    a token no client can send is the more actionable fault: the fix is the same
+    on a 0600 file, and rotation would otherwise stop on a mode complaint for a
+    file it is about to replace anyway.
     """
     try:
         token = path.read_bytes().strip()
@@ -88,6 +99,24 @@ def token_state(path: Path) -> tuple[str, str]:
         return "unreadable", f"cannot read {path}: {exc}"
     if not token:
         return "empty", f"{path} is empty"
+    # `http.client` puts header values through a LATIN-1 codec and rejects CR/LF
+    # before that, so a token must be valid UTF-8, carry no newline, and hold
+    # nothing above U+00FF. Each clause below was measured against the real
+    # `putheader`: NUL, tab, DEL, U+00E9 and U+00FF pass; CR/LF raise ValueError;
+    # U+0100, the euro sign and emoji raise UnicodeEncodeError. A euro-sign token
+    # used to certify "ok" and then break every client.
+    try:
+        text = token.decode("utf-8")
+        text.encode("latin-1")
+    except UnicodeDecodeError:
+        return "invalid", f"{path} is not valid UTF-8; {INVALID_TOKEN_FIX}"
+    except UnicodeEncodeError:
+        return "invalid", (
+            f"{path} holds a character above U+00FF, which no HTTP header can "
+            f"carry; {INVALID_TOKEN_FIX}"
+        )
+    if "\r" in text or "\n" in text:
+        return "invalid", f"{path} contains a newline; {INVALID_TOKEN_FIX}"
     if path.stat().st_mode & 0o077:
         return "permissive", (
             f"{path} is group- or other-readable (mode 0o077 set); fix: chmod 600 {path}"

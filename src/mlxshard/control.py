@@ -13,7 +13,7 @@ Auth is the SAME bearer token the node agent uses, through the ONE predicate
 `launchd.bearer_ok` (which itself asks `launchd.token_state`). Loopback alone is
 NOT authorisation: the plan's security model says an IP check must never
 graduate to authz, and any local process could otherwise stop the model at will.
-An unusable token file (missing, empty, permissive) makes the path UNAVAILABLE
+An unusable token file (missing, empty, invalid, permissive) makes the path UNAVAILABLE
 (503), never silently open.
 
 Every request gets bytes: a raising `start()` or `evict()` is answered 503 with

@@ -175,10 +175,15 @@ def _token_file() -> Path:
 
 
 def _token() -> str:
-    """The bearer token, or '' when none has been installed."""
+    """The bearer token, or '' when none has been installed.
+
+    `ValueError` beside `OSError` because `read_text(encoding="utf-8")` raises
+    `UnicodeDecodeError` (a `ValueError`) for a non-UTF-8 file: no token is one
+    this client can present, so it reports "" rather than raising.
+    """
     try:
         return _token_file().read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 
@@ -334,8 +339,13 @@ def command(
         # Alive but silent within the budget — NOT absence. Naming the budget
         # stops a caller reporting a live operation as a dead service.
         return Result(None, {"error": f"no answer within {budget:.0f}s", "timeout": True})
-    except (OSError, http.client.HTTPException):
-        # OSError covers a reset connection; HTTPException a malformed line.
+    except (OSError, http.client.HTTPException, ValueError):
+        # OSError covers a reset connection; HTTPException a malformed line;
+        # ValueError the invalid-header case `putheader` raises for a CR/LF
+        # bearer (`Bearer abc\ndef`) and the non-UTF-8 token from `_token`, so a
+        # token file no client can present reports unreachable instead of
+        # raising out of the caller. Kept AFTER the refused/timeout clauses
+        # because those carry distinct semantics and `ValueError` is a fallback.
         return Result(None, None)
     finally:
         conn.close()

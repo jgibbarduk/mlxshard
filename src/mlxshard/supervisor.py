@@ -35,11 +35,10 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
 
-from . import control
+from . import api, control
 from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
 from .shell import Shell
 
@@ -525,16 +524,26 @@ def _resident_mode(path: str) -> str:
 
 
 def _healthy_once(port: int, timeout: float = 5.0) -> bool:
-    """One health probe, for the repair check (not the startup wait)."""
+    """One health probe, for the repair check (not the startup wait).
+
+    Catches `api.TRANSPORT_ERRORS` rather than a hand-written tuple: this is
+    reached from `_pair_usable` and `idle_loop`'s `_repair_if_collapsed`, neither
+    of which wraps it, so a `BadStatusLine` from a malformed `/health` used to
+    kill the repair thread outright.
+    """
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as response:
             return response.status == 200
-    except (urllib.error.URLError, OSError):
+    except api.TRANSPORT_ERRORS:
         return False
 
 
 def _await_health(port: int, timeout: float, stop: threading.Event) -> bool:
-    """Poll the private port until the server reports healthy or time expires."""
+    """Poll the private port until the server reports healthy or time expires.
+
+    The same catch set as `_healthy_once`; a malformed `/health` during `start()`
+    must read as "did not become healthy", not raise out of the caller.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if stop.is_set():
@@ -543,7 +552,7 @@ def _await_health(port: int, timeout: float, stop: threading.Event) -> bool:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as response:
                 if response.status == 200:
                     return True
-        except (urllib.error.URLError, OSError):
+        except api.TRANSPORT_ERRORS:
             pass
         time.sleep(0.5)
     return False
@@ -574,6 +583,12 @@ def forward(
     Reading the response fully rather than streaming keeps this small and correct
     for both the JSON and the SSE paths: `mlx_lm.server` sends no Content-Length on
     SSE, so the body ends at EOF, which `http.client` already handles.
+
+    Deliberately NOT wrapped in `api.TRANSPORT_ERRORS`: its only caller,
+    `handle_connection`, already catches every exception and turns it into a
+    well-formed 503 carrying `str(exc)`, so the cause is not lost. A second
+    wrapper here would convert an infrastructure fault into an upstream-failure
+    tuple at a layer nothing observes.
     """
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     send = {k: v for k, v in headers.items() if k.lower() not in HOP_HEADERS}

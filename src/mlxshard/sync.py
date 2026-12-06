@@ -363,6 +363,13 @@ from mlxshard import config, launchd, store
 new = __NEW__
 p = config.AGENT_TOKEN_FILE
 code, reason = launchd.token_state(p)
+# ONLY "permissive" refuses, and an "invalid" peer token DELIBERATELY falls
+# through to the overwrite below. This half is the TARGET of a known-good token:
+# rotation is how a corrupt peer token is repaired, and the local half ("the
+# source", which never spreads a bad secret) tells the user the remedy is to
+# rotate on this Mac. Refusing here would make a corrupt peer token unfixable
+# without SSH — exactly what the no-SSH install exists to avoid. Do not
+# "restore symmetry" by refusing "invalid" too.
 if code == "permissive":
     sys.stderr.write(reason + "\\n")
     raise SystemExit(3)
@@ -396,10 +403,11 @@ def _peer_host(shell: Shell) -> str:
 def _local_token() -> bytes | None:
     """This Mac's token bytes, or None with a logged reason when unusable.
 
-    `launchd.token_state` is the ONE validity policy. A missing, empty or
-    permissive local token is never mirrored: sending an unusable secret would
-    spread a token the daemon refuses, and a missing one would overwrite the
-    peer's working copy with nothing.
+    `launchd.token_state` is the ONE validity policy. A missing, empty, invalid
+    or permissive local token is never mirrored: sending an unusable secret
+    would spread a token the daemon refuses, and a missing one would overwrite
+    the peer's working copy with nothing. Its reason sentence is the whole
+    report, so there is no second wording here to drift.
     """
     from . import config, launchd
 
@@ -409,21 +417,10 @@ def _local_token() -> bytes | None:
         log(f"token: not mirroring — {reason}")
         return None
     try:
-        raw = path.read_bytes().strip()
+        return path.read_bytes().strip()
     except OSError as exc:
         log(f"token: not mirroring — cannot read {path}: {exc}")
         return None
-    try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
-        # The bearer travels in a UTF-8 header; such a file cannot authenticate
-        # anyone, so copying it would only spread a broken secret.
-        log(
-            f"token: not mirroring — {path} is not UTF-8; rotate it on this Mac "
-            f"with `mlxshard agent install` after deleting it"
-        )
-        return None
-    return raw
 
 
 def mirror_token(shell: Shell, *, dry_run: bool = False) -> int:

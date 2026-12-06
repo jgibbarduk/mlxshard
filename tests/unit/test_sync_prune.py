@@ -374,6 +374,37 @@ class TestTokenMirror:
         assert sync.mirror_token(shell) == 1
         assert peer_token.read_bytes() == b"world-readable"
 
+    def test_an_invalid_peer_token_is_overwritten(self, cluster, tmp_path, monkeypatch):
+        """A FUTURE-GUARD PIN, not a bug regression: this passes on pre-fix code too.
+
+        Before `"invalid"` existed, a euro-sign peer token also fell through and
+        was overwritten, so nothing here changed. It is here to stop a later
+        "symmetry hardening" from making the peer refuse what the local half
+        refuses, which would leave a corrupt peer token unfixable without SSH.
+
+        The peer half is the TARGET of a known-good token. `_TOKEN_PROGRAM`
+        refuses only `permissive`, so an `invalid` peer token falls through and is
+        REPLACED — that is the repair path. Refusing here would make a corrupt
+        peer token unfixable without SSH, exactly what the no-SSH install avoids.
+        """
+        import os
+
+        peer_cluster = tmp_path / "peer-cluster"
+        peer_cluster.mkdir()
+        peer_token = peer_cluster / "agent.token"
+        peer_token.write_bytes("sec\u20acret".encode())
+        os.chmod(peer_token, 0o600)
+        self._local(cluster, monkeypatch, b"this-macs-token")
+        shell = self._Shell("peer@127.0.0.1", peer_cluster)
+        monkeypatch.setattr(config, "AGENT_URL", "127.0.0.1:8422")
+
+        from mlxshard import agentclient
+
+        monkeypatch.setattr(agentclient, "command", lambda kind, **kw: agentclient.Result(200, {}))
+        assert sync.mirror_token(shell) == 0
+        assert peer_token.read_bytes() == b"this-macs-token"
+        assert os.stat(peer_token).st_mode & 0o777 == 0o600
+
     def test_a_missing_local_token_writes_nothing_to_the_peer(self, cluster, tmp_path, monkeypatch):
         peer_cluster = tmp_path / "peer-cluster"
         peer_cluster.mkdir()

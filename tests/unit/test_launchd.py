@@ -207,6 +207,18 @@ class TestTokenLifecycle:
         launchd.ensure_token(target)
         assert target.read_bytes().strip()
 
+    def test_an_invalid_token_is_refused_and_left_byte_for_byte(self, tmp_path):
+        """An "invalid" token lands on `ensure_token`'s final refusal: the local
+        half is the SOURCE and must never silently replace a secret it cannot
+        explain. Mirrors the permissive case above."""
+        target = tmp_path / "agent.token"
+        original = "sec\u20acret".encode()
+        target.write_bytes(original)
+        target.chmod(0o600)
+        with pytest.raises(launchd.TokenRefused, match=r"above U\+00FF"):
+            launchd.ensure_token(target)
+        assert target.read_bytes() == original
+
     def test_default_path_is_resolved_at_call_time(self, tmp_path, monkeypatch):
         """A default argument would freeze the import-time path and break /reload."""
         monkeypatch.setattr(config, "AGENT_TOKEN_FILE", tmp_path / "late.token")
@@ -507,6 +519,67 @@ class TestTokenState:
         path.chmod(0o600)
         assert launchd.token_state(path)[0] == "empty"
         assert launchd.token_problem(path)[0] is False
+
+    @pytest.mark.parametrize(
+        ("payload", "fragment"),
+        [
+            (b"secret\r\nX-Injected: yes", "newline"),
+            (b"sec\nret", "newline"),
+            (b"\xff\xfe", "not valid UTF-8"),
+            # The U+00FF rule, not merely "valid UTF-8": `http.client` encodes
+            # header values as latin-1 and raises UnicodeEncodeError here.
+            ("sec\u20ac".encode(), "above U+00FF"),
+        ],
+        ids=["crlf", "bare-lf", "non-utf8", "euro"],
+    )
+    def test_a_token_no_client_can_send_is_invalid(self, tmp_path, payload, fragment):
+        path = tmp_path / "agent.token"
+        path.write_bytes(payload)
+        path.chmod(0o600)
+        code, reason = launchd.token_state(path)
+        assert code == "invalid"
+        assert fragment in reason
+        assert launchd.INVALID_TOKEN_FIX in reason
+
+    @pytest.mark.parametrize(
+        "payload",
+        # Measured against the real `putheader`: these all pass. Refusing them
+        # would de-authenticate a token that currently works.
+        [b"sec\x00ret", b"sec\tret", "sec\u00e9".encode(), b"sec\xc3\xbf"],
+        ids=["nul", "tab", "e-acute", "u00ff"],
+    )
+    def test_characters_http_client_accepts_stay_ok(self, tmp_path, payload):
+        path = tmp_path / "agent.token"
+        path.write_bytes(payload)
+        path.chmod(0o600)
+        assert launchd.token_state(path) == ("ok", "")
+
+    def test_content_is_reported_before_a_bad_mode(self, tmp_path):
+        """A CRLF token at 0644 is `invalid`, not `permissive`: the content fault
+        is the more actionable one, and rotation replaces the file anyway."""
+        path = tmp_path / "agent.token"
+        path.write_bytes(b"secret\r\nX: y")
+        path.chmod(0o644)
+        assert launchd.token_state(path)[0] == "invalid"
+
+    def test_the_daemon_refuses_an_invalid_token(self, tmp_path):
+        from mlxshard import agent
+
+        path = tmp_path / "agent.token"
+        path.write_bytes(b"sec\nret")
+        path.chmod(0o600)
+        assert agent._Token().load(path) is False
+
+    def test_an_invalid_token_makes_the_endpoint_unavailable(self, tmp_path, monkeypatch):
+        """`expected=None` re-asks `token_state` every call, so `/control` closes
+        rather than opening on a token file no client could present."""
+        path = tmp_path / "agent.token"
+        path.write_bytes(b"sec\nret")
+        path.chmod(0o600)
+        monkeypatch.setattr(config, "AGENT_TOKEN_FILE", path)
+        status, reason = launchd.bearer_ok({"Authorization": "Bearer sec"})
+        assert status == launchd.UNAVAILABLE
+        assert "unusable" in reason
 
 
 class TestLaunchctlAbsence:
