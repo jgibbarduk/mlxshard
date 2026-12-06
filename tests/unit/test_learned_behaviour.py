@@ -1550,7 +1550,7 @@ def test_a_failed_shard_probe_does_not_erase_serving_gates(monkeypatch, tmp_path
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: saved.update(models))
     # `cmd_test` now resolves through `_registry_including_disk`, which also
     # persisting newly-found disk models is by design. Stub it so this test is
-    # about the gate contract, not about what happens to be in ~/mlx-cluster.
+    # about the gate contract, not about what happens to be in ~/shardly-cluster.
     monkeypatch.setattr(cli, "with_disk", lambda: {"m": serving})
     from shardly import models as model_ops
 

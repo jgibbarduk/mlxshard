@@ -21,7 +21,7 @@ Two verbs:
 
 Exit: 0 clean, 1 violation found, 2 usage or environment error (never a pass).
 
-Escape hatch: ``MLXSHARD_SKIP_HOOK=1`` or ``git commit --no-verify``. Both are
+Escape hatch: ``SHARDLY_SKIP_HOOK=1`` or ``git commit --no-verify``. Both are
 deliberate and visible; say why in the commit body.
 """
 
@@ -73,7 +73,10 @@ def is_linked_worktree() -> bool:
 
 
 def skip_requested() -> bool:
-    return os.environ.get("MLXSHARD_SKIP_HOOK", "").strip() not in ("", "0")
+    # The new name, with the pre-rename one still honoured: a shell alias or a
+    # habit must not silently stop bypassing the guard and block a merge commit.
+    raw = os.environ.get("SHARDLY_SKIP_HOOK") or os.environ.get("MLXSHARD_SKIP_HOOK", "")
+    return raw.strip() not in ("", "0")
 
 
 def direct_commits(limit: int = 50) -> list[str]:
@@ -94,7 +97,7 @@ def check() -> int:
         return 0
     if skip_requested():
         sys.stderr.write(
-            f"worktree-guard: bypassed by MLXSHARD_SKIP_HOOK — committing directly on {PROTECTED}.\n"
+            f"worktree-guard: bypassed by SHARDLY_SKIP_HOOK — committing directly on {PROTECTED}.\n"
             "Say why in the commit body; `cleanup` will still report this commit.\n"
         )
         return 0
@@ -117,7 +120,7 @@ def check() -> int:
         "",
         "and lands through `wt merge`, which rebases and fast-forwards.",
         "",
-        "Main-only commit that genuinely must happen? MLXSHARD_SKIP_HOOK=1, and",
+        "Main-only commit that genuinely must happen? SHARDLY_SKIP_HOOK=1, and",
         "say why in the commit body.",
         "",
     ]
