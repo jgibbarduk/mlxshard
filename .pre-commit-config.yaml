@@ -1,0 +1,78 @@
+# Pre-commit hooks for mlxshard / shardly.
+#
+# Install once:   uv tool install pre-commit && pre-commit install
+# Run manually:   pre-commit run --all-files
+#
+# What is here and why, in order of what it costs to get wrong:
+#
+#   1. worktree-guard   blocks a commit made on main in the shared checkout.
+#                       The rule is prose ("work happens in a worktree") and has
+#                       been violated by the session that wrote it. This makes it
+#                       mechanical. Cheap: reads a reflog.
+#   2. ruff             the same linter `task lint` runs, so a commit cannot be
+#                       cleaner than CI or dirtier than it.
+#   3. no-private-domain  this repo is public. A home domain or an internal host
+#                       must never reach a commit; it did once, in two launchd
+#                       labels that shipped for weeks.
+#   4. pytest-gates     the unit suite, which is the only thing that knows the
+#                       launchd migration still works. Slow; `stages` keeps it
+#                       last so the fast hooks fail first.
+#
+# Deliberately NOT here: `task check` (runs lint again), the docs-site build (it
+# lives in another repository), and anything that needs the serving venv (mflux,
+# mlx-lm) — a pre-commit hook must not require a 10 GB install to pass.
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: worktree-guard
+        name: worktree guard (no commits on main)
+        # `always_run` + `pass_filenames: false`: the question is about the
+        # CHECKOUT, not about which files are staged, so it must fire on a
+        # docs-only commit too. A guard that only runs when a .py file is staged
+        # has a hole exactly where the careless commit goes.
+        #
+        # Escape hatch for the rare genuinely main-only commit: MLXSHARD_SKIP_HOOK=1
+        # (or `git commit --no-verify`), then say why in the commit body.
+        entry: python3 scripts/worktree-guard.py check
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+
+      - id: ruff
+        name: ruff (lint, autofix)
+        # `--fix` so the hook leaves the tree in the state it asked for; the
+        # commit fails and the author reviews the diff, rather than the hook
+        # reporting problems nobody fixes.
+        entry: uvx ruff@0.15.21 check --fix
+        language: system
+        types: [python]
+        require_serial: true
+
+      - id: no-private-domain
+        name: no private or internal domain
+        # This repository is public. A home domain, an internal hostname or a
+        # personal path in a committed file is a leak that review has already
+        # missed twice (two launchd labels carried one for weeks).
+        entry: python3 scripts/no-private-domain.py
+        language: system
+        always_run: true
+        pass_filenames: false
+
+  - repo: local
+    hooks:
+      - id: pytest-gates
+        name: unit gates (launchd migration, labels, packaging)
+        # The subset that has caught real regressions here: the launchd migration
+        # path and the packaging entry points. The full suite is `task test`; it
+        # takes four minutes and does not belong in a commit loop.
+        # The system python has no pytest; the project's interpreter is the
+        # serving venv. Fail OPEN when it is absent (a fresh clone, a machine
+        # that has not run `shardly install`), because a hook that blocks every
+        # commit on a missing optional dependency teaches people to --no-verify.
+        entry: python3 scripts/run-gates.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

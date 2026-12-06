@@ -58,7 +58,7 @@ _GOLDEN_SUPERVISOR = """<?xml version="1.0" encoding="UTF-8"?>
 \t<key>KeepAlive</key>
 \t<false/>
 \t<key>Label</key>
-\t<string>local.mlxshard.supervisor</string>
+\t<string>dev.shardly.supervisor</string>
 \t<key>ProgramArguments</key>
 \t<array>
 \t\t<string>{python}</string>
@@ -308,42 +308,92 @@ class TestSetPeer:
 
 
 class TestStaleSweep:
-    def test_sweeps_a_legacy_label_once(self, tmp_path, monkeypatch, no_launchctl):
-        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
-        legacy = tmp_path / f"{launchd.LEGACY_AGENT_LABEL}.plist"
-        legacy.write_bytes(b"old")
-        assert launchd.sweep_stale(launchd.LEGACY_AGENT_LABEL) is True
-        assert not legacy.exists()
-        # Second run: nothing to remove, still no error.
-        assert launchd.sweep_stale(launchd.LEGACY_AGENT_LABEL) is False
+    """The sweep removes what this tool installed, by content, across a rename."""
 
-    def test_leaves_the_current_supervisor_label_alone(self, tmp_path, monkeypatch, no_launchctl):
-        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
-        current = tmp_path / f"{launchd.LABEL}.plist"
-        current.write_bytes(b"live")
-        assert launchd.sweep_stale(launchd.LABEL) is False
-        assert current.exists()
-        assert no_launchctl == []  # not even booted out
+    def _plist(self, directory, label, program):
+        plist = directory / f"{label}.plist"
+        plist.write_bytes(
+            plistlib.dumps({"Label": label, "ProgramArguments": list(program)})
+        )
+        return plist
 
-    def test_leaves_the_agent_label_alone(self, tmp_path, monkeypatch, no_launchctl):
+    def test_sweeps_an_old_supervisor_label(self, tmp_path, monkeypatch, no_launchctl):
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
-        monkeypatch.setattr(config, "AGENT_LABEL", "agent.live")
-        live = tmp_path / "agent.live.plist"
-        live.write_bytes(b"live")
-        assert launchd.sweep_stale("agent.live") is False
+        old = self._plist(
+            tmp_path, "dev.shardly.supervisor.old", ["/py", "-m", "mlxshard.supervisor"]
+        )
+        assert launchd.sweep_stale(old) is True
+        assert not old.exists()
+        # Idempotent: a second call finds nothing.
+        assert launchd.sweep_stale(old) is False
+
+    def test_sweeps_an_old_agent_label(self, tmp_path, monkeypatch, no_launchctl):
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        old = self._plist(tmp_path, "com.example.agent", ["/py", "-m", "mlxshard.agent"])
+        assert launchd.sweep_stale(old) is True
+        assert not old.exists()
+
+    def test_leaves_an_unrelated_service_alone(self, tmp_path, monkeypatch, no_launchctl):
+        """Anything that does not launch this tool is not ours to delete."""
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        stranger = self._plist(tmp_path, "com.example.unrelated", ["/usr/bin/thing"])
+        assert launchd.sweep_stale(stranger) is False
+        assert stranger.exists()
+        assert no_launchctl == []
+
+    def test_leaves_an_unreadable_plist_alone(self, tmp_path, monkeypatch, no_launchctl):
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        broken = tmp_path / "com.example.broken.plist"
+        broken.write_bytes(b"not a plist")
+        assert launchd.sweep_stale(broken) is False
+        assert broken.exists()
+        assert no_launchctl == []
+
+    def test_never_sweeps_a_current_label(self, tmp_path, monkeypatch, no_launchctl):
+        """A running supervisor must not boot itself out mid-install."""
+        monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
+        live = self._plist(
+            tmp_path, launchd.SUPERVISOR_LABEL, ["/py", "-m", "mlxshard.supervisor"]
+        )
+        assert launchd.sweep_stale(live) is False
         assert live.exists()
         assert no_launchctl == []
 
-    def test_refuses_any_label_it_never_created(self, tmp_path, monkeypatch, no_launchctl):
-        """An ALLOWLIST: a label from a caller, a typo or a file is not ours to
-        delete, whether or not anyone thought to blacklist it."""
+    def test_stale_plists_finds_only_retired_ones(self, tmp_path, monkeypatch):
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
-        stranger = tmp_path / "com.example.unrelated.plist"
-        stranger.write_bytes(b"not ours")
-        assert launchd.sweep_stale("com.example.unrelated") is False
-        assert stranger.exists()
-        assert no_launchctl == []
-        assert launchd.SWEEPABLE_LABELS == {launchd.LEGACY_AGENT_LABEL}
+        monkeypatch.setattr(config, "AGENT_LABEL", "dev.shardly.agent")
+        self._plist(tmp_path, launchd.SUPERVISOR_LABEL, ["/py", "-m", "mlxshard.supervisor"])
+        self._plist(tmp_path, "dev.shardly.agent", ["/py", "-m", "mlxshard.agent"])
+        old = self._plist(tmp_path, "com.example.retired", ["/py", "-m", "mlxshard.agent"])
+        self._plist(tmp_path, "com.example.other", ["/usr/bin/thing"])
+        assert launchd.stale_plists() == [old]
+
+
+class TestLabelNamespace:
+    """Every label a public install writes lives in a domain the project owns.
+
+    A label starting `net.` claims a registrable domain, and the one this project
+    used to claim was a private home domain that resolves nowhere. These
+    assertions make a second namespace impossible to add without noticing.
+    """
+
+    def test_labels_use_the_project_domain(self):
+        assert launchd.SUPERVISOR_LABEL == "dev.shardly.supervisor"
+        assert config.AGENT_LABEL == "dev.shardly.agent"
+
+    def test_no_label_claims_a_foreign_domain(self):
+        for label in (launchd.SUPERVISOR_LABEL, config.AGENT_LABEL):
+            assert label.startswith("dev.shardly."), label
+
+    def test_the_sweep_names_no_retired_label(self):
+        """Identity is what a plist runs, not what it was called.
+
+        A rename should not leave its predecessor's name in the source: the
+        sweep has to keep working after a second rename, and it does that by
+        reading `ProgramArguments`.
+        """
+        assert not hasattr(launchd, "SWEEPABLE_LABELS")
+        assert launchd.OURS_ARGV
 
 
 class TestInstallAgent:
@@ -354,8 +404,13 @@ class TestInstallAgent:
         the peer, then load the plist — each piece landing where the plan says."""
         cluster = tmp_path / "cluster"
         cluster.mkdir()
-        legacy = tmp_path / f"{launchd.LEGACY_AGENT_LABEL}.plist"
-        legacy.write_bytes(b"old")
+        legacy = tmp_path / "com.example.retired-agent.plist"
+        legacy.write_bytes(
+            plistlib.dumps(
+                {"Label": "com.example.retired-agent",
+                 "ProgramArguments": ["/py", "-m", "mlxshard.agent"]}
+            )
+        )
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
         monkeypatch.setattr(config, "CLUSTER_CONFIG", cluster / "config.json")
         monkeypatch.setattr(config, "AGENT_TOKEN_FILE", cluster / "agent.token")

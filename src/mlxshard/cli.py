@@ -60,6 +60,16 @@ from .registry import (
 )
 from .shell import Shell, log
 
+def _cmd() -> str:
+    """The name this process was invoked as: `shardly` or `mlxshard`.
+
+    Both are one `main` under two console scripts, and every hint string below
+    tells the reader what to type next. Hardcoding one name means half the users
+    are told to run a command they do not have on PATH.
+    """
+    name = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ""
+    return name if name in ("shardly", "mlxshard") else "shardly"
+
 
 # --------------------------------------------------------------------------
 # Commands
@@ -123,7 +133,7 @@ def cmd_pull(repo: str, name: str = "") -> int:
         # A drafter is not servable: registering it would offer `use` a model that
         # cannot start. It is discovered from its manifest by the runtime instead.
         print(f"pulled {plan.name} ({revision[:12]})")
-        print(f"drafter for: mlxshard use <model>  (looks for {plan.name})")
+        print(f"drafter for: {_cmd()} use <model>  (looks for {plan.name})")
         return EXIT_OK
 
     models = load_registry()
@@ -138,7 +148,7 @@ def cmd_pull(repo: str, name: str = "") -> int:
     models[plan.name] = entry
     save_registry(models)
     print(f"pulled {plan.name} ({revision[:12]})")
-    print(f"next: mlxshard test {plan.name}")
+    print(f"next: {_cmd()} test {plan.name}")
     if kind == "video":
         from . import video
 
@@ -712,7 +722,7 @@ def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
     models = with_disk()
     entry = models.get(name)
     if entry is None:
-        log(f"no such model: {name} — run: mlxshard pull <hf-repo>")
+        log(f"no such model: {name} — run: {_cmd()} pull <hf-repo>")
         return EXIT_FAIL
 
     if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND and mode:
@@ -750,7 +760,7 @@ def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
         print(f"  {gate:<9} {label}")
 
     if models[name].verified:
-        print(f"{name} verified — run: mlxshard use {name}")
+        print(f"{name} verified — run: {_cmd()} use {name}")
         return EXIT_OK
     log(f"{name} failed: {', '.join(models[name].failed_gates())}")
     return EXIT_FAIL
@@ -797,7 +807,7 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
         return EXIT_FAIL
     if not entry.verified:
         log(f"{name} is not verified (failed: {', '.join(entry.failed_gates())})")
-        log(f"run: mlxshard test {name}")
+        log(f"run: {_cmd()} test {name}")
         return EXIT_FAIL
 
     if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND:
@@ -959,7 +969,7 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
         if not name and stale and recorded is None:
             # Mirror supervisor.py:439-445: a default naming a model this registry
             # does not have sends the operator hunting for a missing setting.
-            log(f"the recorded default {stale!r} is not in the registry — run: mlxshard use <name>")
+            log(f"the recorded default {stale!r} is not in the registry — run: {_cmd()} use <name>")
         elif (
             not name
             and recorded is not None
@@ -971,7 +981,7 @@ def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int
                 f"the recorded default {stale!r} is a {recorded.kind} model: {kinds.run_hint(recorded.kind)}"
             )
         else:
-            log("no verified model — run: mlxshard pull <repo> && mlxshard test <name>")
+            log(f"no verified model — run: {_cmd()} pull <repo> && {_cmd()} test <name>")
         return EXIT_FAIL
     # Kept on purpose: `pick`'s named branch returns None on a kind mismatch, so
     # without this gate `mlxshard serve SomeImageModel` would print "no verified
@@ -1269,14 +1279,14 @@ def cmd_install(*, dry_run: bool = False, idle: int = launchd.DEFAULT_IDLE_SECON
     else:
         print(f"creating serving venv {py} (this takes a few minutes)")
         if not _build_venv(py, lock):
-            log("venv build failed; fix the error above and re-run `mlxshard install`")
+            log(f"venv build failed; fix the error above and re-run `{_cmd()} install`")
             return EXIT_FAIL
         print(f"created {py}")
 
     if dry_run:
-        print("would install the node agent (mlxshard agent install)")
-        print(f"would install autostart, idle {idle}s (mlxshard autostart install)")
-        print("dry run: nothing written; `mlxshard doctor` would run here")
+        print(f"would install the node agent ({_cmd()} agent install)")
+        print(f"would install autostart, idle {idle}s ({_cmd()} autostart install)")
+        print(f"dry run: nothing written; `{_cmd()} doctor` would run here")
         return EXIT_OK
 
     # 2 and 3: the real verbs. Each already prints its own result and returns
@@ -1286,7 +1296,7 @@ def cmd_install(*, dry_run: bool = False, idle: int = launchd.DEFAULT_IDLE_SECON
         ("autostart", cmd_autostart(action="install", idle=idle)),
     ):
         if code != EXIT_OK:
-            log(f"{step} install failed; fix the error above and re-run `mlxshard install`")
+            log(f"{step} install failed; fix the error above and re-run `{_cmd()} install`")
             return code
 
     # 4. Verify with the command that already knows what "healthy" means.
@@ -1328,7 +1338,7 @@ def _check_leaks() -> int:
         age = f" up {human_duration(leak.age)}" if leak.age else ""
         who = f"pid {leak.pid} " if leak.pid else ""
         print(f"leak: {who}on {leak.where}{age} — {leak.detail}")
-    print("  fix: mlxshard stop")
+    print(f"  fix: {_cmd()} stop")
     return len(leaks)
 
 
@@ -1436,7 +1446,7 @@ def _check_duplicate_servers() -> int:
         f"servers: {len(serving)} model servers running — a single-Mac setup "
         f"expects one; extras hold memory and answer on stale code"
     )
-    print("  fix: mlxshard stop")
+    print(f"  fix: {_cmd()} stop")
     return 1
 
 

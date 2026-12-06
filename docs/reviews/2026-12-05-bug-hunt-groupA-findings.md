@@ -6,7 +6,7 @@ no services started/stopped, nothing killed. Every `file:line` was read in the
 file at HEAD `aa4d7c4`.
 
 Dynamic checks used this machine's live supervisor (`pid 40936`, launchd job
-`local.mlxshard.supervisor`), its supervised upstream on `127.0.0.1:8421`, the
+`local.mlxshard.supervisor`)` allow-private-domain, its supervised upstream on `127.0.0.1:8421`, the
 peer's ssh holder, the real `~/mlx-cluster/logs/supervised.log`, and throwaway
 processes under `/tmp` for `pgrep`/`pkill`/`subprocess` semantics. Findings that
 are reasoned from code but not directly observed carry `[INFERENCE]`.

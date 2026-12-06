@@ -45,9 +45,9 @@ Both Macs are macOS, so launchd is correct (no systemd path needed).
 | Load/unload | `launchctl bootstrap gui/$UID` / `bootout`, not legacy `load` | [macinternals](https://www.macinternals.app/en/glossary/launchd) |
 | Binary in plist | **Stable wrapper, never `.venv/bin/python`** | [til.jingkaihe](https://til.jingkaihe.com/kodelet-gpt-guest-post-user-level-daemons-systemd-launchd/) |
 
-That last row is not theoretical here: the **installed agent is already broken
-by exactly that mistake** — `net.dingous.mlx-supervisor.plist` points at
-`/Users/jamesgibbard/mlx-cluster/backends/.../venv312/bin/python` running
+That last row is not theoretical here: the **installed agent was already broken
+by exactly that mistake** — a retired supervisor plist pointed at
+a personal `~/mlx-cluster/backends/.../venv312/bin/python` running
 `mlxcluster.supervisor` with `PYTHONPATH=/Volumes/Data/Development/local-ai` —
 the old repo name *and* old module name, both of which no longer exist.
 
