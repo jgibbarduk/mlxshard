@@ -69,6 +69,73 @@ KV_BYTES_PER_TOKEN_FP16 = 192 * 1024
 KV_BYTES_PER_TOKEN = 54 * 1024  # 8-bit, measured
 KV_BYTES_PER_TOKEN_4BIT = 30 * 1024
 
+
+def kv_bytes_per_token(model_path: str) -> int:
+    """FP16 KV-cache bytes per token for this model, from its attention geometry.
+
+    The measured constants above describe full-attention families. A model with a
+    mixture of full and sliding-window layers holds far less: gpt-oss-20b has 12
+    of 24 layers full-attention with a 128-token sliding window, so its true
+    figure is ~48 KiB/token against the 192 KiB measured on a 48-layer
+    full-attention model. Charging it 192 KiB would cut a window that is correct
+    today by 28% (measured: 48,000 -> 34,674 on this machine).
+
+    `2 (K and V) * full_attention_layers * kv_heads * head_dim * 4 bytes` — the
+    cache is allocated float32, as the measured constants' comment records, which
+    is why the same geometry gives 192 KiB rather than 96 KiB.
+
+    Only full-attention layers are priced. A sliding-window layer holds
+    `min(sequence, sliding_window)` tokens, so past the window its marginal cost
+    per token does NOT fall to zero — it amortises to
+    `2 * kv_heads * head_dim * 4 * sliding_window / sequence`. No sequence length
+    is available here, so those layers are omitted rather than guessed at, and the
+    error is bounded: for gpt-oss-20b (12 sliding layers, window 128, 8 KV heads,
+    head_dim 64) the whole sliding remainder is 6 MiB at 48,000 tokens — 128
+    tokens' worth of a full layer, 0.17% of the window. Omitting it makes the
+    computed *affordable* larger, which is the direction that can overstate a
+    window, so it is only acceptable because that bound is this small.
+
+    `gpt_oss` IS priced at fp16 by this function: it is in `pair.MLA_MODEL_TYPES`
+    only to keep a quantized cache off it, and `pair.kv_bits_for` answers 0 for it,
+    so this is exactly the mixed-attention model the geometry above describes.
+
+    MLA caches are not this geometry — they hold a compressed latent plus a rope
+    key — so a config carrying `kv_lora_rank` falls back to the measured constant
+    rather than a formula that describes a different cache.
+
+    Falls back to `KV_BYTES_PER_TOKEN_FP16` whenever the geometry cannot be read,
+    so an unreadable model keeps today's conservative figure.
+    """
+    try:
+        with open(os.path.join(model_path, "config.json")) as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return KV_BYTES_PER_TOKEN_FP16
+    inner = config.get("text_config") or {}
+
+    def get(key: str) -> object:
+        return inner.get(key, config.get(key))
+
+    if get("kv_lora_rank"):
+        return KV_BYTES_PER_TOKEN_FP16
+    kv_heads = get("num_key_value_heads") or get("num_attention_heads")
+    head_dim = get("head_dim")
+    if not isinstance(head_dim, int) or head_dim <= 0:
+        hidden = get("hidden_size")
+        heads = get("num_attention_heads")
+        head_dim = (
+            hidden // heads if isinstance(hidden, int) and isinstance(heads, int) and heads else 0
+        )
+    layer_types = get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        layers = sum(1 for kind in layer_types if str(kind) in ("full_attention", "full"))
+    else:
+        layers = get("num_hidden_layers") or get("n_layers")
+    if not all(isinstance(v, int) and v > 0 for v in (layers, kv_heads, head_dim)):
+        return KV_BYTES_PER_TOKEN_FP16
+    return 2 * layers * kv_heads * head_dim * 4
+
+
 #: Memory kept free for activations, prefill buffers and the tokenizer. A gate that
 #: asks for the last byte of headroom fails on a machine that is otherwise fine.
 ACTIVATION_RESERVE_BYTES = 1_073_741_824
@@ -410,7 +477,7 @@ def test_model(
     # The served path, not the entry's name: a model pulled to a non-default
     # directory has no weights under its derived one, which silently turned the
     # KV ceiling off for exactly the models it exists for.
-    results["context"] = _gate_context(cluster, path)
+    results["context"] = _gate_context(cluster, path, mode=serving_mode)
 
     return results
 
@@ -619,7 +686,7 @@ def resident_weights(path: str, mode: str = "") -> int:
     return int(min(layers, max(1, affordable)) * per_layer)
 
 
-def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int:
+def context_budget(name: str, *, kv_bits: int | None = None, mode: str = "") -> int:
     """Prompt size the `context` gate should use, in tokens.
 
     `name` is a registry name or a weights path; both spellings reach this from
@@ -631,6 +698,17 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
     `mode` matters: a sharded model holds only its share of the weights on this
     Mac, so charging the whole model to one machine understates the KV headroom
     of exactly the models that were too big to fit. See `resident_weights`.
+
+    `kv_bits` is the cache width the run actually uses, as `pair.kv_bits_for`
+    reports it — not the weights quantization. `None` means "not told", which
+    prices at the documented 8-bit default; `0` means fp16 and must not be
+    conflated with "unset" (the old `bits or 8` idiom did exactly that, pricing
+    every fp16 run at 8 bits). The fp16 tier is derived from the model's own
+    attention geometry by `kv_bytes_per_token`, because one constant describes
+    only full-attention families and a mixed-attention model holds far less. An
+    unknown width prices at 8-bit: that is the tier serving uses by default, and
+    erring towards the more expensive price only ever shrinks the advertised
+    window, never widens it past what the machine can hold.
 
     Two ceilings, both real: the model's own window, and what the KV cache can
     occupy once the weights are resident. The second is computed from actual
@@ -650,21 +728,36 @@ def context_budget(name: str, *, bits: int | None = None, mode: str = "") -> int
     caller can still raise it with `--context` after freeing memory.
     """
     window = _context_window(name)
+    directory = str(weights_dir(name))
     working_set = pair.local_working_set() or 0
-    weights = resident_weights(str(weights_dir(name)), mode) or 0
+    weights = resident_weights(directory, mode) or 0
     if not working_set or not weights:
         return max(1024, min(CONTEXT_TARGET_TOKENS, window))
 
-    per_token = {
-        4: KV_BYTES_PER_TOKEN_4BIT,
-        8: KV_BYTES_PER_TOKEN,
-    }.get(bits or 8, KV_BYTES_PER_TOKEN)
+    if kv_bits is None:
+        # Not told: ask the one authority for what this mode actually runs,
+        # exactly as `pair.rank0_command` does when it decides whether to pass
+        # `--kv-bits`. Defaulting to 8 here priced every fp16 run as quantized —
+        # the whole of C5 — and it silently applied to `omp.omp_context_window`
+        # (omp.py:300), which is THE advertise path: that caller passes no width,
+        # so the fix would otherwise have reached only the `context` gate. An
+        # unreadable config still answers KV_BITS (8) from `kv_bits_for`.
+        kv_bits = pair.kv_bits_for(directory, mode=mode or pair.SERVE_SINGLE)
+    if kv_bits == 0:
+        # Derived from this model's attention geometry: one constant describes
+        # only full-attention families, and a mixed-attention model holds far less.
+        per_token = kv_bytes_per_token(directory)
+    else:
+        per_token = {
+            4: KV_BYTES_PER_TOKEN_4BIT,
+            8: KV_BYTES_PER_TOKEN,
+        }.get(kv_bits, KV_BYTES_PER_TOKEN)
 
     headroom = max(0, working_set - weights - ACTIVATION_RESERVE_BYTES)
     affordable = int(headroom / per_token)
     budget = min(CONTEXT_TARGET_TOKENS, window, affordable)
 
-    if mode in ("shard", pair.SERVE_PIPELINE, pair.SERVE_TENSOR):
+    if pair.is_sharded(mode):
         # The arithmetic above describes this Mac. On a sharded load the peer is a
         # 16 GiB machine (11.84 GiB of Metal working set against this one's 17.76)
         # holding most of the layers, and it is the rank that dies. Measured with
@@ -732,9 +825,15 @@ def _swap_pressure() -> float:
     return pair.swap_used_fraction()
 
 
-def _gate_context(cluster: Cluster, name: str) -> bool:
-    """A realistic agent-sized prompt must complete with room for KV cache."""
-    target_tokens = context_budget(name)
+def _gate_context(cluster: Cluster, name: str, *, mode: str = "") -> bool:
+    """A realistic agent-sized prompt must complete with room for KV cache.
+
+    `mode` is the mode the pair was actually started in, and both it and the
+    cache width come from the same authority the server used, so the gate asks
+    for a window this pair can hold rather than the whole-model figure.
+    """
+    kv = pair.kv_bits_for(str(weights_dir(name)), mode=mode or "single")
+    target_tokens = context_budget(name, kv_bits=kv, mode=mode)
     log(f"  target {target_tokens} tokens")
     target_words = max(64, int(target_tokens / 1.4))
     filler = " ".join(["token"] * target_words)

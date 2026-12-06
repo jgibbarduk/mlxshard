@@ -590,7 +590,7 @@ def test_load_gate_does_not_require_a_peer_in_single_mac_mode(monkeypatch, tmp_p
     monkeypatch.setattr(model_ops.pair, "stop", lambda *a, **k: None)
     monkeypatch.setattr(model_ops, "_gate_memory", lambda path, shell=None, **kw: True)
     monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
-    monkeypatch.setattr(model_ops, "_gate_context", lambda *a: True)
+    monkeypatch.setattr(model_ops, "_gate_context", lambda *a, **kw: True)
     monkeypatch.setattr(
         model_ops.api,
         "chat",
@@ -600,6 +600,50 @@ def test_load_gate_does_not_require_a_peer_in_single_mac_mode(monkeypatch, tmp_p
     entry = ModelEntry(name="m", path=str(model))
     results = model_ops.test_model(Cluster(), entry, shell=Shell())
     assert results["load"] is True
+
+
+def test_the_context_gate_proves_the_served_mode(monkeypatch, tmp_path):
+    """A sharded gate must price its own stage, not the whole checkpoint.
+
+    `test_model` resolves the serving mode for the memory gate and then discarded
+    it, so the context gate asked for a window computed from the entire model.
+    """
+    from mlxshard import models as model_ops
+
+    model = tmp_path / "m"
+    model.mkdir()
+    (model / "model-00001.safetensors").write_bytes(b"x" * 10)
+    (model / "config.json").write_text("{}")
+
+    seen: dict[str, str] = {}
+
+    def record(cluster, name, **kw):
+        seen["context"] = kw.get("mode", "")
+        return True
+
+    def record_memory(path, shell=None, **kw):
+        seen["memory"] = kw.get("mode", "")
+        return True
+
+    monkeypatch.setattr(model_ops.pair, "_serving_mode", lambda p, m, **k: pair.SERVE_PIPELINE)
+    monkeypatch.setattr(model_ops, "_gate_memory", record_memory)
+    monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
+    monkeypatch.setattr(model_ops, "_gate_context", record)
+    monkeypatch.setattr(
+        model_ops.pair,
+        "start",
+        lambda *a, **k: model_ops.pair.StartResult(True, "ready (2 Macs)", 1.0),
+    )
+    monkeypatch.setattr(
+        model_ops.api,
+        "chat",
+        lambda *a, **k: model_ops.api.Reply(ok=True, completed=True, text="OK"),
+    )
+
+    model_ops.test_model(Cluster(), ModelEntry(name="m", path=str(model)))
+
+    assert seen["context"] == pair.SERVE_PIPELINE
+    assert seen["context"] == seen["memory"], "both gates must prove the same mode"
 
 
 def test_context_gate_is_capped_by_memory_not_the_advertised_window(monkeypatch):
@@ -1087,6 +1131,60 @@ class TestPsShowsServedAndPlannedModes:
 
         cli.cmd_ps(False)
         assert "note:" not in capsys.readouterr().err
+
+
+class TestShowAndPsPriceTheSameMode:
+    """`show` printed the whole-checkpoint window while `ps` printed the served one.
+
+    Measured on a pipelined model: 20,679 against 32,000 — 11,321 tokens of
+    disagreement for one model, and `show` was the wrong half.
+    """
+
+    def test_show_and_ps_agree_on_the_context(self, monkeypatch):
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="m", path="/tmp/m")
+        modes: list[str] = []
+
+        def record(e, *, mode=""):
+            modes.append(mode)
+            return 32000
+
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})
+        monkeypatch.setattr(cli, "load_registry", lambda: {"m": entry})
+        monkeypatch.setattr(cli, "_served_model_name", lambda: "m")
+        monkeypatch.setattr(cli, "_served_mode", lambda rank1_up: pair.SERVE_PIPELINE)
+        monkeypatch.setattr(pair, "serve_plan", lambda *a, **k: pair.SERVE_PIPELINE)
+        monkeypatch.setattr(cli, "servable_context", record)
+
+        cli.cmd_show("m")
+        cli._ps_row(True, True, (True, True), check=False)
+
+        assert modes == [pair.SERVE_PIPELINE, pair.SERVE_PIPELINE]
+
+    def test_an_unsupported_plan_claims_no_mode(self, monkeypatch, capsys):
+        """`serve_plan` answers `unsupported`, which is not a served mode to claim.
+
+        The explicit branch matters because `plan or "shard"` would pass
+        `"unsupported"` as a mode and price a configuration nothing serves.
+        """
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="m", path="/tmp/m")
+        modes: list[str] = []
+
+        def record(e, *, mode=""):
+            modes.append(mode)
+            return 20679
+
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})
+        monkeypatch.setattr(pair, "serve_plan", lambda *a, **k: pair.SERVE_UNSUPPORTED)
+        monkeypatch.setattr(cli, "servable_context", record)
+
+        cli.cmd_show("m")
+        assert modes == [""]
 
 
 def test_stop_process_never_raises_when_the_model_will_not_die(monkeypatch):
@@ -2219,6 +2317,37 @@ class TestUnquantizableKVCachesAreExcluded:
         assert "--kv-bits" in argv
 
 
+class TestEveryShardedSpellingIsSharded:
+    """The launcher, the budget and the gate must agree on what "sharded" means.
+
+    `serve_plan`/`_serving_mode` return `pipeline`/`tensor` while `"shard"` is the
+    older request spelling, and `kv_bits_for` only special-cased the literal
+    `"shard"` — so a pipelined run was reported as a quantized cache, which the
+    attention collectives cannot survive.
+    """
+
+    def test_pipeline_and_tensor_are_sharded(self):
+        from mlxshard import pair
+
+        for mode in ("shard", pair.SERVE_PIPELINE, pair.SERVE_TENSOR):
+            assert pair.is_sharded(mode), mode
+        for mode in (pair.SERVE_SINGLE, pair.SERVE_UNSUPPORTED, "", "no-peer"):
+            assert not pair.is_sharded(mode), mode
+
+    def test_a_pipelined_run_is_priced_with_an_fp16_cache(self, monkeypatch):
+        """A non-MLA architecture, so the MLA branch is not what makes this pass.
+
+        Pinned rather than read from disk: the model named in the report happens to
+        be installed here, and a test that needs it would fail on a clean machine.
+        """
+        from mlxshard import pair
+
+        monkeypatch.setattr(pair, "model_type_of", lambda p: "qwen3")
+        assert pair.kv_bits_for("/m/any", mode=pair.SERVE_PIPELINE) == 0
+        assert pair.kv_bits_for("/m/any", mode=pair.SERVE_TENSOR) == 0
+        assert pair.kv_bits_for("/m/any", mode="single") == pair.KV_BITS
+
+
 class TestAnUnparseableToolFormatIsNamedAsTheRuntimesFault:
     """gpt-oss emits a correct tool call in harmony format; mlx-lm cannot read it.
 
@@ -2425,17 +2554,59 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
     modelled an otherwise-idle machine.
     """
 
-    def _budget(self, monkeypatch, *, swap, ws_gib=17.76, weights_gib=9.68, mode="shard", bits=8):
+    def _budget(self, monkeypatch, *, swap, ws_gib=17.76, weights_gib=9.68, mode="shard", kv=8):
         from mlxshard import models as model_ops
 
         monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(ws_gib * 2**30))
         monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(weights_gib * 2**30))
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: swap)
+        # Pinned to the measured full-attention constant: the derived fp16 width
+        # reads a real model config, and a machine that happens to have a model at
+        # this name must not decide the answer. The geometry path has its own test.
+        # `raising=False` so at HEAD this patch lands and the failure is the missing
+        # `kv_bits` keyword, not a missing helper.
+        monkeypatch.setattr(
+            model_ops,
+            "kv_bytes_per_token",
+            lambda p: model_ops.KV_BYTES_PER_TOKEN_FP16,
+            raising=False,
+        )
         # Pinned: a shell that exports MLX_PREFILL_STEP=128 legitimately raises the
         # ceiling to 40,000, and this test is about the step-256 contract.
         monkeypatch.setattr(model_ops.pair, "PREFILL_STEP_SIZE", "256")
-        return model_ops.context_budget("m", mode=mode, bits=bits)
+        return model_ops.context_budget("m", mode=mode, kv_bits=kv)
+
+    def test_the_advertise_path_prices_the_real_cache_width(self, monkeypatch):
+        """C5's actual subject: `omp.omp_context_window` passes no width.
+
+        Found in review. The first cut of this fix threaded `kv_bits` only into
+        `_gate_context`, so the ONE path that writes `contextWindow` for omp
+        (`omp.py:300`) still priced every fp16 run at 8-bit — the bug C5 names,
+        left in the place users actually read. The width now defaults to what the
+        mode runs, so an fp16 model gets the derived fp16 figure without a caller
+        remembering to ask.
+
+        Fails at HEAD: `context_budget` has no width handling at all and prices
+        8-bit, so the two numbers below are equal instead of 3.55x apart.
+        """
+        from mlxshard import models as model_ops
+        from mlxshard import omp
+
+        self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single")
+        # The real entry point: it is `omp.py:300` that passes no width, so the
+        # test must go through it rather than call `context_budget` itself.
+        monkeypatch.setattr(omp, "_model_path", lambda entry: "/tmp/m")
+        monkeypatch.setattr(omp, "context_window", lambda path: 262_144)
+        entry = ModelEntry(name="m", kind="llm")
+
+        monkeypatch.setattr(model_ops.pair, "kv_bits_for", lambda p, mode="single": 0)
+        fp16 = omp.omp_context_window(entry, mode="single")
+        monkeypatch.setattr(model_ops.pair, "kv_bits_for", lambda p, mode="single": 8)
+        eight = omp.omp_context_window(entry, mode="single")
+        assert fp16 == 4_150, "an fp16 cache is priced at the 192 KiB measured constant"
+        assert eight == 14_757, "an 8-bit cache is priced at the 54 KiB measured constant"
+        assert fp16 < eight
 
     def test_a_loaded_machine_is_not_told_the_full_window(self, monkeypatch):
         # The ceiling and the pressure cap both apply: an idle machine gets the
@@ -2451,6 +2622,76 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         tiny = self._budget(monkeypatch, swap=0.92, weights_gib=16.0)
         assert tiny <= 24_000
         assert tiny >= 1024, "never advertise an unusable window"
+
+    def test_an_fp16_cache_is_priced_at_fp16(self, monkeypatch):
+        """`kv_bits=0` is fp16, not "unset": the old `bits or 8` priced it at 8.
+
+        16 GiB of weights against 17.76 GiB leaves 816,043,786 B of headroom, so
+        the KV term is what binds and the width is directly visible in the answer.
+        """
+        from mlxshard import models as model_ops
+
+        headroom = int(17.76 * 2**30) - int(16.0 * 2**30) - model_ops.ACTIVATION_RESERVE_BYTES
+        fp16 = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=0)
+        eight = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=8)
+        assert fp16 < eight, "an fp16 cache must not be priced at the 8-bit width"
+        assert fp16 == int(headroom / model_ops.KV_BYTES_PER_TOKEN_FP16)
+        assert eight == int(headroom / model_ops.KV_BYTES_PER_TOKEN)
+
+    def test_the_default_is_the_documented_eight_bits(self, monkeypatch):
+        """Not being told the width must not silently become fp16."""
+        unset = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=None)
+        eight = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=8)
+        assert unset == eight
+
+    def test_an_unknown_width_is_priced_as_eight_bits(self, monkeypatch):
+        """A width nobody priced must not raise or divide by a missing key."""
+        eight = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=8)
+        unknown = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=3)
+        assert unknown == eight
+
+    def test_a_mixed_attention_model_is_not_priced_at_192_kib(self, monkeypatch, tmp_path):
+        """gpt-oss is 12 of 24 layers full-attention at a 128-token window.
+
+        Charging it the full-attention 192 KiB/token would cut a window that is
+        correct today by 28% (48,000 -> 34,674 measured), so the fp16 tier comes
+        from the model's own geometry: 2 * 12 * 8 * 64 * 4 = 48 KiB/token.
+        """
+        from mlxshard import models as model_ops
+
+        layers = ["sliding_attention", "full_attention"] * 12
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "num_hidden_layers": 24,
+                    "layer_types": layers,
+                    "num_key_value_heads": 8,
+                    "num_attention_heads": 64,
+                    "head_dim": 64,
+                    "hidden_size": 2880,
+                    "sliding_window": 128,
+                }
+            )
+        )
+        monkeypatch.setattr(model_ops, "weights_dir", lambda n: tmp_path)
+        monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
+        monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * 2**30))
+        monkeypatch.setattr(model_ops, "resident_weights", lambda p, m="": int(16.0 * 2**30))
+        monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.0)
+
+        derived = model_ops.kv_bytes_per_token(str(tmp_path))
+        assert derived == 2 * 12 * 8 * 64 * 4 == 48 * 1024
+
+        headroom = int(17.76 * 2**30) - int(16.0 * 2**30) - model_ops.ACTIVATION_RESERVE_BYTES
+        fp16 = model_ops.context_budget("m", kv_bits=0, mode="single")
+        eight = model_ops.context_budget("m", kv_bits=8, mode="single")
+        assert fp16 == int(headroom / derived)
+        assert fp16 > eight, "48 KiB/token is cheaper than the 8-bit 54 KiB, never a cut"
+
+    def test_an_unreadable_config_keeps_the_measured_constant(self, tmp_path):
+        from mlxshard import models as model_ops
+
+        assert model_ops.kv_bytes_per_token(str(tmp_path)) == model_ops.KV_BYTES_PER_TOKEN_FP16
 
 
 class TestACrashSurvivesTheNextRestart:
@@ -2644,8 +2885,22 @@ class TestALowerPrefillStepBuysALargerWindow:
         importlib.reload(pair_mod)
         return budget
 
-    def test_step_128_allows_forty_thousand(self, monkeypatch):
-        assert self._budget(monkeypatch, "128") == 40_000
+    def test_step_128_allows_the_kv_ceiling_below_forty_thousand(self, monkeypatch):
+        """38,666, not 40,000 — and that is the point, not a regression.
+
+        This assertion used to read 40,000 because every KV cache was priced at
+        8-bit, which made the KV term affordable at 137,479 and left the 40,000
+        prefill ceiling as the binding constraint. A sharded run has `--kv-bits`
+        OFF (`pair.kv_bits_for` returns 0 for that reason), so the real cache is
+        fp16: headroom 17.76 - 9.68 GiB weights - 1 GiB reserve = 7,602,092,114 B,
+        which affords 38,666 tokens at the measured 192 KiB. The ceiling is still
+        40,000; the KV term is simply the tighter of the two, which is what the
+        ceiling was always a backstop for.
+
+        Pinned deliberately: if this ever returns to 40,000, an fp16 cache is once
+        again being priced as 8-bit and the window is overstated by 3.5x.
+        """
+        assert self._budget(monkeypatch, "128") == 38_666
 
     def test_step_256_stays_at_thirty_two(self, monkeypatch):
         assert self._budget(monkeypatch, "256") == 32_000

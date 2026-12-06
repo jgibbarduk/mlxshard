@@ -455,6 +455,22 @@ SERVE_TENSOR = "tensor"
 SERVE_UNSUPPORTED = "unsupported"
 SERVE_NO_PEER = "no-peer"
 
+#: The three spellings that mean "this model is split across ranks".
+#:
+#: `serve_plan`/`_serving_mode` return the pipeline or tensor variant, while
+#: `"shard"` is the older request spelling they normalize from. One member set so
+#: the launcher, the budget and the gate cannot disagree about what is sharded.
+SHARDED_MODES = frozenset({"shard", SERVE_PIPELINE, SERVE_TENSOR})
+
+
+def is_sharded(mode: str) -> bool:
+    """Whether `mode` splits the model across ranks.
+
+    Three spellings: `serve_plan`/`_serving_mode` return the pipeline or tensor
+    variant, while `"shard"` is the older request spelling they normalize from.
+    """
+    return mode in SHARDED_MODES
+
 
 def _pipeline_override() -> bool | None:
     """`MLX_FORCE_PIPELINE=0|1` as an explicit answer, else None.
@@ -678,7 +694,7 @@ def kv_bits_for(model_path: str, *, mode: str = "single") -> int:
     either way. The quantized cache's dtype takes part in the attention
     collectives, so the two ranks disagree numerically as soon as it is on.
     """
-    if mode == "shard":
+    if is_sharded(mode):
         return 0
     model_type = model_type_of(model_path)
     if not model_type:

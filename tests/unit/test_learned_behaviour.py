@@ -125,7 +125,7 @@ def test_generate_gate_allows_for_a_think_block(monkeypatch):
     )
     monkeypatch.setattr(model_ops.api, "chat", fake_chat)
     monkeypatch.setattr(model_ops, "_gate_tools", lambda cluster, path="": True)
-    monkeypatch.setattr(model_ops, "_gate_context", lambda cluster, name: True)
+    monkeypatch.setattr(model_ops, "_gate_context", lambda cluster, name, **kw: True)
 
     results = model_ops.test_model(Cluster(), ModelEntry(name="m"))
 

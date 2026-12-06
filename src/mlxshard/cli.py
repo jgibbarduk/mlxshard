@@ -666,7 +666,19 @@ def cmd_show(name: str) -> int:
         # transformer config as if it were a language model's and reports a
         # number no server ever enforces. An entry with no resolvable weights
         # (a legacy `'.'` name) has no window either -- derive nothing from it.
-        served = servable_context(entry) if path is not None else 0
+        # Price the mode the pair would actually serve, the way `ps` does. With no
+        # mode this printed the whole-checkpoint figure for a sharded model, so
+        # `show` and `ps` disagreed by thousands of tokens for one model. The plan
+        # is mapped explicitly rather than `plan or "shard"` because `serve_plan`
+        # also answers "unsupported": there no mode is the honest answer — it is
+        # what this command priced before, and not a served configuration to claim.
+        plan = pair.serve_plan(str(path)) if path is not None else pair.SERVE_UNSUPPORTED
+        if path is None:
+            served = 0
+        elif plan == pair.SERVE_UNSUPPORTED:
+            served = servable_context(entry)
+        else:
+            served = servable_context(entry, mode=plan)
         print(f"context   {served or '-'}")
     else:
         print(f"runs      {kinds.run_hint(entry.kind)}")
