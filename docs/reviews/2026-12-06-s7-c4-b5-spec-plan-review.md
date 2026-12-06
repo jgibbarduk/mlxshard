@@ -1,245 +1,535 @@
-# S7 (A3) / C4 / B5+C12 plan review — 2026-12-06
+# Review: S7 (A3), C4, B5+C12 spec plan
 
-Reviewer: Plan3Arch (architect-reviewer). Read-only; `docs/plans/2026-12-06-s7-c4-b5-plan.md`
-was not edited. Checked at HEAD `67006e0` by reading `pair.py`, `omp.py`, `config.py`,
-`cli.py`, `registry.py`, `packed.py`, `models.py`, `launchd.py`, `agentcli.py`,
-`pyproject.toml`, the test harness, and the 2026-12-05 hunt records — plus live shell
-tests of every `pgrep`/`pathlib` behaviour the verdict depends on. Owner decisions 1–4
-are respected, not re-argued.
+Reviewed: `docs/plans/2026-12-06-s7-c4-b5-plan.md` at HEAD `b5aafb0`.
+Mode: read-only. No edits to the plan.
 
-## Verdict: correct-then-proceed
+## Verdict: **correct-then-proceed**
 
-Every file:line claim in the plan checks out and the owner decisions are the right
-ones. But **two corrections are required before implementation** and one more before
-the `rm` test can be trusted:
+The three findings are real and the three fixes are the right *shape*. Two of the
+four mechanisms in the plan do not work as written, and both fail in the direction
+that reintroduces a silent bug:
 
-- **C1 (A3, showstopper):** the anchored pattern makes `pgrep` parse `-m` as an
-  *option* — measured here, `pgrep -f "-m mlxshard\.supervisor|…"` exits 2 with
-  `illegal option -- m`, stdout empty, so `supervisor_running()` returns **False
-  unconditionally**. The anchored literal cannot be passed as-is; the argv needs `--`.
-- **C2 (C4):** the plan's two-branch ceiling (`packed.context_window()` vs
-  `context_window(path)`) duplicates logic `registry.context_window` already owns —
-  one call gives both — and must state the `ceiling == 0` fallback.
-- **C3 (B5):** the guard as literally worded ("refuse when the resolved candidate
-  equals MODELS") also refuses `model_dir("")`, which `sync.py` depends on in three
-  places. The non-empty guard is trivial but must be stated.
-- **C4 (C12):** `cmd_rm` gets **two** targets after routing through `entry.path`:
-  the local target is `entry_path(entry)`, but the peer target must stay
-  `model_dir(entry.name)` — the identical-paths rule makes the peer delete an
-  external-store string on the peer otherwise.
+1. **A3's replacement pattern makes `supervisor_running()` return `False` always.**
+   The pattern now starts with `-m`, which `pgrep` parses as an option, not as a
+   pattern. `pgrep` exits 2, stdout is empty, and the function returns `False` for
+   every process — including a live supervisor. That is strictly worse than the
+   unescaped dot it replaces: the dot produced false positives (no-op commands),
+   this produces false negatives (duplicate rank 0 on the client port, 420 s
+   "pair did not generate", the exact failure `c4eda17` fixed). Measured on this
+   machine:
 
-No group blocks another; the three-group sequential-commit shape (decision 4) stands.
+   ```
+   $ python3 -c 'subprocess.run(["pgrep","-f",r"-m mlxshard\.supervisor|..."])'
+   rc 2  err "pgrep: illegal option -- m"
+   $ pgrep -f -- "-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"
+   rc 0  35320          # the live supervisor
+   ```
+
+2. **A3's pattern also misses the third launch spelling**, the console script
+   `mlxshard supervisor`, which the repo's own docs call the manual form
+   (`config.py:71`, `launchd.py:42`, `tests/unit/test_launchd.py:527`). Measured:
+   `/Users/j/.local/bin/mlxshard supervisor --idle 0` → no match.
+
+3. **B5's predicate is right but incomplete without three guards the plan does not
+   state**: the empty-name accessor must stay allowed, `resolve()` can raise
+   `RuntimeError` on a symlink loop, and every list/ps/show caller iterating the
+   registry must tolerate the new `ValueError` or one bad entry kills the command.
+
+4. **B5's "route delete sites through `entry.path`" must not be applied to the peer
+   delete.** `_delete_on_peer` deletes on the *peer* at an absolute path that is
+   only valid because it is identical on both machines (`config.MODELS` docstring:
+   "that identity is load-bearing"). An external `entry.path` exists on one Mac.
+
+5. **C4's clamp is implementable without `context_budget`** — one call,
+   `registry.context_window(path)` — but `packed.context_window()` is **not** "the
+   `--context` the server was started with": it takes no path and returns the
+   module constant `LAMQ_CONTEXT` (`config.py:312`, env `MLX_LAMQ_CONTEXT`, default
+   32768). The plan's parenthetical is wrong and the clamp needs a stated
+   behaviour for `context_window()` returning 0.
+
+6. **Two touched functions already exceed the 50-line budget** the plan asserts:
+   `cmd_rm` is 52 lines (`cli.py:1266-1317`) and `write_omp_entry` is 51
+   (`omp.py:16-66`).
+
+Everything else in the plan's evidence checks out. Details below.
 
 ---
 
-## 1. Verified claims (all checked against source or a live run)
+## 1. Every file:line claim, verified
 
-| Plan claim | Verified at | OK |
+| claim | verdict |
+|---|---|
+| `pair.py:72` is `"mlxshard.supervisor|mlxshard.cli supervisor"` | **off by one.** The constant is `pair.py:73`; 72 is the comment's second line. The string itself is exactly as quoted. |
+| Its `.` is an unescaped wildcard; `vim src/mlxshard/supervisor.py` matches | **true**, reproduced. |
+| `omp.py:40` is `window = context if context else omp_context_window(entry, mode=mode)` | **true**, exact. |
+| `omp_context_window` returns `min(trained, servable)`, servable = `context_budget` | **true** (`omp.py:144-174`, servable at 169, `return min(...)` at 173). |
+| `config.py:403-407` rejects absolute and `..`, not `'.'` | **true**; 403-407 is the `if name:` block inside `model_dir` (394-407). |
+| `Path('.').parts == ()` | **true** (`()`, and so are `'./'`, `'.//'`, `'./.'`, `''`). |
+| `cli.py:1286` `target = model_dir(entry.name)`; `cli.py:1330-1336` rmtree | **true**; `rmtree` calls at 1330 and 1336 inside `_delete_here` (1318-1341). |
+| `pull --name .` reaches this path | **true and verified by reading the code**: `cmd_pull` → `plan_pull(name='.')` → `shutil.disk_usage(model_dir(name or default_name(repo)).parent)` (`models.py:249`). `'.'` is truthy, so `model_dir('.')` is called and returns `MODELS`. |
+| "Three groups, all three touch different files" | **false.** Group 2 (validation) and Group 3 both need `cli.py`; Group 3 additionally needs `sync.py` for the peer-side half. Sequential commits make it safe, but the plan's factual claim should go. |
+
+Two measured claims about C16 are also wrong and are corrected in §3.
+
+---
+
+## 2. C4: is "hard ceilings only" implementable without `context_budget`?
+
+**Yes.** The exact functions, all existing:
+
+```python
+from . import packed                      # omp.py already imports lazily; registry does already
+from .config import entry_path            # omp._model_path already returns this
+from .registry import context_window      # already imported at omp.py:13
+
+path = _model_path(entry)                 # = config.entry_path(entry)
+ceiling = context_window(path)            # packed -> packed.context_window(); else trained; 0 = unknown
+window = context if not ceiling else min(context, ceiling)
+```
+
+`registry.context_window` (`registry.py:169-207`) **already** branches on
+`packed.is_packed(path)` and returns `packed.context_window()` for a packed
+checkpoint. So the plan's two-branch description collapses to one call; do not
+write a second `is_packed` branch in `omp.py` (that would be the second convention
+the plan says it is avoiding). Neither call touches `models.context_budget`, so the
+owner's constraint holds and `--context` stays authoritative below the ceiling.
+
+### Does `context_window(path)` return 0 where a fallback is needed? Yes, three ways
+
+- normal model, `config.json` missing/unreadable/unparseable → 0 (`registry.py:192-195`);
+- normal model, config present but none of `max_position_embeddings` /
+  `text_config.max_position_embeddings` / `model_max_length` → 0 (fall-through at the
+  end of the loop);
+- any directory whose `manifest.json` is absent or unreadable is `not packed`
+  (`packed.is_packed` returns False on `OSError`/`ValueError`), so a packed
+  checkpoint that lost its manifest also returns 0 rather than `LAMQ_CONTEXT`.
+
+The clamp must therefore be **fail-open on an unknown ceiling, not clamp-to-zero**:
+`min(context, 0)` writes `contextWindow: 0`. The one-liner above does this
+(`if not ceiling: window = context`). It is the same direction as today, so it is
+not a regression, but the plan should say so explicitly instead of implying every
+path has a numeric ceiling.
+
+### `packed.context_window()` is not per-checkpoint
+
+`packed.py:106-112` returns `LAMQ_CONTEXT`, a module constant read once from
+`MLX_LAMQ_CONTEXT` with default 32768. It is not recorded on the checkpoint and not
+read from the running process's argv. Consequence: `mlxshard use --context 50000`
+run from a shell where `MLX_LAMQ_CONTEXT=65536` against a supervisor launched by
+launchd (whose env sets only `PYTHONPATH`, `launchd.py:241-253`) clamps to 32768
+while the served process runs 32768 — correct. Inverted (explicit 50000 in a
+32768 shell against a `MLX_LAMQ_CONTEXT=65536` child) it under-advertises by 2x.
+Under-advertising is the safe direction, and the launchd path pins both ends to the
+default, but the plan must not state it as "the `--context` the server was started
+with". Replace that parenthetical with:
+
+> packed: `context_window(path)`, i.e. `packed.context_window()`, the module
+> constant `MLX_LAMQ_CONTEXT` (default 32768) that the packed server is started
+> with in the same environment. Approximate when the serving env differs from the
+> invoking env; under-advertising is the safe direction.
+
+### Where the clamp goes, and what else it must not break
+
+Clamp inside `write_omp_entry` (one place, both `cmd_use` paths already funnel
+there: `cli.py:713` and `:763`). `cmd_serve` does not write omp at all (`cli.py:795-830`),
+so it needs no clamp — but it *does* accept `--context` and passes it to
+`pair.start`, which uses it only for the mode threshold (`pair.py:1092-1093`);
+that is pre-existing and out of scope.
+
+`_warn_if_window_short` (`cli.py:724-747`) and `servable_context`
+(`cli.py:577-600`) read `advertised_window` first, so they inherit the clamped
+value automatically. No second change needed.
+
+### Missing from Group 2: the read-path bound
+
+The bug-hunt epic for S6 says "plus the `advertised_window` read-path bound"
+(consolidated review, epic 2, and finding "`advertised_window` has C4's bug on the
+read path"). The plan omits it. Measured: a hand-edited `contextWindow: 100000` is
+returned verbatim by `advertised_window`, so `ps` and `show` will print 100000
+after the write-path clamp exists — the two commands then disagree with what `use`
+would write, which is the exact class of disagreement `servable_context`'s
+docstring exists to prevent. Fold it in at the same site:
+
+```python
+advertised = advertised_window(name)
+if advertised:
+    ceiling = context_window(weight)
+    return min(advertised, ceiling) if ceiling else advertised
+```
+
+(`servable_context` gets `entry`, so `entry_path(entry)` is available there.)
+
+### C16: the plan's rationale is wrong on one measured point
+
+Measured against a temp `models.yml` with `omp_context_window` pinned to 24000:
+
+| `context` | written |
+|---|---|
+| `0` | `24000` — **0 is already treated as "not given"**, it does not write `contextWindow: 0` |
+| `-5` | `-5` |
+| `1` | `1` |
+
+So the defect is: negatives and 1..1023 are written verbatim; 0 is silently the
+derived value. The plan says "`context if context else ...` treats an explicit `0`
+as 'not given' **and accepts negatives** … a silently-written `contextWindow: 0`".
+The last clause never happens. Fix the sentence; the fix itself (`None` means unset,
+`<= 0` is a usage error) is right.
+
+Note the plan also silently narrows C16's stated contract `[1024, window]` to
+`(0, window]`. Keep the narrower rule (a 1024 floor is a new rule nobody asked for)
+but record the deviation in the plan so it is a decision, not an oversight.
+
+A `<= 0` check cannot live only in `write_omp_entry`: it returns `bool`, and its two
+callers map `False` to `EXIT_FAIL` ("omp config could not be updated"), not
+`EXIT_USAGE`. Validate before any work, in the command layer:
+
+```python
+# cli.py, top of cmd_use and cmd_serve
+if context is not None and context <= 0:
+    log(f"--context must be a positive token count, got {context}")
+    return EXIT_USAGE
+```
+
+---
+
+## 3. B5: is "refuse when the resolved candidate equals MODELS" the right predicate?
+
+**Yes — it is strictly stronger than testing `'.'`, and it is the only predicate
+that also covers a name that is a symlink to the models root**, which is the same
+data-loss shape because `_delete_here` resolves a symlink and `rmtree`s the target
+(`cli.py:1327-1331`). Truth table, measured:
+
+| name | `Path(n).parts` | `(MODELS/n).resolve() == MODELS.resolve()` |
 |---|---|---|
-| `SUPERVISOR_PATTERN = "mlxshard.supervisor\|mlxshard.cli supervisor"` | `pair.py:73` (the comment block citing both spellings is at `:71-72`) | ✓ |
-| `window = context if context else omp_context_window(entry, mode=mode)` | `omp.py:40` | ✓ |
-| `omp_context_window` returns `min(trained, servable)`, servable = `context_budget` | `omp.py:144-173`; packed branch `:160-163` | ✓ |
-| `model_dir` rejects absolute and `..`, not `'.'`; guard at `config.py:403-406` | `config.py:403-407` | ✓ |
-| `Path('.').parts == ()` and `MODELS / '.' == MODELS` | live run: both True; `'./'` also collapses to `MODELS` | ✓ |
-| `target = model_dir(entry.name)` then `rmtree` | `cli.py:1286`; rmtree at `cli.py:1330` and `:1336` inside `_delete_here` (`:1318-1337`) | ✓ |
-| `pull --name .` flows through `plan_pull`/`cmd_pull` unvalidated, registering `"."` | `cli.py:65-67` → `models.plan_pull:214-246`; `name or default_name(repo)` keeps `'.'`; `cmd_pull` records `entry.path = str(model_dir(plan.name))` at `cli.py:129` | ✓ |
-| `packed.context_window()` returns the started `--context` (`LAMQ_CONTEXT`) | `packed.py:106-113`; `serve_argv` passes the same constant at `packed.py:97` | ✓ |
-| `context_window(path)` returns 0 when unreadable | `registry.py:169-200` (`OSError`/`ValueError`/missing-key → 0) | ✓ |
-| Plan's measured Qwen3-14B / Inkling repros | match findings `2026-12-05-bug-hunt-groupC-findings.md` C4, verified there with `advertised_window` round-trips | ✓ |
+| `'.'` | `()` | **True** |
+| `'./'` | `()` | **True** |
+| `'.//'` | `()` | **True** |
+| `'./.'` | `()` | **True** |
+| `'models/..'` | `('models','..')` | **True** (also caught by the existing `..` rule) |
+| `'foo/..'` | `('foo','..')` | **True** (existing rule) |
+| `'foo/.'` | `('foo',)` | False |
+| `'..'` | `('..',)` | False (existing rule refuses it) |
+| `'/etc'` | `('/', 'etc')` | False (existing absolute rule refuses it) |
+| `'Foo'` | `('Foo',)` | False → allowed |
+| `'Foo/'` | `('Foo',)` | False → allowed |
+| `'x'` where `x` is a symlink to MODELS | `('x',)` | **True** |
+| `''` | `()` | **True** — and this must stay allowed |
 
-One wording inaccuracy (not a defect): the plan cites the pattern at `pair.py:72`;
-the literal is at `:73`.
+So the answer to "does it miss `'.'`/`'./'`/`'models/..'`-style forms" is **no**, it
+catches all of them; `'.'` is caught by identity, not by `parts`. And for a normal
+name it resolves to `MODELS/<name>` and compares unequal — verified for a name that
+does not yet exist (`resolve()` on a missing path does not raise on Python 3.12 or
+3.15; it returns the joined path).
+
+Three things the plan does not state, all of which bite:
+
+**(a) The empty name is the root accessor.** `model_dir("")` is deliberately `MODELS`
+and has three production callers: `sync.py:54`, `:72`, `:93` (the `for d in …`,
+`df -k`, and `iterdir` root). A guard written as a bare `if (MODELS / name).resolve() == …`
+breaks `sync status`/`mirror`/`prune`. The guard must sit inside the existing
+`if name:` block from `config.py:403`.
+
+**(b) `resolve()` can raise something that is not `OSError`.** On a symlink loop,
+Python 3.12 raises `RuntimeError: Symlink loop from '…'` — measured:
+
+```
+$ python3.12 -c 'Path("/tmp/loop2/a").resolve()'
+RuntimeError: Symlink loop from '/private/tmp/loop2/a'
+```
+
+If the guard lets that escape, `model_dir` acquires a new exception type for a
+name that is merely broken, and every caller that catches `OSError` (there are
+fourteen) now tracebacks. Catch `(OSError, RuntimeError)` and **refuse** (fail
+closed: an unresolvable name cannot be proven to be under `MODELS`).
+
+**(c) One bad registry entry will kill `list`, `ps` and `show`.** Three size sites
+call `model_dir(name)` in a loop over every registry name:
+`cli.py:266` (dict comprehension over `models`), `cli.py:489` (`_ps_row`),
+`cli.py:618` (`cmd_show`). A `'.'` entry already in someone's `registry.json`
+(half the point of the finding) makes the guard raise `ValueError` out of a
+comprehension: `mlxshard ls` dies instead of listing the other forty models.
+`_registered_name_for` is worse — it catches `except OSError: continue`
+(`cli.py:569-573`), so a `'.'` name aborts the search and `ps` reports
+`(unknown)` for a running model it could have named.
+
+The plan's "route size sites through `entry.path`" does not fix this, because
+`entry_path` falls back to `model_dir(entry.name)` and the guard fires either way.
+Concrete replacement for item 1 of Group 3:
+
+```python
+def model_dir(name: str) -> Path:
+    """… (existing docstring, plus one sentence) …
+    A name that resolves to the models root itself is refused too: `Path('.').parts`
+    is empty, so `'.'`, `'./'` and `''`-spelled aliases join to `MODELS`, and `rm`
+    would `rmtree` every model on the disk.
+    """
+    if name:
+        candidate = Path(name)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise ValueError(f"model name escapes the models directory: {name!r}")
+        try:
+            at_root = (MODELS / candidate).resolve() == MODELS.resolve()
+        except (OSError, RuntimeError):
+            at_root = True
+        if at_root:
+            raise ValueError(f"model name resolves to the models directory itself: {name!r}")
+    return MODELS / name
+```
+
+and, for the callers, one helper used at the three size sites:
+
+```python
+def _entry_bytes(target: Path) -> int:
+    """`_dir_bytes`, but an unnameable/unprintable entry reads 0 rather than
+    aborting the whole table."""
+    try:
+        return _dir_bytes(target)
+    except ValueError:
+        return 0
+```
+
+with `_registered_name_for` widened to `except (OSError, ValueError): continue`.
+
+### The `entry.path` half: local only, never the peer
+
+| site | target | why |
+|---|---|---|
+| `cmd_rm` → `_delete_here` | `Path(entry_path(entry))` | the external store exists on *this* Mac |
+| `cmd_rm` → `_delete_on_peer` | **`model_dir(entry.name)`** | identical absolute path on both machines is load-bearing (`config.MODELS` docstring: `mlx_lm.server` sends the path to rank 1 and each rank resolves it locally) |
+| `sync.prune_peer` | `model_dir(name)` | runs on the peer; `entry.path` may not exist there |
+| list / ps / show size | `entry_path(entry)` for the local figure | the bytes are where the weights are |
+
+So the plan's blanket "route delete/size sites through `entry.path`" must be
+narrowed to the local delete and the three local size readings. Applying it to
+`_delete_on_peer` would send `rm -rf /Volumes/External/foo` to a peer that has
+`~/mlx-cluster/models/foo`, i.e. delete nothing and leave the real copy — a new
+instance of the "reported success, freed nothing" bug this module was just fixed
+for (`_delete_here` docstring).
+
+**And the guard does not cover `entry.path`.** A hand-edited registry entry
+`{"name": "x", "path": "<MODELS>/../models"}` or `path == MODELS` bypasses
+`model_dir` entirely once `cmd_rm` believes `entry.path`. Add the same identity
+check at the one destructive site, after computing `target`:
+
+```python
+if target.exists() and target.resolve() == MODELS.resolve():
+    log(f"refusing to delete the models directory itself: {target}")
+    return EXIT_FAIL
+```
+
+This is not paranoia for its own sake: it is the second half of the same "one
+resolver" fix, and it is the only one of the two halves that a tampered registry
+cannot route around.
 
 ---
 
-## 2. Group 1 — A3: the anchor is right, the argv is wrong (correction C1)
+## 4. A3: is the anchored pattern safe for every launch path?
 
-**The regex itself is correct.** `-m mlxshard\.supervisor|-m mlxshard\.cli supervisor`
-matches both real launch argvs — launchd writes
-`program=[str(python), "-m", "mlxshard.supervisor", "--idle", str(idle)]`
-(`launchd.py:250`), and the documented hand-start is
-`python -m mlxshard.cli supervisor` (`docs/agent-clients.md:258`). It rejects
-`vim src/mlxshard/supervisor.py`. Measured against the three command lines as the
-plan states — no dispute.
+**No, on two counts.** There are three spellings in this repo, not two, and the
+pattern as written cannot be passed to `pgrep` at all.
 
-**But `pgrep` never sees the pattern as a regex: it sees it as an argv element that
-starts with `-m`, and its getopt pass eats it.** Both call sites pass the pattern as
-one `argv` element (`pair.py:1378` and `:1393`):
+### (a) `pgrep` option parsing — the blocking one
+
+`S = "-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"` starts with `-m`.
+`pgrep` sees an option:
 
 ```
-$ pgrep -f "-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"
-pgrep: illegal option -- m          exit 2, stdout empty
-$ pgrep -f -- "-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"
-(no supervisor running)             exit 1, normal
+$ python3 -c 'subprocess.run(["pgrep","-f",S])'      # S exactly as the plan writes it
+rc 2  err "pgrep: illegal option -- m"
 ```
 
-`subprocess.run(..., check=False)` turns that exit-2 into `stdout == ""` →
-`supervisor_running()` returns False every time → every `use`/`serve` starts a
-second rank 0 that dies with "Address already in use", and `_supervisor_children`
-loses all ownership tracking. This is strictly worse than today's over-match, and it
-is invisible to the plan's table test, which exercises the regex, not the argv
-contract that consumes it. The old pattern only ever worked because it happened to
-start with `m`.
+`supervisor_running()` reads `.stdout.strip()` only (`pair.py:1377-1385`) and
+ignores `returncode`, so it returns `False` unconditionally. Same for
+`_supervisor_children()` (`pair.py:1386-1394`), which drives the leak comparison.
+Net effect: every `use`/`serve` starts a second rank 0 on the bound client port,
+`find_leaks` never compares parentage, and the 2026-11-29 regression that
+`c4eda17` fixed comes back. The A3 test as planned (table of three strings through
+`re.match`) would pass, because `re` has no option parser. **This is the failure
+the test plan is shaped to miss.**
 
-**Correction C1 (concrete replacement) for the plan's Fix paragraph:**
+### (b) The third spelling
 
-> **Fix:** anchor to the module invocation, and tell `pgrep` the pattern is not an
-> option. Both `pgrep -f` call sites (`supervisor_running`, `_supervisor_children`)
-> become
-> `subprocess.run(["pgrep", "-f", "--", SUPERVISOR_PATTERN], ...)`.
-> `SUPERVISOR_PATTERN` becomes
-> `r"-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"`. Verified live: with
-> `--`, pgrep parses the alternation as an ERE and matches
-> `python -m mlxshard.supervisor --idle 300` and
-> `python -m mlxshard.cli supervisor --idle 0`; without it, pgrep exits 2 and the
-> helper reports False unconditionally.
+The console script is a real manual path: `[project.scripts] mlxshard =
+"mlxshard.cli:main"` and `cli.py` exposes a `supervisor` command (`cli.py:1749-1767`),
+so `mlxshard supervisor --idle 300` runs the same thing as
+`python -m mlxshard.cli supervisor`. The repo documents exactly that form:
 
-**Add one pin to the plan's test:** monkeypatch `subprocess.run` to capture argv and
-assert both helpers pass `--` before the pattern. That is the regression this fix
-actually buys; the string table alone would have let C1 through.
+- `config.py:71` — "a manual `mlxshard supervisor` run";
+- `launchd.py:42` — "the launchd service and a manual `mlxshard supervisor` run";
+- `tests/unit/test_launchd.py:527` — same sentence.
 
-**Console-script question (assignment item 4):** `pyproject.toml:38-39` publishes
-`mlxshard = "mlxshard.cli:main"`, so `mlxshard supervisor --idle 0`
-(`cli.py:1749`) is a real third spelling whose flattened argv is
-`…/mlxshard supervisor --idle 0` — matched by **neither** the old nor the new
-pattern. No *launch path* uses it (launchd uses `-m`; the docs' recorded hand-start
-uses `-m mlxshard.cli`), so the plan regresses nothing — but the plan should say in
-one sentence that the console-script spelling stays undetected, exactly as before,
-so the docstring does not quietly claim full coverage. Not a correction; do not
-widen the pattern in this group.
+No *automated* launcher uses it (checked `launchd.supervisor` → `-m
+mlxshard.supervisor`, `agentcli.supervisor_service`, all five `Taskfile*.yml`,
+`scripts/`, `.github/workflows/ci.yml`), so it is user-driven only — which is
+precisely the case a process probe must handle.
+
+### Concrete replacement
+
+```python
+#: How the idle-eviction supervisor appears in `ps`. Three spellings: launchd
+#: (`-m mlxshard.supervisor`), the module entry by hand (`-m mlxshard.cli
+#: supervisor`), and the console script the docs tell a user to run (`mlxshard
+#: supervisor`). The leading group keeps the pattern from beginning with `-m`,
+#: which pgrep parses as an option and answers with exit 2 and no output.
+SUPERVISOR_PATTERN = (
+    r"(^|[ ])-m[ ]mlxshard[.]supervisor([ ]|$)"
+    r"|(^|[ ])-m[ ]mlxshard[.]cli supervisor([ ]|$)"
+    r"|(^|/)mlxshard supervisor([ ]|$)"
+)
+```
+
+Measured, in Python `re`, in `pgrep -f` (against the live supervisor, pid 35320),
+and in `grep -E`:
+
+| argv | matches |
+|---|---|
+| `…/Python -m mlxshard.supervisor --idle 300` | yes |
+| `…/Python -m mlxshard.cli supervisor --idle 0` | yes |
+| `/Users/j/.local/bin/mlxshard supervisor --idle 300` | yes |
+| `mlxshard supervisor --idle 0` | yes |
+| `vim src/mlxshard/supervisor.py` | no |
+| `less /logs/mlxshard.supervisor.log` | no |
+| `grep -r 'mlxshard supervisor' docs` | no |
+| `python -m mlxshard.supervisority` | no |
+
+`[.]` rather than `\.` keeps the string portable through both `pgrep` (BRE-ish
+on macOS for some flags, ERE for `-f`) and `re` without a double-escape question;
+both work, `[.]` is one fewer thing to get wrong. `[ ]` rather than `\s` because
+POSIX ERE has no `\s`. Do not use `(?:…)`: `grep -E` rejects it outright
+(`repetition-operator operand invalid`), measured, even though Python accepts it.
+
+Alternative if the author prefers the literal plan text: keep
+`-m mlxshard\.supervisor|…` and change both call sites to
+`pgrep -f -- <pattern>`. Measured `rc 0` with the live pid. But the `(^|[ ])`
+form is safer — it needs no change at three call sites and cannot regress if
+another caller is added.
+
+### Test plan for A3
+
+The proposed table test is necessary but not sufficient. Add:
+
+```python
+def test_the_supervisor_pattern_is_not_parsed_as_a_pgrep_option():
+    assert not pair.SUPERVISOR_PATTERN.startswith("-")
+
+def test_supervisor_running_passes_the_pattern_as_a_pgrep_argv_element(monkeypatch):
+    seen = []
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        return type("R", (), {"stdout": "", "returncode": 2})()
+    monkeypatch.setattr(pair.subprocess, "run", fake_run)
+    pair.supervisor_running()
+    assert seen == [["pgrep", "-f", pair.SUPERVISOR_PATTERN]]
+```
+
+The second one fails loudly if anyone reintroduces the leading `-m` without
+`--`. It needs no live process, so it is CI-safe.
 
 ---
 
-## 3. Group 2 — C4: implementable, and simpler than the plan says (correction C2)
+## 5. Do the groups break each other?
 
-**Yes, the clamp is implementable without touching `context_budget`.** Better: the
-plan's two-branch ceiling is one existing call. `registry.context_window(target)`
-(`registry.py:169-200`) already owns the packed-vs-trained branch:
+All three land in sequence, so no textual conflict. The interactions are semantic:
 
-- packed weights (checked by `manifest.json`, `packed.is_packed:40-52`) → returns
-  `packed.context_window()` — the `LAMQ_CONTEXT` the server was started with
-  (`registry.py:191`, `packed.py:106-113`);
-- otherwise → trained `max_position_embeddings`/`model_max_length` from
-  `config.json` (`registry.py:194-200`);
-- 0 when nothing is readable (`registry.py:197`).
+1. **B5 → Group 2 and every listing command.** `model_dir` starts raising
+   `ValueError` for a `'.'` name. `omp._model_path`/`config.entry_path` call it for
+   path-less entries, so `write_omp_entry` on a `'.'` entry now raises out of a
+   function typed `-> bool`; `cli.main` catches it as a generic failure
+   (`cli.py:1785-1787`, logs `ValueError: …`, returns 1), which is safe but not the
+   shape the signature promises. The list/ps/show comprehensions and
+   `_registered_name_for` need the `except (OSError, ValueError)` treatment from §3
+   or `mlxshard ls` becomes unusable for anyone who already has the bad entry.
+2. **Group 2's clamp → `ps`/`show`.** Intended: `servable_context` reads
+   `advertised_window` first, so the clamped value propagates. But this only stays
+   consistent if the *read* path is bounded too (§2); otherwise a value written
+   before the fix, or hand-edited, still prints unclamped.
+3. **Group 2's `context <= 0` rejection → `cmd_serve`.** If validation lives only in
+   `cmd_use`, `serve --context -5` still reaches `pair.start` (harmless there, it
+   only feeds a `>= 750` comparison) while `use --context -5` errors. Validate in
+   both command bodies, not in `write_omp_entry`.
+4. **Group 3's peer delete.** Covered in §3: `entry.path` for the local delete,
+   `model_dir(name)` for the peer.
 
-Using it from `omp.py` is also convention-cleanest: `omp.py:8` already imports
-`context_window`, and `omp_context_window` itself calls it (`:164`). Re-branching
-`packed.is_packed` + `packed.context_window()` in `write_omp_entry` would duplicate
-that body — a second ceiling-selection convention, which the plan's own "no second
-convention" clause forbids.
+No group invalidates another's tests; the only shared file is `cli.py`, and the
+functions are disjoint.
 
-**Correction C2 (concrete replacement) for the plan's Fix paragraph:**
+---
 
-> **Fix:** keep the explicit value winning, clamped by the one hard-ceiling source
-> the package already has. In `write_omp_entry`:
-> `ceiling = context_window(entry)` — `registry.context_window` returns the packed
-> `--context` for a packed checkpoint and the trained window otherwise, and takes a
-> registered name or weights path. Write `min(context, ceiling)` when
-> `context is not None and ceiling > 0`; write `context` unchanged when
-> `ceiling == 0`. Do **not** re-branch on `packed.is_packed` here — that branch
-> already lives in `registry.context_window` — and do not clamp by
-> `context_budget`, per owner decision 1.
+## 6. Test plan: CI-runnable?
 
-**Does `context_window(path)` return 0 where a fallback is needed? Yes, two cases.**
-`config.json` unreadable/invalid, or no window key present (`registry.py:197-200`).
-The packed branch never returns 0 (`LAMQ_CONTEXT`, env-tunable, default 32768,
-`config.py:312`). The fallback for 0 is **no clamp**: a ceiling of 0 means the model
-made no claim about itself, and an explicit value must not be silently rewritten to
-32768 (that would be a clamp by policy, not by ceiling — decision 1's boundary).
-The derived branch is unaffected: `omp_context_window`'s own `not trained → 32768`
-stays exactly as is.
+CI is `macos-latest`, Python 3.12, `pytest tests/unit`, no model weights, no second
+Mac (`ci.yml`). Per proposed test:
 
-**Does the hard-ceiling clamp leave a path where an explicit value still exceeds a
-real hardware limit (assignment item a)? Yes, and it is decision 1, not a plan
-defect.** For an mlx-lm model in shard mode, the *served* ceiling is the sharded
-prefill budget, priced fp16 in the real world where `context_budget` prices 8-bit
-(finding C5) — e.g. an explicit 40,960 on a sharded dense model whose fp16 afford
-is ~34k will still be written and still OOM at prefill; the server argv carries no
-`--context` at all (`rank0_command`, `pair.py:587-607`), so nothing downstream
-renegotiates it. The owner has explicitly assigned that to `context_budget`/S5 and
-out of C4's scope. Two smaller residuals, both acceptable and worth recording in
-the plan: (1) a `config.json` with no readable window leaves an explicit value
-unclamped (see C2 fallback); (2) `LAMQ_CONTEXT` is env-configurable, so a write
-under one value of `MLX_LAMQ_CONTEXT` clamps to a server started under another —
-they read the same constant the same way today, but the coupling is worth one
-sentence. The C16 arm (reject `<= 0`) should live at the CLI flag entry (the
-`cmd_test`/`cmd_use`/`cmd_serve` wrappers' shared check, returning `EXIT_USAGE`),
-per the consolidation's "flag-validation arm owned by S6".
+| test | CI-runnable? | note |
+|---|---|---|
+| A3 table over argv strings | yes | pure `re.search`; but it cannot catch the `pgrep`/`-m` failure — add the argv-shape test above |
+| C4 table over (trained, packed, explicit) | yes | monkeypatch `omp.context_window` (imported at `omp.py:13`, so patch `omp.context_window`, not `registry.context_window`) and `omp.packed`; no model needed |
+| C4 "writes the entry and reads it back through `advertised_window`" | yes | needs a temp `models.yml` with a `mlx-shard:` provider block; the existing test at `tests/unit/test_core.py:1994-2010` is the pattern (`monkeypatch.setattr(omp, "OMP_MODELS", target)`) |
+| B5 name table incl. `'.'`, `'./'`, `'..'`, absolute, normal, external `path` | yes | `MODELS = ~/mlx-cluster/models` need not exist; `resolve()` on a missing path returns the joined path (measured on 3.12), so `model_dir('Foo')` works in CI. Extend the existing `TestModelNameCannotEscapeTheModelsDir` at `test_core.py:735-756` |
+| B5 "`rm` on an entry whose `path` is a temp dir deletes that dir and nothing under `MODELS`" | yes, but the draft shape is a false pass | if the test monkeypatches `cli.model_dir` (as the existing symlink test does at `test_learned_behaviour.py:979`), `entry_path` never calls the guard and the "nothing under MODELS" half is untested. Set `entry.path = str(tmp_path/…)` and assert on the *real* `MODELS` directory listing before/after, with `cli.model_dir` unpatched |
+| B5 regression "`model_dir('.')` raises" | yes | direct call, no filesystem needed |
 
-**Is the clamp's interaction with the rest safe? Yes.** The clamp touches only what
-omp is *told*; `context` still flows to `pair.start(context_tokens=...)` for mode
-selection (`cli.py:705/717`), and the supervisor hand-off path (`cli.py:713`) is
-unchanged pending C13 (different finding, out of scope). Callers:
-`cmd_use` hand-off (`cli.py:713`) and `_record_and_point_omp` → `write_omp_entry`
-(`cli.py:763`) — both get the clamp by editing `write_omp_entry` alone.
+One more: the guard's `resolve()` failure mode (symlink loop → `RuntimeError`)
+needs a test, because a `pytest.raises(ValueError)` table without it will keep
+passing after someone "simplifies" the `except` clause back to `except OSError`.
 
-## 4. Test plan — CI-runnable? (assignment items 3, 6, 7)
+---
 
-| group | proposed check | CI, no model, no second Mac? | condition |
-|---|---|---|---|
-| A3 | string table (three cmd lines + absolute argv) | ✓ direct | pure regex; add the capture-argv pin from C1 |
-| A3 | editor-line regression pin | ✓ | — |
-| C4 | table over (trained, packed, explicit) | ✓ | monkeypatch `omp.OMP_MODELS` to tmp + `omp.context_window` — the exact harness of `tests/unit/test_core.py:1998-2009` |
-| C4 | over-train clamped, not rejected | ✓ | table case; assert written `contextWindow` equals the ceiling |
-| C4 | `ceiling == 0` → explicit passes through | ✓ (add) | monkeypatch `context_window` → 0 |
-| C4 | integration: write, read back via `advertised_window` | ✓ | `advertised_window` parses the file only (`omp.py:76+`); tmp `MLX_OMP_MODELS`, no model |
-| C4 | CLI `--context 0`/negative → EXIT_USAGE | ✓ (add) | cmd-level with stubs |
-| B5 | table: `'.'`, `'./'`, `'..'`, absolute, normal, external | ✓ | existing shape `tests/unit/test_core.py:742-756`; `MODELS` redirectable via `MLX_CLUSTER` |
-| B5 | `model_dir('')` still returns `MODELS` | ✓ (add) | pins C3 |
-| C12 | `rm` on external-`path` entry deletes that dir, nothing under `MODELS` | ✓ **only if** `Shell.peer_running`, `api.healthy`, `pair.stop` and `Shell.remote` are monkeypatched — `cmd_rm` dials health, `_delete_on_peer` runs `shell.remote("rm -rf …")` *before* its config check (`cli.py:1344+`), so an un-stubbed test would ssh | existing `cmd_rm` test at `test_learned_behaviour.py:992` provides the shape |
+## 7. Structure and budget
 
-Nothing in any group needs a live model or the peer. The plan's per-group
-`uvx ruff check …` + `pytest tests/unit -q` gate stays; the manual live check worth
-naming (as S13 did) is `mlxshard use --context 100000` on Qwen3-14B observing the
-clamped round-trip in `models.yml` — machine-truth, not CI.
+The plan claims "Every touched function stays under 50 lines". Two do not:
 
-## 5. Budgets and conventions (assignment items 4, 5)
+- `cmd_rm` — `cli.py:1266-1317`, **52 lines**, and Group 3 adds to it;
+- `write_omp_entry` — `omp.py:16-66`, **51 lines**, and Group 2 adds a branch to it.
 
-- **Cross-group breakage: none.** A3 touches only `pair.py:73` + two `pgrep` argv
-  sites; C4 touches only `omp.py:40-40` region + CLI flag validation; B5/C12 touch
-  `config.model_dir` + four `cli` sites. `context_budget` and `model_dir` callers
-  outside these files are untouched; the C2 form adds no callers of
-  `context_budget`.
-- **Second-convention check: clean except as flagged.** G1 reuses a pgrep idiom; G2
-  must use the C2 single-call form or it forks `registry.context_window`'s branch
-  logic; G3's `entry_path` routing *adopts* the documented single resolver
-  (`config.entry_path`, docstring `config.py:422-428`), it does not add one —
-  `model_dir` keeps exactly one role, the guarded join (`config.py:394-407`).
-- **Function length:** `write_omp_entry` gains ~3 lines of clamp, stays far under
-  the 50-line rule; `model_dir` gains one guard clause.
-- **Sequencing (assignment item c):** the groups are independent — different seams,
-  no shared test fixture beyond the registry stubs both already use, and `cmd_use`
-  is touched by C4 only at a line range far from C12's sites. Order as planned;
-  sequential commits are right so the pgrep fix ships first if anything slips.
-- **Plane ids** match the hunt's consolidation table (S7/MLXS-36 → C11/C17's owning
-  seam per `2026-12-05-bug-hunt-group-reviews.md`; the mapping is the plan's to
-  track, nothing contradicts it).
+`model_dir` is 16 lines (`config.py:394-409`); `omp_context_window` is 31.
+Fix by extraction, not by ignoring the rule:
 
-## 6. Corrections summary
+- `cmd_rm`: pull `target, drafter = _removal_target(entry)` out (also the natural
+  home for the `MODELS`-identity refusal from §3), bringing the command back under
+  40;
+- `write_omp_entry`: `window = _advertised_window(entry, mode, context)` — the clamp
+  and the C16 rule become a three-line helper, which is also the unit the C4 table
+  tests should call.
 
-1. **C1 (A3, showstopper).** Pass `"--"` before `SUPERVISOR_PATTERN` at **both**
-   `pgrep` call sites (`pair.py:1378`, `:1393`); otherwise the anchored literal is
-   eaten by getopt and `supervisor_running()` is permanently False. Add a
-   capture-argv pin asserting the separator.
-2. **C2 (C4).** Compute the ceiling with one call — `context_window(entry)` — which
-   already owns the packed-vs-trained branch; clamp only when
-   `ceiling > 0`; on 0 the explicit value passes through. No second
-   `packed.is_packed` branch in `omp.py`; no `context_budget` anywhere in the clamp.
-3. **C3 (B5).** The guard must ignore the empty name:
-   `if name: … refuse when the joined candidate resolves to `MODELS`'` —
-   `model_dir('')` must keep returning `MODELS` (`sync.py:54, 72, 93` call it three
-   times for the models root). `'.'` and `'./'` are caught by the same predicate
-   (both join to `MODELS` exactly); a normal name does not.
-4. **C4 (C12).** `cmd_rm` splits its target: local delete through
-   `entry_path(entry)`, peer delete through `model_dir(entry.name)` —
-   `entry.path` is a *local* external store, and the identical-paths rule
-   (`config.py` header) would otherwise make the peer `rm -rf` that same string.
-   The size sites (`cli.py:266/268`, `:489`, `:618`) route through `entry_path` with
-   no peer involvement.
-5. **Note (B5, not a correction).** After the guard, a *legacy* `"."` entry in the
-   registry raises `ValueError` from `model_dir` at `cli.py:266/489/618` — the same
-   degraded-but-caught failure a `/`-named entry already produces today. Name the
-   message path in the plan (entry refused, remove by hand) or add a load-time skip
-   of guard-refusing names in `with_disk` if the team prefers silent self-heal;
-   either is one line beyond the plan's own scope line.
+Also in scope while this file is open: `omp._context_window` (`omp.py:175-177`) is
+a zero-caller "backwards-compatible alias" — the plan's dead-code step should delete
+it, or say why not.
+
+---
+
+## 8. Corrections, as concrete replacements
+
+1. **A3 pattern** — replace the constant with §4's three-spelling pattern, and the
+   docstring's "Two spellings because it is started two ways" with the three-way
+   version. Change `pair.py:71-73` only; the two call sites need no edit.
+2. **A3 test** — keep the table, add the two tests in §4 (no-option-prefix, argv
+   shape).
+3. **C4 clamp** — one call, `context_window(_model_path(entry))`, clamp only when
+   non-zero, and say so; drop the separate `is_packed` branch and the
+   "--context the server was started with" parenthetical (it is `LAMQ_CONTEXT`).
+4. **C4 read path** — clamp `advertised_window` inside `servable_context`; it is in
+   the S6 epic and without it `ps`/`show` still print an unbounded number.
+5. **C16 rationale** — 0 is already treated as unset (measured); only negatives and
+   1..1023 are written. State the `(0, ceiling]` narrowing against C16's
+   `[1024, window]` as a decision.
+6. **C16 plumbing** — validate `context <= 0 → EXIT_USAGE` at the top of `cmd_use`
+   *and* `cmd_serve`; `write_omp_entry`'s `bool` cannot express a usage error.
+7. **B5 predicate** — resolve-identity guard inside the existing `if name:` block,
+   `except (OSError, RuntimeError)` → refuse. `Path('.').parts == ()` is the reason,
+   not the predicate.
+8. **B5 callers** — add the `ValueError` tolerance to `_registered_name_for` and the
+   three size sites (`cli.py:266/268`, `:489`, `:618`), or `list`/`ps`/`show` abort
+   on one stale entry.
+9. **B5 `entry.path` scope** — local delete and local sizes only; `_delete_on_peer`
+   and `sync.prune_peer` keep `model_dir(name)`. Add the `target.resolve() ==
+   MODELS.resolve()` refusal in `cmd_rm`.
+10. **B5 test** — do not monkeypatch `cli.model_dir` in the external-`path` test;
+    assert against the real `MODELS` listing.
+11. **Budget** — extract `_removal_target` from `cmd_rm` and `_advertised_window`
+    from `write_omp_entry`; both are over 50 today and Group 2/3 grow them.
+12. **Factual** — `pair.py:73`, not 72; "all three touch different files" is false
+    (`cli.py` is in Groups 2 and 3).
+
+None of these changes the owner's four locked decisions. They are the mechanism
+inside them.
