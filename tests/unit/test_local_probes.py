@@ -731,13 +731,13 @@ class TestShellProbeIsSafe:
     """`peer_override` is a FALLBACK, not an override of `peer_config()`.
 
     `Cluster.peer` is `peer_override.strip() or peer_config()`, so `_shell("")`
-    asks `peer_config()` — which reads `$MLX_PEER` and then `~/mlx-cluster/
+    asks `peer_config()` — which reads `$MLX_PEER` and then `~/shardly-cluster/
     config.json`. These tests therefore only passed on a machine with no peer
     configured: this checkout's own live pair wrote a `config.json`, and the
     "no peer" cases started probing a real peer and answering real state.
 
     Pin the source instead of the shell, so the test says what it means and does
-    not depend on the developer's `~/mlx-cluster`.
+    not depend on the developer's `~/shardly-cluster`.
     """
 
     @pytest.fixture(autouse=True)

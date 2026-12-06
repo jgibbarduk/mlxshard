@@ -430,7 +430,7 @@ def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
     monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: True)
     monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
     # `cmd_use` records the default so the supervisor reloads THIS model. Unstubbed,
-    # that write lands in the developer's real `~/mlx-cluster/defaults.json` --
+    # that write lands in the developer's real `~/shardly-cluster/defaults.json` --
     # measured: reaching this line rewrote it to Qwen3-8B and the supervisor then
     # could not reload the GLM that had been serving.
     monkeypatch.setattr(cli.kinds, "set_default", lambda kind, name, **kw: True)

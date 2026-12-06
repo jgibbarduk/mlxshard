@@ -682,7 +682,7 @@ class TestOneSupervisorLog:
     """One file for the supervisor's stdout, however it was started.
 
     The launchd service wrote `~/Library/Logs/mlx-supervisor.log` while a manual
-    `shardly supervisor` run was pointed at `~/mlx-cluster/logs/` by hand. Both
+    `shardly supervisor` run was pointed at `~/shardly-cluster/logs/` by hand. Both
     are defensible alone, which is why they survived: the drift only bites an
     operator who goes looking for the process that started rank0/rank1 — in the
     directory those two write to.

@@ -21,7 +21,7 @@ from shardly import image, pair, proc
 from shardly.config import VENV_PY
 
 #: Resolved once: the checkpoint is 9.4 GB and mflux is not in the tool env.
-CHECKPOINT = Path.home() / "mlx-cluster" / "models" / "qwen-image-2.1-turbo-q4"
+CHECKPOINT = Path.home() / "shardly-cluster" / "models" / "qwen-image-2.1-turbo-q4"
 
 
 def write_pack(
