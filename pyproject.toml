@@ -101,6 +101,9 @@ addopts = "-ra"
 #: cannot decide another test's budget. A test ABOUT that function opts out.
 markers = [
     "live_prefill_step: exercise the live-argv prefill-step reader (skips the suite pin)",
+    #: `tests/conftest.py` pins `pair._port_free` to True so the machine's real
+    #: ring port cannot decide another test. A test ABOUT the refusal opts out.
+    "live_ring_port: exercise the real ring-port check (skips the suite pin)",
 ]
 
 [tool.uv]

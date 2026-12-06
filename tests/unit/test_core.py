@@ -395,6 +395,103 @@ def test_start_fails_clearly_when_rank0_never_listens(monkeypatch, tmp_path):
     assert "spawn1" not in calls, "rank 1 must not launch against no listener"
 
 
+@pytest.mark.live_ring_port
+def test_start_refuses_when_the_ring_port_is_held(monkeypatch, tmp_path):
+    """`pair.start` must refuse when something already listens on the ring port.
+
+    The conftest fixture stubs `_port_free`, so this is the one test that opts
+    back in to the real check — otherwise the branch that produces the "still in
+    use" message would have no coverage at all. It binds its OWN port and passes
+    it as `Cluster.ring_port`: binding the real 5555 here would collide with a
+    live pair, which is precisely the machine dependence being removed.
+    """
+    monkeypatch.setattr(pair, "stop", lambda *a, **k: None)
+    monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
+
+    model = tmp_path / "m"
+    model.mkdir()
+
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        cluster = Cluster(hostfile=tmp_path / "hosts.json", ring_port=port)
+
+        class Shell:
+            def spawn(self, cmd, *, log_path, env=None):
+                raise AssertionError("a held port must refuse before spawning")
+
+            def peer_kill(self, pattern="mlx_lm.server"):
+                pass
+
+            def local(self, cmd, **kwargs):
+                return None
+
+        result = pair.start(cluster, str(model), shell=Shell(), mode="single")
+
+    assert result.ok is False
+    assert f"ring port {port} is still in use" in result.detail
+    assert f"lsof -nP -iTCP:{port}" in result.detail
+
+
+def test_a_held_ring_port_does_not_refuse_a_test_start(monkeypatch, tmp_path):
+    """The suite pin: with the real ring port held, a test start must proceed.
+
+    This is the assertion the four flaky tests needed and did not have. Holding
+    the port for real (not stubbing `_port_free`) and then calling `pair.start`
+    proves the conftest fixture, not luck, is what keeps a live pair off the
+    suite's critical path. `_listening_pids` is deliberately left unpatched and
+    checked directly, so the test cannot pass against an unheld port.
+    """
+    from mlxshard.config import RING_PORT
+
+    monkeypatch.setattr(pair, "stop", lambda *a, **k: None)
+    monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
+    monkeypatch.setattr(pair, "fits_one_mac", lambda path: True)
+    monkeypatch.setattr(pair, "_await_generation", lambda *a, **k: True)
+
+    model = tmp_path / "m"
+    model.mkdir()
+
+    # Hold the port ourselves when it is free. When a real pair (or anything
+    # else) already holds it, that listener IS the condition under test, so the
+    # pin uses it instead of skipping — the suite must stay green either way,
+    # and a skip here would hide the exact run this test exists for.
+    listener = socket.socket()
+    try:
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("0.0.0.0", RING_PORT))
+            listener.listen(1)
+        except OSError:
+            listener.close()
+            listener = None
+
+        assert pair._listening_pids(RING_PORT), "the pin is meaningless unless the port is held"
+
+        spawned: list[str] = []
+
+        class Shell:
+            def spawn(self, cmd, *, log_path, env=None):
+                spawned.append("spawn0")
+
+            def peer_kill(self, pattern="mlx_lm.server"):
+                pass
+
+            def local(self, cmd, **kwargs):
+                return None
+
+        result = pair.start(Cluster(), str(model), shell=Shell(), mode="single")
+
+        assert spawned == ["spawn0"], "a held port must not block a test start"
+        assert result.ok is True, result.detail
+        assert "still in use" not in result.detail
+    finally:
+        if listener is not None:
+            listener.close()
+
+
 def test_readiness_accepts_a_choice_even_when_content_is_empty():
     """A reasoning model with a small budget returns finish_reason='length' and
     empty content. That still proves both ranks ran the same collectives, so

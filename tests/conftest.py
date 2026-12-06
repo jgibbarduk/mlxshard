@@ -75,3 +75,36 @@ def _no_live_server_in_unit_tests(request, monkeypatch):
             return 256
 
     monkeypatch.setattr(models, "_effective_prefill_step", _configured)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ring_port_in_unit_tests(request, monkeypatch):
+    """The machine's real ring port must not decide a test's answer.
+
+    `Cluster.ring_port` defaults to `config.RING_PORT` (5555 unless
+    `MLX_RING_PORT` says otherwise), and `pair.start` refuses to spawn when
+    `_port_free` finds a listener on it. In tests `_port_free` is poison: it asks
+    `lsof` about the machine's ACTUAL 5555, so anything else serving there — a
+    real pair, a leftover rank 0, an unrelated listener — decides the result.
+    Four assertions about other things started answering from that machine:
+
+    * `test_rank1_launches_only_after_rank0_listens` — "rank 1 must still launch"
+    * `test_start_fails_clearly_when_rank0_never_listens` — "never listened"
+    * `test_single_mac_command_has_no_ring_environment` — start refused before
+      the environment was even built
+    * `test_start_accepts_a_context_estimate_and_applies_the_policy` — "a long
+      context must shard"
+
+    Each failure named the real port and read exactly like a `pair.start` or
+    mode-policy regression, which is how a port collision hides a genuine bug.
+
+    Pinned for the whole suite, not per test: the next assertion to touch the
+    port would otherwise inherit the same machine dependence. `pair.start` keeps
+    calling the real `_port_free`; only tests see this stub. A test that is ABOUT
+    the refusal opts out with `@pytest.mark.live_ring_port`.
+    """
+    if request.node.get_closest_marker("live_ring_port"):
+        return
+    from mlxshard import pair
+
+    monkeypatch.setattr(pair, "_port_free", lambda port, host="": True)
