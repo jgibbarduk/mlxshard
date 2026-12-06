@@ -13,6 +13,37 @@ from .registry import ModelEntry, context_window
 from .shell import log
 
 
+def _advertised_window(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> int:
+    """The `contextWindow` to write: an explicit request, clamped by the model.
+
+    Unset (`None`) derives the window from the serving mode, exactly as before.
+    A given value is the user's own decision and is honoured — but only up to the
+    model's hard ceiling, never past it. The ceiling is a fact about the model,
+    not about current machine pressure: `registry.context_window` already returns
+    the packed server's enforced `--context` for packed weights and the trained
+    window otherwise, so one call covers both. Clamping by `context_budget`
+    instead would fold live swap back in and make `--context` inert again, which
+    is the bug `514b2ab` fixed.
+
+    `context_window` returns 0 when the config is unreadable; 0 means *unknown*
+    and clamps nothing, because `min(context, 0)` would write `contextWindow: 0`.
+
+    The asymmetry is deliberate and must not be "fixed": the derive path goes
+    through `context_budget`, so it inherits the sharded prefill ceiling, while an
+    explicit value does not. Folding the budget back in here is the exact change
+    that made `--context` inert in the first place. An explicit value above the
+    fp16 prefill wall is still possible and is a real OOM risk on this pair; that
+    is hunt finding C5 (MLXS-45), which owns the KV-pricing fix.
+
+    A value <= 0 is a usage error, rejected by the caller while the `int | None`
+    is still in hand; this helper only sees `None` or a positive value.
+    """
+    if context is None:
+        return omp_context_window(entry, mode=mode)
+    ceiling = context_window(_model_path(entry))
+    return min(context, ceiling) if ceiling else context
+
+
 def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = None) -> bool:
     """Point omp's provider at the running pair.
 
@@ -28,16 +59,14 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = 
     48,000 the sharded pair actually serves, so omp planned turns the server
     would refuse.
 
-    `context` is an explicit window from `--context`, and it WINS over the derived
-    one. That flag was documented as "expected prompt tokens" but only ever
-    reached `pair.start`; every write of this entry recomputed from swap instead,
-    so a user who asked for 40000 silently got 24000 back. Measured 2026-12-04:
-    swap sat at 0.91-0.97 for hours because macOS does not shrink its swap file,
-    which pinned the derived window at `CONTEXT_TARGET_TOKENS // 2` and made the
-    flag inert. An explicit request is the user overriding that policy; it is not
-    this function's place to discard it.
+    `context` is an explicit window from `--context`: unset derives one, and a
+    given value beats that derived figure — the flag was inert before `514b2ab`
+    because every write recomputed the window from live swap. It does NOT beat the
+    model's own ceiling: `_advertised_window` clamps it to the window the model can
+    actually serve. A ceiling of 0 means the config was unreadable, so it clamps
+    nothing rather than clamping to a default.
     """
-    window = context if context else omp_context_window(entry, mode=mode)
+    window = _advertised_window(entry, mode=mode, context=context)
     block = (
         f"    {PROVIDER}:\n"
         f"        baseUrl: http://127.0.0.1:{CLUSTER_DEFAULT.api_port}/v1\n"
@@ -170,11 +199,6 @@ def omp_context_window(entry: ModelEntry, *, mode: str = "") -> int:
     # context_budget falls back to min(target, window) when it cannot measure
     # the machine; in that case the trained window is the honest answer.
     return min(trained, servable) if servable else trained
-
-
-def _context_window(entry: ModelEntry) -> int:
-    """Backwards-compatible alias; prefer `omp_context_window`."""
-    return omp_context_window(entry)
 
 
 def _mode_label(model_path: str, *, mode: str = "") -> str:

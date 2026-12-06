@@ -67,10 +67,24 @@ from .shell import (
 #: on a model that then passed every gate once the swap was reclaimed.
 SWAP_DANGER = 0.80
 
-#: How the idle-eviction supervisor appears in `ps`. Two spellings because it is
-#: started two ways: `python -m mlxshard.cli supervisor` by hand and
-#: `mlxshard.supervisor` by the LaunchAgent.
-SUPERVISOR_PATTERN = "mlxshard.supervisor|mlxshard.cli supervisor"
+#: How the idle-eviction supervisor appears in `ps`. The pattern is matched
+#: against argv, so it must name the module invocation, and both launchers use
+#: one: the LaunchAgent runs `python -m mlxshard.supervisor --idle N`, the CLI
+#: subcommand runs `python -m mlxshard.cli supervisor`. The dots are escaped so a
+#: path cannot match -- unescaped, `.` is a wildcard and `vim
+#: src/mlxshard/supervisor.py` read as a live supervisor, which made
+#: `supervisor_running()` return True and silently turn `use`/`serve` into no-ops.
+#:
+#: The console script (`.venv/bin/mlxshard supervisor`) carries no `-m`, so the
+#: second arm covers it. That arm REQUIRES a slash before `mlxshard`, because a
+#: bare two-token match (`rg mlxshard supervisor`, `man mlxshard supervisor`)
+#: would read as a live supervisor, and `find_leaks` treats a running server
+#: beside one as an orphan that `kill_leaks` then kills. A PATH lookup always
+#: yields a pathed argv0, so requiring the slash loses no real invocation.
+SUPERVISOR_PATTERN = (
+    r"(^|[ /])-m +(mlxshard\.supervisor|mlxshard\.cli +supervisor)( |$)"
+    r"|(^|[ /])[^ ]*/mlxshard +supervisor( |$)"
+)
 
 #: KV-cache quantization, passed to the server shim. 8-bit roughly halves KV
 #: memory and leaves attention quality effectively unchanged in practice; 4-bit
@@ -1364,23 +1378,37 @@ class Leak:
 LEAK_AGE_SECONDS = 600.0
 
 
+def _supervisor_pids() -> set[int]:
+    """PIDs of live supervisors, the one place `pgrep` is asked.
+
+    `--` guards a live trap: `pgrep` parses a pattern that BEGINS with a dash as
+    an option. Any future edit that makes the pattern's first byte `-` (the
+    earlier `-m ...` form did) then dies with
+    `pgrep: unrecognized option '-m'` (exit 2, no output) and every caller sees
+    "no supervisor". The constant as written starts with `(`, so it happens to
+    work without the separator, which is exactly why the guard is kept and
+    pinned rather than left to the pattern's current shape.
+    """
+    out = subprocess.run(
+        ["pgrep", "-f", "--", SUPERVISOR_PATTERN],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    return {int(token) for token in out.split()}
+
+
 def supervisor_running() -> bool:
     """True when the idle-eviction supervisor owns the client port.
 
-    Matched on both spellings: the CLI entry (`python -m mlxshard.cli
+    Matched on both module invocations: the CLI entry (`python -m mlxshard.cli
     supervisor`) and the module path used by the LaunchAgent, which is the form
     the plist writes. Matching only `mlxshard.supervisor` missed every supervisor
     started through the CLI -- measured here 2026-11-29, a supervisor running for
     9+ minutes returned False, which made `find_leaks` treat a supervised pair as
     unsupervised.
     """
-    out = subprocess.run(
-        ["pgrep", "-f", SUPERVISOR_PATTERN],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout
-    return bool(out.strip())
+    return bool(_supervisor_pids())
 
 
 def _supervisor_children() -> set[int]:
@@ -1389,13 +1417,7 @@ def _supervisor_children() -> set[int]:
     Used to tell a healthy supervised rank 0 from a rank 0 orphaned by a restart:
     both are serving processes, and only the parentage distinguishes them.
     """
-    out = subprocess.run(
-        ["pgrep", "-f", SUPERVISOR_PATTERN],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout
-    supervisors = {int(token) for token in out.split()}
+    supervisors = _supervisor_pids()
     if not supervisors:
         return set()
     parents = subprocess.run(

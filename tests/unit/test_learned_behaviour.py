@@ -224,6 +224,92 @@ class TestContextWindow:
 
 
 # --------------------------------------------------------------------------
+# `--context` has a hard ceiling: the model's window, not the machine's
+# --------------------------------------------------------------------------
+
+
+class TestExplicitContextIsClampedByTheModelNotTheMachine:
+    """`omp.py` wrote whatever `--context` said, even past the model's window.
+
+    Measured 2026-12-05: Qwen3-14B (trained 40,960) accepted `--context 100000`
+    and round-tripped `contextWindow: 100000` into `models.yml`, so omp planned
+    turns the server must refuse. The old line also treated `0` as "not given"
+    (falling back to the derived window) and wrote a negative verbatim.
+
+    The ceiling comes from `registry.context_window`, which already knows a packed
+    checkpoint enforces its started `--context` and everything else has a trained
+    window. It deliberately is NOT `context_budget`: that folds in live swap, and
+    clamping by it would make the flag inert again — the bug `514b2ab` fixed.
+    """
+
+    @staticmethod
+    def _model(root, trained: int) -> ModelEntry:
+        """A weights dir: `trained` in config.json, or a packed checkpoint at 0."""
+        root.mkdir()
+        (root / "config.json").write_text(json.dumps({"max_position_embeddings": trained}))
+        return ModelEntry(name="m", path=str(root))
+
+    @staticmethod
+    def _packed(root) -> ModelEntry:
+        root.mkdir()
+        (root / "manifest.json").write_text(json.dumps({"format": "inkling2-packed-v1"}))
+        return ModelEntry(name="m", path=str(root))
+
+    @staticmethod
+    def _unknown(root) -> ModelEntry:
+        root.mkdir()
+        return ModelEntry(name="m", path=str(root))
+
+    def test_the_ceiling_is_the_model_window_or_none_at_all(self, tmp_path, monkeypatch):
+        from mlxshard import omp
+        from mlxshard.config import LAMQ_CONTEXT
+
+        monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 24000)
+        cases = [
+            # (entry, explicit, expected, why)
+            (self._model(tmp_path / "trained", 40960), 32000, 32000, "under the ceiling"),
+            (self._model(tmp_path / "trained2", 40960), 40960, 40960, "exactly the ceiling"),
+            (self._model(tmp_path / "trained3", 40960), 100000, 40960, "over the ceiling"),
+            (self._packed(tmp_path / "packed"), 100000, LAMQ_CONTEXT, "packed server floor"),
+            (self._packed(tmp_path / "packed2"), 16000, 16000, "under the packed floor"),
+            (self._unknown(tmp_path / "unknown"), 100000, 100000, "0 means unknown: no clamp"),
+            (self._model(tmp_path / "trained4", 40960), None, 24000, "unset derives one"),
+        ]
+        for entry, explicit, expected, why in cases:
+            assert omp._advertised_window(entry, context=explicit) == expected, why
+
+    def test_zero_ceiling_never_writes_zero(self, tmp_path):
+        """`0` is the documented "unknown" answer; `min(context, 0)` would write it."""
+        from mlxshard import omp
+
+        entry = self._unknown(tmp_path / "unknown")
+        assert omp._advertised_window(entry, context=100000) == 100000
+
+    def test_the_written_entry_round_trips_the_clamped_window(self, tmp_path, monkeypatch):
+        from mlxshard import omp
+
+        entry = self._model(tmp_path / "trained", 40960)
+        target = tmp_path / "models.yml"
+        target.write_text("providers:\n    mlx-shard:\n        baseUrl: http://old\n")
+        monkeypatch.setattr(omp, "OMP_MODELS", target)
+        monkeypatch.setattr(omp, "_mode_label", lambda path, **k: " (this Mac)")
+
+        assert omp.write_omp_entry(entry, mode="single", context=100000) is True
+        assert "contextWindow: 40960" in target.read_text()
+        assert omp.advertised_window(entry.name) == 40960
+
+    def test_unset_still_derives_the_serving_mode_window(self, tmp_path, monkeypatch):
+        """The clamp must not quietly reinstate the pre-514b2ab recompute."""
+        from mlxshard import omp
+
+        entry = self._model(tmp_path / "trained", 40960)
+        monkeypatch.setattr(
+            omp, "omp_context_window", lambda entry, mode="": 48000 if mode == "shard" else 20679
+        )
+        assert omp._advertised_window(entry, mode="shard", context=None) == 48000
+
+
+# --------------------------------------------------------------------------
 # Swap pressure: the OOM that looked like a too-large model
 # --------------------------------------------------------------------------
 
@@ -977,6 +1063,9 @@ def test_rm_handles_symlinked_weights_and_reports_real_bytes(tmp_path, monkeypat
     link.symlink_to(real)
 
     monkeypatch.setattr(cli, "model_dir", lambda name: link)
+    # `entry_path` falls back to `config.model_dir` for an entry with no recorded
+    # path, so both bindings name the same temp link.
+    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: link)
     monkeypatch.setattr(cli, "load_registry", lambda: {"m": ModelEntry(name="m")})
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
     monkeypatch.setattr(cli.Shell, "peer_running", lambda self, *a, **k: False)
@@ -992,6 +1081,41 @@ def test_rm_handles_symlinked_weights_and_reports_real_bytes(tmp_path, monkeypat
     assert cli.cmd_rm("m") == 0
     assert not real.exists(), "the real bytes must be gone, not just the link"
     assert not link.is_symlink(), "a dangling symlink must not be left behind"
+
+
+def test_rm_deletes_the_entrys_recorded_path_not_a_derived_one(tmp_path, monkeypatch):
+    """An external-store entry deletes ITS directory, and nothing under MODELS.
+
+    `rm` used `model_dir(entry.name)` for the local target, so an entry pulled
+    into another store deleted a registry-derived directory that was not its
+    weights -- freeing nothing here while claiming success.
+    """
+    from mlxshard import cli
+
+    models_root = tmp_path / "cluster" / "models"
+    weights = tmp_path / "external-store" / "m"
+    derived = models_root / "m"
+    for directory in (weights, derived):
+        directory.mkdir(parents=True)
+        (directory / "config.json").write_text("{}")
+        (directory / "weights.safetensors").write_bytes(b"\0" * 128)
+
+    entry = ModelEntry(name="m", path=str(weights))
+    monkeypatch.setattr(cli, "model_dir", lambda name: models_root / name)
+    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: models_root / name)
+    monkeypatch.setattr(cli, "load_registry", lambda: {"m": entry})
+    monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
+    monkeypatch.setattr(cli.Shell, "peer_running", lambda self, *a, **k: False)
+    monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: False)
+    monkeypatch.setattr(
+        cli.Shell,
+        "remote",
+        lambda self, *a, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+    )
+
+    assert cli.cmd_rm("m") == 0
+    assert not weights.exists(), "the entry's own weights directory must be gone"
+    assert derived.exists(), "a directory derived from the name was never its weights"
 
 
 # --------------------------------------------------------------------------

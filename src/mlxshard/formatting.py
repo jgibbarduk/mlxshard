@@ -25,6 +25,16 @@ def human_size(n: float) -> str:
     return f"{value:.1f} TB"
 
 
+def size_text(size: int | None) -> str:
+    """Human size for a table cell, or "unknown" when there is no directory.
+
+    None means the entry's name cannot be resolved to a directory at all (a
+    legacy `'.'` entry), not that the directory is empty: printing "0 B" there
+    would claim the weights are missing rather than unmeasurable.
+    """
+    return "unknown" if size is None else human_size(size)
+
+
 def human_duration(seconds: float) -> str:
     """Coarse duration: '5 seconds', '3 minutes', '2 hours'. Not a timestamp.
 

@@ -397,13 +397,28 @@ def model_dir(name: str) -> Path:
     The name is a registry key, and the registry is a plain JSON file a user (or
     a hand-placed symlink's basename) can put anything into. `Path("/base") /
     "/etc"` discards the base entirely and `..` walks out, so `rm` would delete
-    and `pull` would write outside the models directory. Refused here, at the one
-    place the join happens, so every caller inherits the guard.
+    and `pull` would write outside the models directory. `'.'` (or any name such
+    as `models/..` that resolves back to the root) is refused too: it names the
+    models directory itself, so `rm` would delete every model at once. All of it
+    is refused here, at the one place the join happens, so every caller inherits
+    the guard.
+
+    An empty name is deliberately the models root: `sync` lists and measures the
+    models directory itself through this function.
     """
     if name:
         candidate = Path(name)
         if candidate.is_absolute() or ".." in candidate.parts:
             raise ValueError(f"model name escapes the models directory: {name!r}")
+        try:
+            resolves_to_root = (MODELS / name).resolve() == MODELS.resolve()
+        except RuntimeError:
+            # A symlink loop has no resolved path at all; it is not the root, so
+            # the root guard does not apply. Callers that walk the directory
+            # meet the same failure and report it.
+            resolves_to_root = False
+        if resolves_to_root:
+            raise ValueError(f"model name resolves to the models directory itself: {name!r}")
     return MODELS / name
 
 

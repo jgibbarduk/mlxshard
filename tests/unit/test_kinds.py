@@ -250,6 +250,30 @@ def test_list_prints_a_text_table_and_an_image_table(monkeypatch, capsys):
     assert "512, 1024" in image_table
 
 
+def test_list_renders_one_bad_entry_as_unknown_instead_of_aborting(tmp_path, monkeypatch, capsys):
+    """A legacy `'.'` registry entry must not take the whole table down.
+
+    `pull --name .` could register a `'.'` entry. The name guard now refuses it,
+    so its size and plan cannot be derived; the row renders unknown and every
+    other model still prints.
+    """
+    entries = {
+        "Qwen3-8B": ModelEntry("Qwen3-8B"),
+        ".": ModelEntry(".", kind="image", path=str(tmp_path)),
+    }
+    monkeypatch.setattr(cli, "with_disk", lambda: dict(entries))
+    # Patch the root, not the function: `_entry_dir` must consult the real guard,
+    # and `(".").resolve()` has to be the models root for it to fire.
+    monkeypatch.setattr("mlxshard.config.MODELS", tmp_path / "models")
+    monkeypatch.setattr(models_ops, "model_facts", lambda path: None)
+    monkeypatch.setattr(cli.pair, "serve_plans", lambda *a, **k: {})
+
+    assert cli.cmd_list() == 0
+    out = capsys.readouterr().out
+    assert "Qwen3-8B" in out
+    assert "." in out and "unknown" in out
+
+
 def test_list_omits_the_image_table_when_there_is_no_image_model(monkeypatch, capsys):
     entries = {"Qwen3-8B": ModelEntry("Qwen3-8B")}
     monkeypatch.setattr(cli, "with_disk", lambda: dict(entries))

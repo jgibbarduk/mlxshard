@@ -735,25 +735,50 @@ class TestModelNameCannotEscapeTheModelsDir:
 
     A registry name is user-editable JSON. `Path("/base") / "/etc"` discards the
     base, and `..` walks out, so `rm` would delete and `pull` would write outside
-    the models directory.
+    the models directory. `'.'` does not escape but names the models directory
+    itself, so `rm` would delete every model at once.
     """
 
-    def test_an_absolute_name_is_refused(self):
+    @pytest.mark.parametrize("name", [".", "./", "..", "../outside", "/etc", "models/.."])
+    def test_a_name_that_escapes_or_names_the_root_is_refused(self, name):
         from mlxshard.config import model_dir
 
         with pytest.raises(ValueError):
-            model_dir("/etc")
-
-    def test_a_parent_escape_is_refused(self):
-        from mlxshard.config import model_dir
-
-        with pytest.raises(ValueError):
-            model_dir("../outside")
+            model_dir(name)
 
     def test_a_plain_name_still_resolves_under_the_models_root(self):
         from mlxshard.config import MODELS, model_dir
 
         assert model_dir("Qwen3-14B-4bit") == MODELS / "Qwen3-14B-4bit"
+
+    def test_dot_is_refused(self):
+        """The regression pin: `pull --name .` made `rm .` rmtree the models root."""
+        from mlxshard.config import model_dir
+
+        with pytest.raises(ValueError, match="models directory"):
+            model_dir(".")
+
+    def test_the_models_root_itself_is_still_reachable_by_an_empty_name(self):
+        """`sync` lists and measures the models directory through `model_dir("")`."""
+        from mlxshard.config import MODELS, model_dir
+
+        assert model_dir("") == MODELS
+
+    def test_an_entry_carrying_an_external_path_resolves_to_that_path(self, tmp_path):
+        """A pulled-into-an-external-store entry is read and deleted there."""
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name="m", path=str(tmp_path / "store" / "m"))
+        assert cli._entry_dir(entry) == tmp_path / "store" / "m"
+
+    def test_a_legacy_dot_entry_has_no_weights_path(self, tmp_path):
+        """A `'.'` entry recorded the models root as its own path; do not trust it."""
+        from mlxshard import cli
+        from mlxshard.registry import ModelEntry
+
+        entry = ModelEntry(name=".", path=str(tmp_path))
+        assert cli._entry_dir(entry) is None
 
 
 class TestRegistrySaveCannotEraseANameItWasNotGiven:
@@ -1177,6 +1202,68 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
 
         monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
         assert cli._context_cell(self._entry()) == "48000"
+
+
+class TestANonPositiveContextIsAUsageError:
+    """`context if context else ...` read an explicit `0` as "not given".
+
+    That silently replaced the request with the derived window, and a negative
+    was written verbatim as `contextWindow: -5`. Both are bad flags, not windows,
+    and `write_omp_entry` reports *write* failures with `False`, so the rejection
+    has to happen in the caller where the `int | None` is still typed as a flag.
+    """
+
+    @pytest.mark.parametrize("bad", [0, -5])
+    def test_the_flag_is_rejected_before_anything_is_written(self, monkeypatch, bad, capsys):
+        from mlxshard import cli
+
+        writes: list = []
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: writes.append(k) or True)
+
+        assert cli.cmd_use("m", context=bad) == cli.EXIT_USAGE
+        assert not writes, "a bad flag must not reach the writer"
+        err = capsys.readouterr().err
+        assert "--context" in err and str(bad) in err
+
+    @pytest.mark.parametrize("bad", [0, -5])
+    def test_serve_rejects_the_same_bad_flag(self, monkeypatch, bad, capsys):
+        """`serve` takes `--context` too; one guard, both commands.
+
+        `cmd_serve` forwards the flag to `pair.start`. Without the shared
+        `_reject_bad_context` it would accept `0` (falsy, so treated as unset)
+        and a negative, so `serve --context 0` would behave differently from
+        `use --context 0` for the same flag.
+        """
+        from mlxshard import cli
+
+        started: list = []
+        monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(k))
+
+        assert cli.cmd_serve(context=bad) == cli.EXIT_USAGE
+        assert not started, "a bad flag must not start anything"
+        assert "--context" in capsys.readouterr().err
+
+    def test_a_positive_context_still_reaches_the_writer(self, monkeypatch):
+        from mlxshard import cli
+
+        writes: list = []
+
+        class Ok:
+            ok = True
+            detail = ""
+
+        entry = ModelEntry(name="m", path="/tmp/m", gates={g: "pass" for g in GATES})
+        monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})
+        monkeypatch.setattr(cli.pair, "_serving_mode", lambda p, m, **k: "single")
+        monkeypatch.setattr(cli, "servable_context", lambda e, **k: 48000)
+        monkeypatch.setattr(cli, "_report_and_clear_leaks", lambda: None)
+        monkeypatch.setattr(cli.pair, "supervisor_running", lambda: False)
+        monkeypatch.setattr(cli.pair, "start", lambda *a, **k: Ok())
+        monkeypatch.setattr(cli.kinds, "set_default", lambda k, n: True)
+        monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: writes.append(k) or True)
+
+        assert cli.cmd_use("m", context=40000) == cli.EXIT_OK
+        assert writes and writes[0]["context"] == 40000
 
 
 class TestShardedModelsAreSizedByTheirShare:

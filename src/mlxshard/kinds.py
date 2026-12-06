@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .formatting import human_age, human_size
+from .formatting import human_age, size_text
 
 #: Every value `ModelEntry.kind` may hold, in the order `list` prints sections.
 KINDS = ("llm", "image", "tts", "video")
@@ -96,11 +96,13 @@ def resolutions(entry) -> str:
     return ", ".join(sizes) if sizes else "-"
 
 
-def table_rows(models: dict, sizes: dict[str, int]) -> dict[str, list[tuple[str, ...]]]:
+def table_rows(models: dict, sizes: dict[str, int | None]) -> dict[str, list[tuple[str, ...]]]:
     """Rows for the per-kind tables, grouped by kind, LLMs excluded.
 
     Columns are NAME SIZE RUNTIME RESOLUTIONS VERIFIED MODIFIED. A kind with no
-    models is absent from the result, so `list` omits its table entirely.
+    models is absent from the result, so `list` omits its table entirely. A size
+    of None (the entry's name resolves nowhere) prints as "unknown" instead of
+    aborting the whole table.
     """
     grouped: dict[str, list[tuple[str, ...]]] = {}
     for entry in models.values():
@@ -110,7 +112,7 @@ def table_rows(models: dict, sizes: dict[str, int]) -> dict[str, list[tuple[str,
         grouped.setdefault(kind, []).append(
             (
                 entry.name,
-                human_size(sizes.get(entry.name, 0)),
+                size_text(sizes.get(entry.name)),
                 runtime_for(kind),
                 resolutions(entry),
                 "yes" if entry.verified else "no",

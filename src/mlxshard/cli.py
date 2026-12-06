@@ -43,6 +43,7 @@ from .formatting import (
     kind_label,
     model_report,
     ps_table,
+    size_text,
     terminal_width,
 )
 from .omp import omp_context_window, write_omp_entry
@@ -263,24 +264,18 @@ def cmd_list() -> int:
     `KINDS` order, and a kind with no models prints nothing at all.
     """
     models = with_disk()
-    sizes = {name: _dir_bytes(model_dir(name)) for name in models}
+    paths = {name: _entry_dir(entry) for name, entry in models.items()}
+    sizes = {name: _size_of(path) for name, path in paths.items()}
     llms = {name: m for name, m in models.items() if kinds.normalize(m.kind) == kinds.DEFAULT_KIND}
-    facts = {name: models_ops.model_facts(model_dir(name)) for name in llms}
-    plans = pair.serve_plans(llms)
-    rows = [
-        (
-            m.name,
-            human_size(sizes.get(m.name, 0)),
-            (facts[m.name].arch if facts[m.name] else "?"),
-            (facts[m.name].kind if facts[m.name] else "unknown"),
-            (str(facts[m.name].layers) if facts[m.name] and facts[m.name].layers else "-"),
-            plans.get(m.name, "?"),
-            _context_cell(m, plans.get(m.name, "")),
-            "yes" if m.verified else "no",
-            human_age(m.verified_at) if m.verified else "Never",
-        )
-        for m in llms.values()
-    ]
+    facts = {
+        name: models_ops.model_facts(paths[name]) if paths[name] is not None else None
+        for name in llms
+    }
+    # A legacy registry entry whose name `model_dir` now refuses (a `'.'` left by
+    # `pull --name .`) has no directory to plan for; leave it out of the probe so
+    # one bad row cannot abort the table.
+    plans = pair.serve_plans({name: m for name, m in llms.items() if paths[name] is not None})
+    rows = _llm_rows(llms, paths, sizes, facts, plans)
     grouped = kinds.table_rows(models, sizes)
     print(
         model_report(
@@ -290,6 +285,30 @@ def cmd_list() -> int:
         )
     )
     return EXIT_OK
+
+
+def _llm_rows(
+    llms: dict[str, ModelEntry],
+    paths: dict[str, Path | None],
+    sizes: dict[str, int | None],
+    facts: dict,
+    plans: dict[str, str],
+) -> list[tuple[str, ...]]:
+    """One row per LLM, with SIZE and CONTEXT unknown for an unmeasurable entry."""
+    return [
+        (
+            m.name,
+            size_text(sizes.get(m.name)),
+            (facts[m.name].arch if facts[m.name] else "?"),
+            (facts[m.name].kind if facts[m.name] else "unknown"),
+            (str(facts[m.name].layers) if facts[m.name] and facts[m.name].layers else "-"),
+            plans.get(m.name, "?"),
+            _context_cell(m, plans.get(m.name, "")) if paths[m.name] is not None else "-",
+            "yes" if m.verified else "no",
+            human_age(m.verified_at) if m.verified else "Never",
+        )
+        for m in llms.values()
+    ]
 
 
 def _context_cell(entry: ModelEntry, mode: str = "") -> str:
@@ -478,15 +497,15 @@ def _ps_row(
     wedged = pair.is_wedged(CLUSTER_DEFAULT) if check else False
     entry = load_registry().get(name)
     served_mode = _served_mode(rank1_up)
+    path = _entry_dir(entry, name)
+    usable = entry if entry is not None and path is not None else None
     context = (
-        servable_context(entry, mode=served_mode or "shard")
-        if entry
-        else (context_window(name) or "-")
+        servable_context(entry, mode=served_mode or "shard") if usable else _served_window(name)
     )
-    expected = pair.serve_plan(entry_path(entry)) if entry else ""
+    expected = pair.serve_plan(entry_path(entry)) if usable else ""
     return (
         name,
-        human_size(_dir_bytes(model_dir(name))),
+        size_text(_size_of(path)),
         str(context),
         served_mode or "-",
         expected or "-",
@@ -569,7 +588,7 @@ def _registered_name_for(served_path: Path) -> str:
         try:
             if model_dir(name).resolve() == resolved:
                 return name
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             continue
     return served_path.name
 
@@ -614,13 +633,16 @@ def cmd_show(name: str) -> int:
     print(f"runtime   {kinds.runtime_for(entry.kind)}")
     print(f"repo      {entry.repo or '-'}")
     print(f"revision  {entry.revision[:12] or '-'}")
-    print(f"path      {entry.path or model_dir(entry.name)}")
-    print(f"size      {human_size(_dir_bytes(model_dir(entry.name)))}")
+    path = _entry_dir(entry)
+    print(f"path      {path if path is not None else 'unknown'}")
+    print(f"size      {size_text(_size_of(path))}")
     if kinds.normalize(entry.kind) == kinds.DEFAULT_KIND:
         # A one-shot runtime has no served window: asking for one reads a
         # transformer config as if it were a language model's and reports a
-        # number no server ever enforces.
-        print(f"context   {servable_context(entry) or '-'}")
+        # number no server ever enforces. An entry with no resolvable weights
+        # (a legacy `'.'` name) has no window either -- derive nothing from it.
+        served = servable_context(entry) if path is not None else 0
+        print(f"context   {served or '-'}")
     else:
         print(f"runs      {kinds.run_hint(entry.kind)}")
     print(f"verified  {'yes, ' + human_age(entry.verified_at) if entry.verified else 'no'}")
@@ -641,6 +663,14 @@ def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
 
     if kinds.normalize(entry.kind) != kinds.DEFAULT_KIND and mode:
         log(f"{entry.kind} models run on one Mac; --mode does not apply")
+        return EXIT_USAGE
+
+    # `--context` reaches this command but `models_ops.test_model` has no window
+    # parameter: the gates prove a model loads and generates, and the window is
+    # derived at `use` time. Accepting the flag and dropping it is the silent
+    # no-op class, so say so instead. (Hunt finding C9.)
+    if context is not None:
+        log("--context does not apply to `test`: the gates prove loading, not a window")
         return EXIT_USAGE
 
     if mode:
@@ -672,6 +702,25 @@ def cmd_test(name: str, mode: str = "", context: int | None = None) -> int:
     return EXIT_FAIL
 
 
+def _reject_bad_context(context: int | None) -> int | None:
+    """Report a nonsensical `--context` and return the exit code, or None.
+
+    One definition for every command that takes the flag (`use`, `serve`), so
+    `serve --context 0` cannot behave differently from `use --context 0`.
+
+    `None` means "derive one" and is valid. `0` and negatives are a usage error,
+    not a window: `write_omp_entry` treats a falsy value as "not given", so `0`
+    would silently fall back to the derived window, and a negative was written
+    verbatim as `contextWindow: -5`. Checked here rather than in
+    `write_omp_entry` because that returns `bool` for write failures (`False`
+    maps to `EXIT_FAIL`), and a bad flag must not look like a failed write.
+    """
+    if context is None or context > 0:
+        return None
+    log(f"--context must be a positive token count, not {context}")
+    return EXIT_USAGE
+
+
 def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     """Make a verified model the resident one, and point omp at it.
 
@@ -682,6 +731,9 @@ def cmd_use(name: str, mode: str = "", context: int | None = None) -> int:
     default, and prints the command that actually runs it. Falling through to
     `pair.start` would launch `mlx_lm.server` over a diffusion checkpoint.
     """
+    bad = _reject_bad_context(context)
+    if bad is not None:
+        return bad
     # Disk-aware: `list` shows hand-placed weights, so
     # a NAME command that cannot find them disagrees with it.
     models = with_disk()
@@ -794,6 +846,9 @@ def _use_one_shot(entry: ModelEntry) -> int:
 
 def cmd_serve(name: str = "", mode: str = "", context: int | None = None) -> int:
     """Start the pair on whatever `use` last verified, without rewriting omp."""
+    bad = _reject_bad_context(context)
+    if bad is not None:
+        return bad
     # Disk-aware: `list` shows hand-placed weights, so
     # a NAME command that cannot find them disagrees with it.
     models = with_disk()
@@ -1279,11 +1334,15 @@ def cmd_rm(name: str) -> int:
         return EXIT_FAIL
 
     shell = Shell()
-    if shell.peer_running() or api.healthy(CLUSTER_DEFAULT):
-        log(f"{name} may be running; stopping both ranks first")
-        pair.stop(shell)
+    _stop_if_running(name, shell)
 
-    target = model_dir(entry.name)
+    # LOCAL target: where this entry's weights actually live; the PEER target must
+    # stay the registry-derived directory, because the registry is mirrored at
+    # identical paths there and a local path string would delete nothing.
+    paths = _rm_paths(entry)
+    if paths is None:
+        return EXIT_FAIL
+    target, peer_target = paths
     # Resolve the drafter first: it is found through the model's manifest, which
     # this function is about to delete.
     from . import packed
@@ -1296,23 +1355,30 @@ def cmd_rm(name: str) -> int:
         log(f"could not delete {target}: {exc}")
         return EXIT_FAIL
 
-    peer_failed = _delete_on_peer(shell, target)
+    peer_failed = _delete_on_peer(shell, peer_target)
 
     if drafter:
         freed += _delete_drafter(drafter)
 
-    models.pop(name, None)
-    save_registry(models, removed=[name])
-    # Record the intent, so `sync prune` can finish on a peer that was unreachable
-    # just now. Without it the peer's copy is indistinguishable from one pulled
-    # there directly, and nothing may delete that. Nothing to record when no peer
-    # exists: a tombstone for a machine that will never be configured is noise.
+    _forget_entry(models, entry, peer_failed)
+    print(f"deleted '{entry.name}'" + (f" ({human_size(freed)} here)" if freed else ""))
+    return EXIT_OK
+
+
+def _forget_entry(models: dict, entry: ModelEntry, peer_failed: bool) -> None:
+    """Drop the entry from the registry and record a peer tombstone if needed.
+
+    The tombstone lets `sync prune` finish on a peer that was unreachable just
+    now. Without it the peer's copy is indistinguishable from one pulled there
+    directly, and nothing may delete that. Nothing is recorded when no peer
+    exists: a tombstone for a machine that will never be configured is noise.
+    """
+    models.pop(entry.name, None)
+    save_registry(models, removed=[entry.name])
     if peer_failed:
         from . import sync
 
         sync.record_removed(entry.name)
-    print(f"deleted '{entry.name}'" + (f" ({human_size(freed)} here)" if freed else ""))
-    return EXIT_OK
 
 
 def _delete_here(target: Path) -> int:
@@ -1380,6 +1446,71 @@ def _delete_drafter(drafter: str) -> int:
 # --------------------------------------------------------------------------
 
 
+def _stop_if_running(name: str, shell: Shell) -> None:
+    """Stop both ranks when this model may still be serving."""
+    if shell.peer_running() or api.healthy(CLUSTER_DEFAULT):
+        log(f"{name} may be running; stopping both ranks first")
+        pair.stop(shell)
+
+
+def _rm_paths(entry: ModelEntry) -> tuple[Path, Path] | None:
+    """The local and peer delete targets for an entry, or None with the reason logged.
+
+    The local target is where the weights actually live (`entry.path` for a model
+    pulled into an external store), via `config.entry_path`. The peer target is the
+    registry-derived directory: the registry is mirrored there at identical paths,
+    and sending it a local path string would delete nothing.
+    """
+    local = _entry_dir(entry)
+    if local is None:
+        log(f"cannot resolve a weights directory for {entry.name!r}: not a usable model name")
+        return None
+    try:
+        return local, model_dir(entry.name)
+    except (ValueError, RuntimeError) as exc:
+        log(f"cannot delete {entry.name!r} on the peer: {exc}")
+        return None
+
+
+def _served_window(name: str) -> int | str:
+    """Window read from an unregistered served model's own config, or "-".
+
+    A served model may be absent from the registry (`ps` still shows it). Its name
+    goes through the same join as everything else, so a refused name renders a dash
+    rather than raising out of `ps`.
+    """
+    try:
+        return context_window(name) or "-"
+    except (ValueError, RuntimeError):
+        return "-"
+
+
+def _entry_dir(entry: ModelEntry | None, name: str = "") -> Path | None:
+    """Where an entry's weights live on this Mac, or None when it has no usable path.
+
+    One resolver for every read site: `config.entry_path` already prefers the
+    entry's recorded `path` and falls back to the registry-derived directory. It
+    returns None instead of raising for a legacy registry name `model_dir` now
+    refuses (a `'.'` left by `pull --name .`), so one such entry renders as
+    unknown rather than aborting `list`. The name is passed through `model_dir`
+    first because that is where the guard lives; a legacy entry's recorded `path`
+    can itself be the models root, and `entry_path` alone would return it.
+
+    `name` covers `ps`, which has a served model name that may not be registered.
+    """
+    key = str(getattr(entry, "name", "")) if entry is not None else name
+    try:
+        derived = model_dir(key)
+    except (ValueError, RuntimeError):
+        return None
+    return Path(entry_path(entry)) if entry is not None else derived
+
+
+def _size_of(path: Path | None) -> int | None:
+    """Bytes under a resolved weights path, or None when there is no path."""
+    return None if path is None else _dir_bytes(path)
+
+
 def _dir_bytes(path: Path) -> int:
     """Total size of a model directory, following a symlinked model dir.
 
@@ -1389,7 +1520,7 @@ def _dir_bytes(path: Path) -> int:
     try:
         root = path.resolve() if path.is_symlink() else path
         return sum(f.stat().st_size for f in root.rglob("*") if f.is_file())
-    except OSError:
+    except (OSError, RuntimeError):
         return 0
 
 
