@@ -2298,7 +2298,7 @@ class TestOmpAdvertisesTheServableWindow:
         from mlxshard.registry import ModelEntry
 
         entry = ModelEntry(
-            name="Qwen3-4B-OBL-262k", path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k"
+            name="Qwen3-4B-OBL-262k", path="/Users/you/mlx-cluster/models/Qwen3-4B-OBL-262k"  # allow-private-domain: placeholder
         )
         monkeypatch.setattr(pair, "status", lambda *a, **k: (True, False))
         monkeypatch.setattr(cli, "_served_model_name", lambda: entry.name)

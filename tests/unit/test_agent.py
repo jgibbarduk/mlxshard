@@ -790,7 +790,7 @@ class TestPeerTarget:
         from mlxshard.shell import Shell
 
         monkeypatch.setattr(agentclient, "installed", lambda: True)
-        shell = Shell(dataclasses.replace(CLUSTER_DEFAULT, peer_override="peer@mac-mini.local"))
+        shell = Shell(dataclasses.replace(CLUSTER_DEFAULT, peer_override="peer@mac-mini.local"))  # allow-private-domain: the host under test
         assert shell.probe("state") is None
         assert "not a literal IP" in capsys.readouterr().err
 

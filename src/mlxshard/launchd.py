@@ -38,7 +38,7 @@ from . import config, store
 #: Reverse-DNS label in the project's own domain (`shardly.dev`). A registrable
 #: domain the project controls, so no third party's namespace is claimed.
 #:
-#: `local.mlxshard.supervisor` was the previous spelling. `local.` is not a
+#: `local.mlxshard.supervisor` was the previous spelling. `local.` is not a  # allow-private-domain
 #: registrable TLD, so it could never collide, but it also did not match the
 #: agent's naming and read as an accident rather than a convention.
 SUPERVISOR_LABEL = "dev.shardly.supervisor"

@@ -47,7 +47,7 @@ Both Macs are macOS, so launchd is correct (no systemd path needed).
 
 That last row is not theoretical here: the **installed agent was already broken
 by exactly that mistake** — a retired supervisor plist pointed at
-`/Users/jamesgibbard/mlx-cluster/backends/.../venv312/bin/python` running
+a personal `~/mlx-cluster/backends/.../venv312/bin/python` running
 `mlxcluster.supervisor` with `PYTHONPATH=/Volumes/Data/Development/local-ai` —
 the old repo name *and* old module name, both of which no longer exist.
 
