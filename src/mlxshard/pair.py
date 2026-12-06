@@ -57,7 +57,6 @@ from .shell import (
     PROBE_BUDGETS,
     Shell,
     last_integer_line,
-    local_running,
     log,
     run_shell_local,
     transport_answer,
@@ -161,12 +160,56 @@ class StartResult:
     seconds: float = 0.0
 
 
-def stop(shell: Shell | None = None) -> None:
-    """Kill both ranks. Idempotent: a stopped pair is not an error."""
+@dataclass(frozen=True)
+class KillResult:
+    """What `peer_kill` could establish about the peer's rank 1.
+
+    Three outcomes, because two conflate the interesting one: `Shell.peer_running`
+    is False both when nothing matches AND when the peer's agent cannot answer,
+    so a bare bool cannot tell "gone" from "I could not ask". `unknown` is that
+    third state, and it is never success — reporting an unreachable agent as a
+    kill leaves a live rank 1 behind and the next start binds a second ring.
+    """
+
+    #: The process is confirmed gone afterwards (killed, or already absent).
+    gone: bool
+    detail: str = ""
+    #: True when the peer's agent never answered; `gone` is then False.
+    unknown: bool = False
+
+
+def stop(shell: Shell | None = None) -> KillResult:
+    """Kill both ranks; report what could be confirmed about the peer's rank 1.
+
+    Idempotent: a stopped pair is not an error, so no peer configured, nothing
+    running and a confirmed kill all yield `gone=True`.
+
+    The peer half is `peer_kill`, not a bare `shell.peer_kill()`: the transport
+    call returns None without verifying anything, so a stop against an
+    unreachable peer's agent used to report "done" while a live rank 1 kept
+    holding the ring. `KillResult.unknown` is what a caller acts on — `start`
+    refuses, `cmd_stop` says so.
+    """
     shell = shell or Shell()
     shell.local(["pkill", "-9", "-f", SERVER_PATTERN])
-    shell.peer_kill()
+    result = peer_kill(shell)
     time.sleep(1.0)
+    return result
+
+
+def _unconfirmed_stop_detail(result: KillResult) -> str:
+    """The refusal a caller returns when it could not confirm rank 1 is gone.
+
+    Naming the fix matters: "could not stop the peer" on its own reads as a
+    broken cable, and the two real causes (no agent token on the peer, an agent
+    that is down) both have a one-line check.
+    """
+    return (
+        f"could not confirm rank 1 stopped: {result.detail}. Starting now could "
+        f"bind a second ring. Check the peer with `ssh {CLUSTER_DEFAULT.peer or '<peer>'} "
+        f"pgrep -fl mlx_lm.server`, or make the peer agent answer "
+        f"(`mlxshard agent status`)."
+    )
 
 
 #: How rank 1 is asked about itself: one command, two places it runs.
@@ -183,21 +226,24 @@ def stop(shell: Shell | None = None) -> None:
 #: `pair.start` held it in an ssh session whose exit leaves an orphan NECP then
 #: blocks (see `Shell.remote_detached`), and the mutating verbs
 #: (`peer_kill`, `peer_start`) still go over ssh for that reason.
-def _state_command() -> str:
-    """The one shell text that answers "what is rank 1 doing here?".
+def _state_command(pid: str) -> str:
+    """The shell text that reports what the server `pid` is doing here.
 
-    One string, not two: the local probe and the peer's agent must run the
-    identical command, or `local_state` and `peer_state` can disagree about the
-    same Mac.
+    One string, not two: the local probe and the peer's agent must describe the
+    same process the same way, or `local_state` and `peer_state` disagree about
+    the same Mac.
+
+    The pid is chosen by the caller (`_local_server_pids`, the comm-filtered
+    probe), not by this command. It used to hold `pgrep -f SERVER_PATTERN | head
+    -1`, which selected the ssh child that holds rank 1 open — its argv carries
+    the remote `mlx_lm.server` — and reported that ssh client as this Mac's
+    server, with the peer's `--model`.
     """
     return (
-        f"p=$(pgrep -f {shlex.quote(SERVER_PATTERN)} | head -1); "
-        'if [ -n "$p" ]; then echo "running=yes"; echo "pid=$p"; '
-        f'echo "model=$(ps -o args= -p "$p" | tr " " "\\n" '
-        '| grep -A1 -- "--model" | tail -1)"; '
-        'else echo "running=no"; fi; '
-        f"test -f {shlex.quote(RANK1_LOG)} && "
-        f"tail -n 5 {shlex.quote(RANK1_LOG)}"
+        'echo "running=yes"; '
+        f"echo {shlex.quote(f'pid={pid}')}; "
+        f'echo "model=$(ps -o args= -p {shlex.quote(pid)} | tr " " "\\n" '
+        '| grep -A1 -- "--model" | tail -1)"'
     )
 
 
@@ -216,11 +262,19 @@ def _parse_state(out: str) -> dict:
 def local_state(shell: Shell | None = None) -> dict:
     """This machine's rank 1: running, pid, model.
 
-    The same probe `peer_state` gets from the peer's agent, run here. Before
+    The same shape `peer_state` gets from the peer's agent, run here. Before
     this, every probe in the package was remote-only, so code running *on* the
     peer had no way to ask about itself without ssh-ing back to rank 0.
+
+    The pid comes from `_local_server_pids`, the one comm-filtered probe: a bare
+    `pgrep` here reported the ssh holder as a server (A12). No python process
+    means an idle machine, reported as absence rather than an error.
     """
-    result = run_shell_local(shell or Shell(), _state_command(), timeout=PROBE_BUDGETS["state"])
+    shell = shell or Shell()
+    pids = _local_server_pids(shell, stamps=False)
+    if not pids:
+        return _parse_state("running=no")
+    result = run_shell_local(shell, _state_command(str(pids[0][0])), timeout=PROBE_BUDGETS["state"])
     return _parse_state(result.stdout or "")
 
 
@@ -243,21 +297,66 @@ def peer_state(shell: Shell | None = None) -> dict:
     }
 
 
-def peer_kill(shell: Shell | None = None) -> bool:
-    """Kill rank 1 on the peer. True when it is gone afterwards.
+def _peer_rank1_running(shell: object) -> bool | None:
+    """Whether the peer has a matching process, or None when it cannot be asked.
+
+    The tri-state form of `Shell.peer_running`, which collapses "nothing there"
+    and "the agent did not answer" into False (a deliberate choice for the READ
+    callers; see its docstring). A caller asking "did I kill it" needs the third
+    state, so it asks the same `processes` question and keeps the None.
+
+    A shell with no `probe` at all has no agent transport; such a double can
+    only answer yes/no, so its `peer_running` is used as-is. Every real shell has
+    `probe`, so the tri-state is what production gets.
+    """
+    if getattr(shell, "probe", None) is None:
+        running = getattr(shell, "peer_running", None)
+        return None if running is None else bool(running())
+    answer = transport_answer(shell, "processes", pattern=SERVER_PATTERN)
+    if answer is None:
+        return None
+    return bool(answer.get("running", False))
+
+
+def peer_kill(shell: Shell | None = None) -> KillResult:
+    """Kill rank 1 on the peer; report gone, still-running, or undeterminable.
 
     Verified rather than assumed: `pkill` exits 0 for "matched and signalled",
     which is not the same as "dead", and a rank 0 restart against a surviving
     rank 1 binds a second ring.
+
+    An agent that cannot answer is **not** reported as success. `peer_running`
+    is False there too, so trusting it made an unreachable peer look killed in
+    the same instant the kill was sent — while its rank 1, if it had one, kept
+    holding a ring socket. `KillResult.unknown` carries that outcome so the
+    caller can retry over ssh or refuse to start, instead of racing a live peer.
     """
     shell = shell or Shell()
+    cluster = getattr(shell, "cluster", None)
+    if cluster is not None and not getattr(cluster, "peer_configured", False):
+        return KillResult(True, "no peer configured: nothing to kill")
+
     shell.peer_kill()
     for _ in range(10):
-        if not shell.peer_running():
-            return True
+        running = _peer_rank1_running(shell)
+        if running is None:
+            return KillResult(
+                False,
+                "peer agent did not answer: cannot confirm rank 1 is gone",
+                unknown=True,
+            )
+        if not running:
+            return KillResult(True, "rank 1 is gone")
         time.sleep(0.5)
     shell.remote(f"pkill -9 -f {shlex.quote(SERVER_PATTERN)} 2>/dev/null || true", timeout=30)
-    return not shell.peer_running()
+    running = _peer_rank1_running(shell)
+    if running is None:
+        return KillResult(
+            False, "peer agent did not answer after SIGKILL: state unknown", unknown=True
+        )
+    if running:
+        return KillResult(False, "rank 1 still running after SIGKILL")
+    return KillResult(True, "rank 1 is gone")
 
 
 def peer_start(
@@ -485,6 +584,49 @@ def _warn_swap(measured: float | None) -> None:
     )
 
 
+def sum_weight_bytes(
+    model_path: str | os.PathLike,
+    *,
+    suffixes: tuple[str, ...] = (".safetensors",),
+    names: tuple[str, ...] = (),
+    recursive: bool = True,
+) -> int:
+    """Total size of the files under `model_path` matching a weight rule.
+
+    The one walk behind both weight probes: `weights_bytes` (recursive
+    `*.safetensors`) and `packed.weights_bytes` (a flat `.npz`/extra-globs scan).
+    Two rules, one error policy.
+
+    A per-entry `OSError` skips THAT entry and keeps the rest of the total. It
+    used to zero the whole sum, so a dangling symlink or one unreadable file made
+    a 12 GB checkpoint report 0 bytes — which the serving-mode decision reads as
+    "fits trivially" and plans onto one Mac. Skipped entries are counted and
+    warned about, because the number returned is then a lower bound, and the
+    operator is the only one who can act on that. A root that cannot be walked
+    at all sums nothing and returns 0: "there are no weights here", not an error.
+    """
+    root = Path(model_path)
+    total = 0
+    skipped = 0
+    try:
+        entries = root.rglob("*") if recursive else root.iterdir()
+        for entry in entries:
+            if entry.suffix not in suffixes and entry.name not in names:
+                continue
+            try:
+                total += entry.stat().st_size
+            except OSError:
+                skipped += 1
+    except OSError:
+        pass
+    if skipped:
+        log(
+            f"warning: {skipped} unreadable weight file(s) under {root} skipped; "
+            f"its size is a lower bound ({total} bytes readable)"
+        )
+    return total
+
+
 def weights_bytes(model_path: str) -> int:
     """Total size of a model's weights, or 0 when unreadable.
 
@@ -496,20 +638,15 @@ def weights_bytes(model_path: str) -> int:
     decision.
 
     Packed checkpoints are asked separately because their real weights are
-    `.npz`, which no safetensors glob sees.
+    `.npz`, which no safetensors glob sees. Both go through `sum_weight_bytes`,
+    so neither can zero the total over one bad entry.
     """
     from . import packed
 
     if packed.is_packed(model_path):
         return packed.weights_bytes(model_path)
 
-    total = 0
-    try:
-        for entry in Path(model_path).rglob("*.safetensors"):
-            total += entry.stat().st_size
-    except OSError:
-        return 0
-    return total
+    return sum_weight_bytes(model_path)
 
 
 def fits_one_mac(model_path: str) -> bool:
@@ -1049,7 +1186,9 @@ def start(
     # model-size problem that does not exist.
     _warn_swap(swap_used_fraction())
 
-    stop(shell)
+    stopped = stop(shell)
+    if stopped.unknown:
+        return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
 
     # A previous run's rank 0 can survive a kill long enough to keep 5555 bound;
     # MLX then fails with `Couldn't bind socket (error: 49)` and the message
@@ -1080,13 +1219,16 @@ def start(
     # consumed as the peer's handshake.
     if mode == "shard":
         if not _await_listener(cluster.ring_port, deadline=started + ready_timeout):
-            stop(shell)
-            return StartResult(
-                False,
+            stopped = stop(shell)
+            detail = (
                 f"rank 0 never listened on {cluster.ring_port}; no peer was "
-                f"launched, see {RANK0_LOG}",
-                time.time() - started,
+                f"launched, see {RANK0_LOG}"
             )
+            if stopped.unknown:
+                # Already a failure, but say the ranks may not be clean: the
+                # next start's stop is the one that has to refuse.
+                detail += f" (and {_unconfirmed_stop_detail(stopped)})"
+            return StartResult(False, detail, time.time() - started)
         log("rank 1: joining")
         shell.remote_detached(rank1_command(cluster, model_path, mode=mode), timeout=60)
 
@@ -1135,7 +1277,9 @@ def _start_packed(
 
     _warn_swap(swap_used_fraction())
 
-    stop(shell)
+    stopped = stop(shell)
+    if stopped.unknown:
+        return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
 
     argv = packed.serve_argv(cluster, model_path, drafter=packed.drafter_for(model_path))
     log(f"this Mac: loading {model_path}")
@@ -1391,7 +1535,9 @@ def restart(
 ) -> StartResult:
     """Stop a wedged pair and start it again on the same weights."""
     shell = shell or Shell(cluster)
-    stop(shell)
+    stopped = stop(shell)
+    if stopped.unknown:
+        return StartResult(False, _unconfirmed_stop_detail(stopped), 0.0)
     return start(cluster, model_path, shell=shell)
 
 
@@ -1416,9 +1562,16 @@ def live_ranks(cluster: Cluster = CLUSTER_DEFAULT, shell: Shell | None = None) -
     Deliberately separate from `status`: health says whether the pair can serve,
     liveness says whether anything is running at all. Reporting the first as if
     it were the second is how "rank 1 died" reads as "no model running".
+
+    The local half is `_local_server_pids`, not a bare `local_running`: the ssh
+    child that holds rank 1 open carries the remote `mlx_lm.server` command in
+    its argv, so `pgrep -f` alone counted an ssh client as a server on this Mac.
+    Consumers act on this answer (`sync.prune_peer` refuses, `media` claims
+    memory is held), so counting a wrapper produced wrong decisions with no
+    weights resident.
     """
     shell = shell or Shell(cluster)
-    return local_running(shell, SERVER_PATTERN), shell.peer_running()
+    return bool(_local_server_pids(shell, stamps=False)), shell.peer_running()
 
 
 def _await_listener(port: int, *, deadline: float, interval: float = 0.5) -> bool:
@@ -1544,7 +1697,9 @@ def _supervisor_children() -> set[int]:
     return owned
 
 
-def _local_server_pids() -> list[tuple[int, float, str]]:
+def _local_server_pids(
+    shell: object | None = None, *, stamps: bool = True
+) -> list[tuple[int, float, str]]:
     """PIDs, ages and start stamps of local model-serving processes.
 
     `pgrep -f` matches any command line containing the pattern, and the peer
@@ -1554,31 +1709,29 @@ def _local_server_pids() -> list[tuple[int, float, str]]:
 
     The start stamp is captured because `age` is relative: only an absolute stamp
     can prove, at kill time, that a pid still names the process it named here.
+    `stamps=False` skips that extra `ps`, for the callers (`local_state`,
+    `live_ranks`) that only ask whether a server exists.
+
+    `shell`, when given, is the one machine-touching seam (`Shell.local`), the
+    same path `local_state` already used. Without it the commands run directly,
+    which is what the leak scanner already did.
     """
-    out = subprocess.run(
-        ["pgrep", "-f", SERVER_PATTERN],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout
+
+    def run(argv: list[str]) -> str:
+        if shell is not None and hasattr(shell, "local"):
+            return shell.local(argv, timeout=30).stdout or ""
+        return subprocess.run(argv, capture_output=True, text=True, check=False).stdout
+
+    out = run(["pgrep", "-f", SERVER_PATTERN])
     pids: list[tuple[int, float, str]] = []
     for token in out.split():
         pid = int(token)
-        comm = subprocess.run(
-            ["ps", "-o", "comm=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout.strip()
+        comm = run(["ps", "-o", "comm=", "-p", str(pid)]).strip()
         if "python" not in comm.lower():
             continue
-        age = subprocess.run(
-            ["ps", "-o", "etime=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            check=False,
-        ).stdout.strip()
-        pids.append((pid, _parse_etime(age), _process_lstart(pid)))
+        age = run(["ps", "-o", "etime=", "-p", str(pid)]).strip()
+        stamp = run(["ps", "-o", "lstart=", "-p", str(pid)]).strip() if stamps else ""
+        pids.append((pid, _parse_etime(age), stamp))
     return pids
 
 

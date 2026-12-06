@@ -88,6 +88,31 @@ class TestWeightBytesSeeNestedWeights:
     def test_a_missing_directory_is_zero_not_an_exception(self, tmp_path):
         assert pair.weights_bytes(tmp_path / "nope") == 0
 
+    def test_one_unreadable_entry_does_not_zero_the_total(self, tmp_path):
+        """A10: one bad entry used to make a 9.4 GB checkpoint weigh nothing.
+
+        The old walk wrapped the whole `rglob` in a single `except OSError:
+        return 0`, so a dangling `.safetensors` symlink beside real weights
+        reported 0 bytes — which `fits_one_mac`/`resident_weights` read as "fits
+        trivially" and plan onto one Mac. The readable files must still sum.
+        """
+        model = write_pack(tmp_path / "m", transformer=700, encoder=200, vae=100)
+        (model / "dangling.safetensors").symlink_to(tmp_path / "nowhere")
+
+        assert pair.weights_bytes(model) == 1000
+
+    def test_the_skipped_entry_is_reported_as_a_lower_bound(self, tmp_path, capsys):
+        """The operator has to know a size is a lower bound, not the size."""
+        model = write_pack(tmp_path / "m", transformer=700, encoder=200, vae=100)
+        (model / "dangling.safetensors").symlink_to(tmp_path / "nowhere")
+
+        pair.weights_bytes(model)
+
+        err = capsys.readouterr().err
+        assert "unreadable weight file(s)" in err
+        assert "lower bound" in err
+        assert "dangling.safetensors" not in err
+
 
 class TestGenerateArgv:
     """The child is a string constant; only the JSON payload varies."""

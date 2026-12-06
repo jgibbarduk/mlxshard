@@ -122,7 +122,7 @@ class TestTheSupervisorIsToldTheDecision:
         assert kinds.default_choice(kinds.DEFAULT_KIND) == ("shard", 40000)
 
     def test_the_supervisor_is_told_the_mode_and_window(self, monkeypatch, defaults_file):
-        monkeypatch.setattr(cli.pair, "stop", lambda *a, **k: None)
+        monkeypatch.setattr(cli.pair, "stop", lambda *a, **k: cli.pair.KillResult(True))
 
         assert cli._hand_to_supervisor(_llm(), mode="shard", context=40000) == cli.EXIT_OK
 

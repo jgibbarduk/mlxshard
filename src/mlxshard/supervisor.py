@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, replace
 
 from . import api, control
 from .config import CLUSTER_DEFAULT, Cluster, SUPERVISED_LOG
-from .shell import Shell
+from .shell import Shell, log
 
 #: Bytes to read at a time when forwarding a response body.
 CHUNK = 64 * 1024
@@ -66,6 +66,25 @@ STOP_BUDGET = 120.0 + 30.0 + 1.0 + 20.0 + 10.0
 #: default 20 s cuts off a teardown that can legitimately take 181 s, and killing
 #: the supervisor mid-cleanup is what orphaned the model in the first place.
 EXIT_TIMEOUT = int(STOP_BUDGET) + 60
+
+#: Largest request body this proxy will accept, derived from what the pair can
+#: legitimately be asked to serve rather than guessed.
+#:
+#: The biggest legitimate body is a long prompt. The pair advertises a 48,000-token
+#: servable window (`omp` is told that number, and `SHARD_PREFILL_CEILING` proves
+#: 32,000); a model's trained window can reach 262,144. A token in a JSON string
+#: is a few bytes, and JSON escaping inflates each byte to at most `\u00XX` (6
+#: bytes), so 16 bytes/token is a generous worst case:
+#:
+#:     262,144 tokens x 16 B/token = 4 MiB
+#:
+#: 8 MiB is double that, leaving room for the chat template and tool schemas. It
+#: is ~10x what the 48,000-token servable window needs (~768 KiB), so no request
+#: the pair can actually answer is refused — while a `Content-Length` of 2^63 can
+#: no longer make the supervisor allocate until the machine dies. Only the REQUEST
+#: is bounded: the response is whatever the model produced, capped upstream by its
+#: own `--max-tokens`, not by this constant.
+MAX_BODY_BYTES = 8 * 1024 * 1024
 
 #: How long one liveness probe may take before the pair is called hung.
 #:
@@ -291,9 +310,15 @@ class Supervisor:
             from .pair import stop as stop_pair
 
             try:
-                stop_pair(shell or Shell(self.cluster))
+                outcome = stop_pair(shell or Shell(self.cluster))
             except Exception:  # noqa: BLE001 - a dead peer must not block teardown
                 pass
+            else:
+                if outcome.unknown:
+                    # Teardown proceeds regardless (a dead peer must not block
+                    # it), but the log must not imply the peer was cleaned: the
+                    # next start's own `stop` is what refuses in this state.
+                    log(f"warning: eviction could not confirm rank 1 stopped: {outcome.detail}")
         if process is None:
             return
         _stop_process(process)
@@ -309,20 +334,23 @@ class Supervisor:
         self._kill()
 
     def idle_loop(self, interval: float = 5.0) -> None:
-        """Evict on a timer, and repair a collapsed sharded pair.
+        """Evict on a timer, and repair a collapsed model.
 
         Two jobs, both on the same slow tick: the model is unloaded after the
-        idle period, and a sharded pair whose rank 1 died is restarted.
+        idle period, and a live-but-unusable model is restarted — in single-Mac
+        mode as well as sharded, because a frozen single-Mac model is just as
+        unservable and nothing else would restart it.
 
-        The repair exists because a detached rank 1 does NOT rejoin a ring —
-        measured: after killing rank 1 on a healthy pair, launching it again with
-        `nohup` left the pair at "rank 1 is down" indefinitely, while a full
-        restart reformed it in 13 s. The peer's NECP policy denies the connect
-        from a process with no controlling session (`Shell.remote_detached`), so
-        the only repair that works is tearing both ranks down and starting again.
+        For a sharded pair the repair exists because a detached rank 1 does NOT
+        rejoin a ring — measured: after killing rank 1 on a healthy pair,
+        launching it again with `nohup` left the pair at "rank 1 is down"
+        indefinitely, while a full restart reformed it in 13 s. The peer's NECP
+        policy denies the connect from a process with no controlling session
+        (`Shell.remote_detached`), so the only repair that works is tearing both
+        ranks down and starting again.
 
         Restarting is gated on `running()`: a stopped model is supposed to be
-        stopped, and only a rank 0 that is alive but unhealthy is a collapse.
+        stopped, and only a model that is alive but unhealthy is a collapse.
         """
         while not self._stopping.wait(interval):
             if self.idle.should_evict():
@@ -356,7 +384,7 @@ class Supervisor:
         )
 
     def _repair_if_collapsed(self) -> None:
-        """Restart a live-but-unusable sharded pair. Never raises.
+        """Restart a live-but-unusable model, in ANY mode. Never raises.
 
         Two failure shapes, and only the second is visible to `/health`:
 
@@ -381,8 +409,18 @@ class Supervisor:
         during the probe is seen by the re-read and spared; one that starts
         afterwards blocks on `begin()` until the kill finishes, then replays
         through `start()` on the existing `handle_connection` contract.
+
+        **The old `self._mode != "shard"` gate is gone.** It was introduced with
+        the first repair for the sharded failure only, and it protected nothing:
+        a wedged single-Mac model is exactly as unservable as a wedged pair, and
+        the safety it might have stood in for is already in this body — `running()`
+        keeps a deliberately-stopped model stopped, `in_flight` (twice) keeps a
+        busy one alive, and `_pair_usable` probes the model itself, so a healthy
+        single-Mac pair is spared by the same `expect_idle` probe that spares a
+        healthy sharded one. Excluding single mode meant a single-Mac model that
+        froze mid-generation stayed wedged until something else restarted it.
         """
-        if not self.running() or self._mode != "shard":
+        if not self.running():
             return
         with self.idle.lock:
             if self.idle.in_flight:
@@ -576,6 +614,10 @@ def _await_health(port: int, timeout: float, stop: threading.Event) -> bool:
     return False
 
 
+#: Methods that carry a body and therefore must say how long it is. Anything
+#: else (GET, HEAD, DELETE without a payload) is read with no body at all.
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
 #: Hop-by-hop headers that must not be forwarded either way.
 HOP_HEADERS = frozenset(
     {
@@ -622,6 +664,20 @@ def forward(
         connection.close()
 
 
+class RequestError(Exception):
+    """A request this proxy refuses before it reaches the model.
+
+    Carries the status to answer with, so `handle_connection` can say WHY in a
+    well-formed JSON body instead of dropping the socket — an operator staring at
+    a closed connection cannot tell an oversized body from a downed server.
+    """
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     """Serve one client connection.
 
@@ -634,9 +690,30 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     forwarded to the model; a non-POST answers 405. The control verb itself lives
     in `control.py`, which keeps this file's seam at proxy-vs-control rather than
     growing it with a second concern.
+
+    `/health` is answered WITHOUT starting the model. This port is unauthenticated
+    (`auth: none` in the client's provider block) and is polled by every liveness
+    check, so a health read that loaded 15.7 GiB turned a monitor into a trigger:
+    `mlxshard ps`, `doctor`, `api.healthy` and the repair probe each cold-started
+    the model. The contract clients already rely on is:
+    * child running — the upstream's own answer is passed through (200 healthy,
+      its 503 otherwise), so a sharded pair with a dead rank 1 still reads 503;
+    * nothing loaded — 503 with `{"error": {"message": ...}}` naming the state and
+      the fix. A connection REFUSED means the supervisor is down; a 503 means it
+      is up and holding no model, which is the idle state, not a fault.
+    Health is also deliberately NOT wrapped in `idle.begin()/end()`: a poll is not
+    use, and counting one would let a 5 s monitor keep the model resident forever.
     """
     try:
         request = _read_request(conn)
+    except RequestError as exc:
+        _write_response(
+            conn,
+            exc.status,
+            [("Content-Type", "application/json")],
+            json.dumps({"error": {"message": exc.message}}).encode("utf-8"),
+        )
+        return
     except OSError:
         return
     if request is None:
@@ -654,6 +731,10 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
             [("Content-Type", "application/json")],
             json.dumps(payload).encode("utf-8"),
         )
+        return
+
+    if _is_metadata_request(path):
+        _answer_metadata(conn, supervisor, method, path, headers, body)
         return
 
     supervisor.idle.begin()
@@ -676,8 +757,76 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     _write_response(conn, status, response_headers, payload)
 
 
+#: Read-only metadata paths that must not load the model to answer.
+#:
+#: `/health` is polled by every liveness check, and `/v1/models` is asked by
+#: `cli._served_model_name`, which `ps` reaches whenever ANY process is alive —
+#: including the live-but-unhealthy state `ps` exists to diagnose. Exempting only
+#: `/health` left that path cold-starting a 15.7 GiB load and then reporting
+#: "unknown" after its 5 s timeout, which is the same bug the health exemption
+#: fixed, one URL over. The finding named both paths.
+_RESIDENT_METADATA_PATHS = ("/health", "/v1/models")
+
+
+def _is_metadata_request(path: str) -> bool:
+    """Whether this request addresses a path that must not load the model.
+
+    Same shape as `control.is_control_request`: the query string is not part of
+    the path, and a trailing slash still names the same resource.
+    """
+    return path.split("?", 1)[0].rstrip("/") in _RESIDENT_METADATA_PATHS
+
+
+def _answer_metadata(
+    conn: socket.socket,
+    supervisor: Supervisor,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes,
+) -> None:
+    """Answer a read-only metadata path without ever starting the model.
+
+    When a child is running its own answer is forwarded, because that is the only
+    honest readiness signal: a sharded pair whose rank 1 died still has a live
+    rank 0, and the upstream reports that as 503 — and `ps` needs the real model
+    list, not an empty one. When nothing is loaded this answers 503 itself —
+    never `start()`.
+
+    The idle answer is a 503 rather than an empty 200 list because "no model is
+    loaded" is the same fact for both paths, and a client that reads an empty
+    model list cannot tell it from a broken server.
+    """
+    if supervisor.running():
+        try:
+            status, response_headers, payload = forward(
+                method, path, headers, body, supervisor.upstream
+            )
+        except Exception as exc:  # noqa: BLE001 - a proxy must answer, not crash
+            status, response_headers = 503, [("Content-Type", "application/json")]
+            payload = json.dumps({"error": {"message": f"model unavailable: {exc}"}}).encode()
+        _write_response(conn, status, response_headers, payload)
+        return
+    payload = json.dumps(
+        {
+            "error": {
+                "message": "supervisor is up but no model is loaded; send a "
+                "completion request to load it, or run: mlxshard use <name>"
+            }
+        }
+    ).encode("utf-8")
+    _write_response(conn, 503, [("Content-Type", "application/json")], payload)
+
+
 def _read_request(conn: socket.socket):
-    """Parse one HTTP/1.x request. Returns (method, path, headers, body) or None."""
+    """Parse one HTTP/1.x request. Returns (method, path, headers, body) or None.
+
+    Refuses an oversized or unparseable body with `RequestError` (413/400) BEFORE
+    reading it, because this listener is unauthenticated: a `Content-Length` of
+    2^63 with no bound made the supervisor read — and `body += chunk` re-copy —
+    until the machine ran out of memory. `MAX_BODY_BYTES` is the bound and its
+    derivation lives beside it.
+    """
     conn.settimeout(30)
     data = b""
     while b"\r\n\r\n" not in data:
@@ -698,19 +847,38 @@ def _read_request(conn: socket.socket):
             key, _, value = line.partition(":")
             headers[key.strip()] = value.strip()
 
-    try:
-        length = int(headers.get("Content-Length") or 0)
-    except ValueError:
-        # A malformed length is a client bug, not a proxy bug: returning the
-        # partially read request would forward a truncated body as complete.
-        return None
-    body = rest
+    raw_length = headers.get("Content-Length")
+    if raw_length is None:
+        if method.upper() in _BODY_METHODS:
+            # No length and no chunked support: reading nothing would forward a
+            # truncated body to the model as if it were complete, and reading
+            # "until EOF" is precisely the unbounded read this bound forbids.
+            raise RequestError(400, f"{method} requires a Content-Length header")
+        length = 0
+    else:
+        try:
+            length = int(raw_length)
+        except ValueError:
+            # A malformed length is a client bug, not a proxy bug: returning the
+            # partially read request would forward a truncated body as complete.
+            raise RequestError(400, f"malformed Content-Length: {raw_length!r}") from None
+        if length < 0:
+            raise RequestError(400, f"malformed Content-Length: {raw_length!r}")
+    if length > MAX_BODY_BYTES:
+        raise RequestError(
+            413,
+            f"request body is {length} bytes, over the {MAX_BODY_BYTES}-byte limit",
+        )
+    # A bytearray, extended in place: `body += chunk` reallocated and copied the
+    # whole prefix per chunk, so a large legitimate prompt (and any body up to the
+    # bound) cost O(n^2) bytes of copying at the exact moment the machine is busy.
+    body = bytearray(rest[:length])
     while len(body) < length:
-        chunk = conn.recv(CHUNK)
+        chunk = conn.recv(min(CHUNK, length - len(body)))
         if not chunk:
             break
-        body += chunk
-    return method, path, headers, body[:length]
+        body.extend(chunk)
+    return method, path, headers, bytes(body)
 
 
 def _write_response(
@@ -723,6 +891,7 @@ def _write_response(
         403: "Forbidden",
         404: "Not Found",
         405: "Method Not Allowed",
+        413: "Payload Too Large",
         500: "Internal Server Error",
         503: "Service Unavailable",
     }.get(status, "OK")

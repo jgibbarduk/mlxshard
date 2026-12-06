@@ -53,16 +53,17 @@ def is_packed(model_path: str | os.PathLike) -> bool:
 
 
 def weights_bytes(model_path: str | os.PathLike) -> int:
-    """Bytes of packed weights, or 0 when there are none."""
-    root = Path(model_path)
-    total = 0
-    try:
-        for entry in root.iterdir():
-            if entry.suffix == ".npz" or entry.name in EXTRA_WEIGHT_GLOBS:
-                total += entry.stat().st_size
-    except OSError:
-        return 0
-    return total
+    """Bytes of packed weights, or 0 when there are none.
+
+    A flat scan (the members sit directly in the checkpoint), through the same
+    per-entry error policy as `pair.sum_weight_bytes`: one unreadable member
+    must not zero a 12.7 GB total and send the model to a single-Mac plan.
+    """
+    from .pair import sum_weight_bytes
+
+    return sum_weight_bytes(
+        model_path, suffixes=(".npz",), names=EXTRA_WEIGHT_GLOBS, recursive=False
+    )
 
 
 def python_available() -> bool:

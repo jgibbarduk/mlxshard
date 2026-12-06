@@ -12,6 +12,7 @@ import json
 import os
 import plistlib
 import stat
+import subprocess
 import threading
 from pathlib import Path
 
@@ -591,6 +592,37 @@ class TestLaunchctlAbsence:
         result = launchd._launchctl("print", "x")
         assert result.returncode != 0
         assert "not found" in result.stderr
+
+
+class TestLaunchctlTimeout:
+    """A wedged launchd must not hang `doctor`, `autostart` or `agent install`.
+
+    launchctl talks to launchd over a synchronous RPC; when that daemon wedges,
+    `subprocess.run` with no `timeout=` never returns. The helper that every
+    call sites shares therefore carries the bound, so a caller cannot forget it.
+    """
+
+    def test_a_hung_launchctl_is_a_returncode_naming_the_timeout(self, monkeypatch):
+        def hung(*a, **k):
+            raise subprocess.TimeoutExpired(cmd=["launchctl", "print"], timeout=1.0)
+
+        monkeypatch.setattr(launchd.subprocess, "run", hung)
+        result = launchd._launchctl("print", "gui/1/x")
+        assert result.returncode != 0
+        assert f"{launchd.LAUNCHCTL_TIMEOUT:g}s" in result.stderr
+        assert "timed out" in result.stderr
+
+    def test_the_timeout_is_actually_passed_to_subprocess(self, monkeypatch):
+        """Not just the handler: a refactor that drops `timeout=` must fail here."""
+        seen: dict[str, object] = {}
+
+        def record(*a, **k):
+            seen.update(k)
+            return subprocess.CompletedProcess(a, 0, "", "")
+
+        monkeypatch.setattr(launchd.subprocess, "run", record)
+        launchd._launchctl("bootout", "gui/1/x")
+        assert seen["timeout"] == launchd.LAUNCHCTL_TIMEOUT
 
 
 class TestOneSupervisorLog:

@@ -75,6 +75,19 @@ class TestWeightBytesCountPackedMembers:
         (model / "manifest.json").write_text('{"format": "inkling2-packed-v1"}')
         assert packed.weights_bytes(model) == 0
 
+    def test_one_unreadable_member_does_not_zero_the_total(self, tmp_path):
+        """A10, packed half: same rule, same helper as `pair.weights_bytes`.
+
+        A dangling `steering.safetensors` used to zero the whole checkpoint, so a
+        12.7 GB model read as 0 bytes and the memory gate planned it as tiny.
+        """
+        model = write_packed(tmp_path / "m", npz_bytes=5000, steering_bytes=500)
+        (model / "steering.safetensors").unlink()
+        (model / "steering.safetensors").symlink_to(tmp_path / "nowhere")
+
+        assert packed.weights_bytes(model) == 5000
+        assert pair.weights_bytes(str(model)) == 5000
+
 
 class TestTheDrafterIsFoundBesideTheModel:
     def test_a_sibling_drafter_is_picked_up(self, tmp_path):

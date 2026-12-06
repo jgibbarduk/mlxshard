@@ -11,11 +11,39 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from .proc import parse_result, with_sentinel
 from .kinds import GATES_BY_KIND
+
+
+def _int_env(name: str, default: int) -> int:
+    """An integer from `name`, or `default` when it is unset or unusable.
+
+    A mistyped preference must not make every command unusable: `config` is
+    imported by everything, including the peer-side and agent paths, so raising
+    here turned `MLX_API_PORT=notanumber` into a `ValueError` traceback from
+    whichever module imported first. The warning names the variable and the bad
+    value, because the traceback used to name only `config.py`.
+
+    Written to `sys.stderr` directly rather than through `shell.log`: `shell`
+    imports this module, so importing it here at module level would be a cycle.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(
+            f"mlxshard: ignoring {name}={raw!r} (not an integer); using {default}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return default
+
 
 HOME = Path.home()
 CLUSTER = Path(os.environ.get("MLX_CLUSTER") or HOME / "mlx-cluster")
@@ -139,7 +167,7 @@ def peer_config() -> str:
 #: start die with `Address already in use`, surfacing as cli.py's 420 s "pair did
 #: not generate" — the three ports must stay distinct:
 #: 8420 clients/api, 8421 model upstream, 8422 agent.
-AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8422"))
+AGENT_PORT = _int_env("MLX_AGENT_PORT", 8422)
 
 #: Bearer token the agent's clients present. The agent refuses to start without
 #: it; it is the one convention for local service auth.
@@ -226,7 +254,7 @@ def set_peer(peer: str) -> None:
 _UNREADABLE = object()
 
 
-API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
+API_PORT = _int_env("MLX_API_PORT", 8420)
 
 #: Address an UNSERVED, direct server binds. Loopback by default: the API has no
 #: authentication (`auth: none` in omp's provider), so binding 0.0.0.0 publishes
@@ -244,7 +272,7 @@ API_PORT = int(os.environ.get("MLX_API_PORT", "8420"))
 #: variable for the old LAN setup therefore cannot publish the unauthenticated
 #: model behind the supervisor.
 API_HOST = os.environ.get("MLX_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
-RING_PORT = int(os.environ.get("MLX_RING_PORT", "5555"))
+RING_PORT = _int_env("MLX_RING_PORT", 5555)
 
 #: The only model id `mlx_lm.server` maps to `--model`. Any other value is
 #: treated as a literal path and triggers a reload that first destroys the
@@ -309,7 +337,7 @@ LAMQ_PY = Path(os.environ.get("MLX_LAMQ_PY", str(REPO_ROOT / ".venv-lamq" / "bin
 #: Context window a packed model is served with. `lamq serve` defaults to the
 #: same number, but it is passed explicitly so omp's fallback (used when a model's
 #: config.json declares no window) agrees with what the server actually enforces.
-LAMQ_CONTEXT = int(os.environ.get("MLX_LAMQ_CONTEXT", "32768"))
+LAMQ_CONTEXT = _int_env("MLX_LAMQ_CONTEXT", 32768)
 
 #: `manifest.json` format prefix identifying a packed runtime model. Presence of
 #: the file, not the model name, is what selects the runtime.

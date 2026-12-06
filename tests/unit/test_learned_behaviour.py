@@ -966,7 +966,7 @@ class TestSwapPressure:
         logged: list[str] = []
         monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.93)
         monkeypatch.setattr(pair, "log", lambda message: logged.append(message))
-        monkeypatch.setattr(pair, "stop", lambda *a, **k: None)
+        monkeypatch.setattr(pair, "stop", lambda *a, **k: pair.KillResult(True))
         monkeypatch.setattr(pair, "_port_free", lambda *a, **k: True)
         monkeypatch.setattr(pair, "fits_one_mac", lambda path: True)
 
