@@ -265,8 +265,8 @@ enforces `--context` rather than an MLX KV cache.
 `cli.cmd_show:669` calls `servable_context(entry)` with no mode while `_ps_row`
 passes `served_mode or "shard"` (`cli.py:530`). The two commands then print
 different CONTEXT numbers for the same model — which is the exact complaint
-`servable_context`'s docstring records ("`mlxshard ps` printed the config's
-trained window while `mlxshard use` told omp the servable one").
+`servable_context`'s docstring records ("`shardly ps` printed the config's
+trained window while `shardly use` told omp the servable one").
 
 **Measured here**, with swap pressure removed so the term is visible
 (`advertised_window` neutralised so omp's recorded value does not short-circuit
@@ -372,7 +372,7 @@ returned, and that the `memory` and `context` gates agree. Fails at HEAD with
 ## Verification
 
 `uvx ruff check` + `format --check`, then the full unit suite (919 at base).
-Plus a live read: `mlxshard list` and `mlxshard ps` on this machine must print
+Plus a live read: `shardly list` and `shardly ps` on this machine must print
 CONTEXT values consistent with each other and with `show`, and the values must be
 unchanged for the models whose plan is `single` with 8-bit KV (no regression on
 the eight entries measured above).

@@ -19,7 +19,7 @@ if not _port_free(cluster.ring_port):
 ```
 
 `Cluster` has `ring_port: int = RING_PORT`, and `RING_PORT` is
-`int(os.environ.get("MLX_RING_PORT", "5555"))` at import. A test that writes
+`int(os.environ.get("SHARDLY_RING_PORT", "5555"))` at import. A test that writes
 `Cluster(hostfile=tmp_path / "hosts.json")` therefore carries the REAL port, and
 `_port_free` asks `lsof` about the machine's actual 5555.
 

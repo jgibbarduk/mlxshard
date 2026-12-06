@@ -14,7 +14,7 @@ import sys
 
 import pytest
 
-from mlxshard.proc import RESULT_PREFIX, parse_result, with_sentinel
+from shardly.proc import RESULT_PREFIX, parse_result, with_sentinel
 
 
 class TestParseResultGatesOnTheReturnCode:

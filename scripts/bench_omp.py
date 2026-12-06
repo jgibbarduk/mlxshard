@@ -8,7 +8,7 @@ TTFT from the caller's side.
 
 omp reports per-run TTFT, duration and tok/s with p50/p95, and `--json` makes
 that machine-readable. Recording those numbers in the same `benchmarks.db`
-`task bench:matrix` writes keeps one history: `mlxshard history` then compares
+`task bench:matrix` writes keeps one history: `shardly history` then compares
 a client-measured run against a raw-probe run without knowing which wrote it.
 
 The profile decides which omp statistic maps to `decode_tps`. omp's
@@ -27,16 +27,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from mlxshard import bench_history, models  # noqa: E402
-from mlxshard.cli import _served_model_name, servable_context  # noqa: E402
-from mlxshard.config import BENCH_HISTORY, model_dir  # noqa: E402
+from shardly import bench_history, models  # noqa: E402
+from shardly.cli import _served_model_name, servable_context  # noqa: E402
+from shardly.config import BENCH_HISTORY, model_dir  # noqa: E402
 
 
 #: Where the model actually runs, for the history's `mode` column. Asked of the
 #: fit answer rather than a flag, so a row cannot claim "shard" for a model that
 #: was served alone on this Mac.
 def _serving_mode(name: str) -> str:
-    from mlxshard.pair import fits_one_mac
+    from shardly.pair import fits_one_mac
 
     return "single" if fits_one_mac(str(model_dir(name))) else "shard"
 
@@ -49,7 +49,7 @@ def _context(name: str, mode: str) -> int:
     the benchmark actually respected. Same function that fills omp's
     `contextWindow`, so the two cannot drift apart again.
     """
-    from mlxshard.registry import with_disk
+    from shardly.registry import with_disk
 
     entry = with_disk().get(name)
     return servable_context(entry, mode=mode) if entry else 0
@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
 
     name = args.model or _served_model_name()
     if not name:
-        print("no model is serving — start one with: mlxshard use MODEL", file=sys.stderr)
+        print("no model is serving — start one with: shardly use MODEL", file=sys.stderr)
         return 2
 
     cmd = [

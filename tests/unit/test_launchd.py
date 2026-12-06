@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import config, launchd, store
+from shardly import config, launchd, store
 
 
 def _run_with_timeout(work, seconds: float) -> None:
@@ -42,7 +42,7 @@ def _run_with_timeout(work, seconds: float) -> None:
 
 #: The supervisor plist exactly as the pre-`Service` renderer emitted it, with
 #: the machine-specific log path templated out. Captured from `git show
-#: HEAD:src/mlxshard/launchd.py` before the generalisation, then verified by
+#: HEAD:src/shardly/launchd.py` before the generalisation, then verified by
 #: rendering both and diffing — not hand-written from memory.
 _GOLDEN_SUPERVISOR = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -63,7 +63,7 @@ _GOLDEN_SUPERVISOR = """<?xml version="1.0" encoding="UTF-8"?>
 \t<array>
 \t\t<string>{python}</string>
 \t\t<string>-m</string>
-\t\t<string>mlxshard.supervisor</string>
+\t\t<string>shardly.supervisor</string>
 \t\t<string>--idle</string>
 \t\t<string>300</string>
 \t</array>
@@ -101,7 +101,7 @@ def no_launchctl(monkeypatch):
 
 class TestSupervisorBytesUnchanged:
     def test_rendered_supervisor_is_byte_identical(self):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         rendered = launchd.render(launchd.supervisor(Path("/repo"), Path("/python"), 300)).decode()
         expected = _GOLDEN_SUPERVISOR.format(
@@ -119,7 +119,7 @@ class TestSupervisorBytesUnchanged:
         must be allowed to finish: the plist value is STRICTLY greater than the
         worst-case stop, not equal to it.
         """
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         payload = plistlib.loads(launchd.render(launchd.supervisor(Path("/r"), Path("/p"))))
         assert payload["ExitTimeOut"] > sup.STOP_BUDGET
@@ -147,7 +147,7 @@ class TestAgentPlist:
 
     def test_program_is_the_agent_module(self):
         payload = plistlib.loads(launchd.render(launchd.agent(Path("/r"), Path("/p"))))
-        assert payload["ProgramArguments"] == ["/p", "-m", "mlxshard.agent"]
+        assert payload["ProgramArguments"] == ["/p", "-m", "shardly.agent"]
 
     def test_environment_carries_only_pythonpath_never_mlx_peer(self):
         """Env wins over config.json in `peer_config()`, so an embedded peer would
@@ -312,15 +312,13 @@ class TestStaleSweep:
 
     def _plist(self, directory, label, program):
         plist = directory / f"{label}.plist"
-        plist.write_bytes(
-            plistlib.dumps({"Label": label, "ProgramArguments": list(program)})
-        )
+        plist.write_bytes(plistlib.dumps({"Label": label, "ProgramArguments": list(program)}))
         return plist
 
     def test_sweeps_an_old_supervisor_label(self, tmp_path, monkeypatch, no_launchctl):
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
         old = self._plist(
-            tmp_path, "dev.shardly.supervisor.old", ["/py", "-m", "mlxshard.supervisor"]
+            tmp_path, "dev.shardly.supervisor.old", ["/py", "-m", "shardly.supervisor"]
         )
         assert launchd.sweep_stale(old) is True
         assert not old.exists()
@@ -329,7 +327,7 @@ class TestStaleSweep:
 
     def test_sweeps_an_old_agent_label(self, tmp_path, monkeypatch, no_launchctl):
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
-        old = self._plist(tmp_path, "com.example.agent", ["/py", "-m", "mlxshard.agent"])
+        old = self._plist(tmp_path, "com.example.agent", ["/py", "-m", "shardly.agent"])
         assert launchd.sweep_stale(old) is True
         assert not old.exists()
 
@@ -352,9 +350,7 @@ class TestStaleSweep:
     def test_never_sweeps_a_current_label(self, tmp_path, monkeypatch, no_launchctl):
         """A running supervisor must not boot itself out mid-install."""
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
-        live = self._plist(
-            tmp_path, launchd.SUPERVISOR_LABEL, ["/py", "-m", "mlxshard.supervisor"]
-        )
+        live = self._plist(tmp_path, launchd.SUPERVISOR_LABEL, ["/py", "-m", "shardly.supervisor"])
         assert launchd.sweep_stale(live) is False
         assert live.exists()
         assert no_launchctl == []
@@ -362,9 +358,9 @@ class TestStaleSweep:
     def test_stale_plists_finds_only_retired_ones(self, tmp_path, monkeypatch):
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
         monkeypatch.setattr(config, "AGENT_LABEL", "dev.shardly.agent")
-        self._plist(tmp_path, launchd.SUPERVISOR_LABEL, ["/py", "-m", "mlxshard.supervisor"])
-        self._plist(tmp_path, "dev.shardly.agent", ["/py", "-m", "mlxshard.agent"])
-        old = self._plist(tmp_path, "com.example.retired", ["/py", "-m", "mlxshard.agent"])
+        self._plist(tmp_path, launchd.SUPERVISOR_LABEL, ["/py", "-m", "shardly.supervisor"])
+        self._plist(tmp_path, "dev.shardly.agent", ["/py", "-m", "shardly.agent"])
+        old = self._plist(tmp_path, "com.example.retired", ["/py", "-m", "shardly.agent"])
         self._plist(tmp_path, "com.example.other", ["/usr/bin/thing"])
         assert launchd.stale_plists() == [old]
 
@@ -407,8 +403,10 @@ class TestInstallAgent:
         legacy = tmp_path / "com.example.retired-agent.plist"
         legacy.write_bytes(
             plistlib.dumps(
-                {"Label": "com.example.retired-agent",
-                 "ProgramArguments": ["/py", "-m", "mlxshard.agent"]}
+                {
+                    "Label": "com.example.retired-agent",
+                    "ProgramArguments": ["/py", "-m", "shardly.agent"],
+                }
             )
         )
         monkeypatch.setattr(launchd, "_launch_agents", lambda: tmp_path)
@@ -619,7 +617,7 @@ class TestTokenState:
         assert launchd.token_state(path)[0] == "invalid"
 
     def test_the_daemon_refuses_an_invalid_token(self, tmp_path):
-        from mlxshard import agent
+        from shardly import agent
 
         path = tmp_path / "agent.token"
         path.write_bytes(b"sec\nret")
@@ -684,14 +682,14 @@ class TestOneSupervisorLog:
     """One file for the supervisor's stdout, however it was started.
 
     The launchd service wrote `~/Library/Logs/mlx-supervisor.log` while a manual
-    `mlxshard supervisor` run was pointed at `~/mlx-cluster/logs/` by hand. Both
+    `shardly supervisor` run was pointed at `~/mlx-cluster/logs/` by hand. Both
     are defensible alone, which is why they survived: the drift only bites an
     operator who goes looking for the process that started rank0/rank1 — in the
     directory those two write to.
     """
 
     def test_launchd_and_config_name_the_same_file(self):
-        from mlxshard import config, launchd
+        from shardly import config, launchd
 
         assert launchd.LOG == config.SUPERVISOR_LOG
 
@@ -699,13 +697,13 @@ class TestOneSupervisorLog:
         """Not `~/Library/Logs`: rank0/rank1/supervised are all under LOGS."""
         from pathlib import Path as _Path
 
-        from mlxshard import config
+        from shardly import config
 
         assert config.SUPERVISOR_LOG.parent == _Path(config.LOGS)
         assert config.SUPERVISOR_LOG.name == "supervisor.log"
 
     def test_the_plist_points_at_it(self):
-        from mlxshard import config, launchd
+        from shardly import config, launchd
 
         service = launchd.supervisor("/repo", "/python")
         assert service.log == config.SUPERVISOR_LOG

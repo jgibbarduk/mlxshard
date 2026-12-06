@@ -344,5 +344,5 @@ still passes.
 
 `uvx ruff check` + `format --check`, the full unit suite (951 at base), then the
 measurement table re-run for C4 (40000 → 32000), C8 (`_serving_mode` single vs
-shard), and C16 (the three rejected values), plus a live `mlxshard list` to
+shard), and C16 (the three rejected values), plus a live `shardly list` to
 confirm no advertised window exceeds its model's ceiling.

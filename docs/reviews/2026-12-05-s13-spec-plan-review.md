@@ -1,7 +1,7 @@
 # S13 plan review: `docs/plans/2026-12-05-s13-supervisor-plan.md` — 2026-12-05
 
 Reviewer: S13Arch (architect-reviewer). Read-only; the plan was not edited.
-Checked at HEAD `29b9a85` by reading `src/mlxshard/supervisor.py` in full,
+Checked at HEAD `29b9a85` by reading `src/shardly/supervisor.py` in full,
 plus `pair.py`, `shell.py`, `api.py`, `control.py`, `config.py`, `launchd.py`
 and the two test files the plan cites. Owner decisions 1–4 are respected, not
 re-argued; this review only checks facts and design shape.
@@ -167,7 +167,7 @@ Two further points the plan should state, both consistent with what it already
 says:
 
 - **Signal the process group, not just the pid.** `SERVER_PATTERN` matches
-  `mlxshard.server_shim`, i.e. a shim that may itself hold the real server as a
+  `shardly.server_shim`, i.e. a shim that may itself hold the real server as a
   child; killing the shim pid can orphan the child that actually holds the
   weights and the ring socket. `os.killpg(os.getpgid(pid), ...)` — the same
   primitive A2b introduces — reaches the shim's children. It is the same

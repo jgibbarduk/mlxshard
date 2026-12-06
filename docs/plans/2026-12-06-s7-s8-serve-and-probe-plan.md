@@ -39,8 +39,8 @@ drop-in**, and review proved both gaps from source:
   the verified one, `pick` refuses. A regression, not an improvement.
 - **A stale default is silently swallowed.** `pick`'s `if default and default in
   models` (kinds.py:201) falls through when the default names a model that is not
-  in the registry, so the user gets *"no verified model — run: mlxshard pull …
-  && mlxshard test …"* — which is a lie. The models are verified; the truth is
+  in the registry, so the user gets *"no verified model — run: shardly pull …
+  && shardly test …"* — which is a lie. The models are verified; the truth is
   that the recorded default names a model that no longer exists. That is the
   exact sentence the supervisor's source-2 comment warns against
   (supervisor.py:430-434).
@@ -67,9 +67,9 @@ and removing it loses two messages:
 
 - `pick`'s default branch returns `models[default]` without re-checking the
   entry's kind, so a hand-edited `defaults.json` naming an image model would be
-  served as an LLM. The gate turns that into `"…is a image model: mlxshard image
+  served as an LLM. The gate turns that into `"…is a image model: shardly image
   …"`.
-- The named-wrong-kind case: `mlxshard serve SomeImageModel` currently finds the
+- The named-wrong-kind case: `shardly serve SomeImageModel` currently finds the
   entry and prints the run hint; through `pick` it becomes `None` and prints the
   misleading "no verified model".
 
@@ -86,7 +86,7 @@ entry = models.get(name) if name else kinds.pick(
 registry, print the supervisor's sentence instead of "no verified model":
 
 ```
-the recorded default 'X' is not in the registry — run: mlxshard use <name>
+the recorded default 'X' is not in the registry — run: shardly use <name>
 ```
 
 Mirroring supervisor.py:439-445, so the two commands speak the same language
@@ -109,7 +109,7 @@ out = subprocess.run(["ps", "-o", "args=", "-p", pids[0]], ...).stdout
 return out.split()
 ```
 
-`SERVER_PATTERN` is `mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq serve`.
+`SERVER_PATTERN` is `mlx_lm.server|shardly.server_shim|runtime_mlx serve|bin/lamq serve`.
 Two things match it that are not the serving process:
 
 1. **The ssh child holding rank 1 open.** Its command line carries the remote
@@ -152,7 +152,7 @@ the correction that makes the union safe, and it was measured:
 
 | pid | argv (first 60 chars) | `SERVER_PATTERN` | port |
 |---|---|---|---|
-| 35320 | `… -m mlxshard.supervisor --idle 300` | **False** | 8420 |
+| 35320 | `… -m shardly.supervisor --idle 300` | **False** | 8420 |
 | 41902 | `… -m mlx_lm.server --model … --port 8421` | **True** | 8421 |
 
 The supervisor binds `api_port` **in its own process** (supervisor.py:778-779)
@@ -160,9 +160,9 @@ and its `comm` contains `python`, so a `comm` filter lets it win — and its arg
 has no `--prefill-step-size`, which silently drops `_effective_prefill_step` to
 the configured value: precisely the stale-config failure C11 exists to prevent.
 
-`SERVER_PATTERN` is `mlx_lm.server|mlxshard.server_shim|runtime_mlx serve|bin/lamq serve`.
+`SERVER_PATTERN` is `mlx_lm.server|shardly.server_shim|runtime_mlx serve|bin/lamq serve`.
 The supervisor's argv matches none of the four; every real launch path matches
-one (`-m mlx_lm.server`, `-m mlxshard.server_shim`, `runtime_mlx serve`,
+one (`-m mlx_lm.server`, `-m shardly.server_shim`, `runtime_mlx serve`,
 `bin/lamq serve`). The "Address already in use" loser matches the pattern but is
 not a listener, so it drops out of the intersection too. Order then does not
 matter, and a `comm` check can stay as a cheap second filter.

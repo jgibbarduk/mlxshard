@@ -283,14 +283,14 @@ def prune_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
     from . import pair
 
     if any(pair.live_ranks(CLUSTER_DEFAULT, shell=shell)):
-        log("refusing to prune while a model is serving: mlxshard stop")
+        log("refusing to prune while a model is serving: shardly stop")
         return 0
 
     done = 0
     for name in names:
         # Validate BEFORE sending anything. `model_dir` raises for `'.'`, `'..'`
         # and an absolute path, and deliberately maps the empty name to the models
-        # root (`sync` lists through it). Measured: `mlxshard sync prune ""`
+        # root (`sync` lists through it). Measured: `shardly sync prune ""`
         # reaches here as `['']` and would send `rm -rf <peer models root>`.
         # A refusal is reported per name and the loop continues, so one bad
         # tombstone cannot abort the whole prune the way an uncaught ValueError
@@ -394,7 +394,7 @@ def mirror_to_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
 _TOKEN_PROGRAM = """\
 import base64
 import sys
-from mlxshard import config, launchd, store
+from shardly import config, launchd, store
 
 new = __NEW__
 p = config.AGENT_TOKEN_FILE
@@ -428,7 +428,7 @@ def _peer_host(shell: Shell) -> str:
 
     An ssh target carries a user that an HTTP client cannot use, and
     `agentclient` refuses a non-literal host with a diagnosis rather than letting
-    the Host allowlist 403 it. An explicit `MLX_AGENT_URL` names the peer when its
+    the Host allowlist 403 it. An explicit `SHARDLY_AGENT_URL` names the peer when its
     ssh name is not a literal address.
     """
     from . import config
@@ -597,7 +597,7 @@ def cmd_sync(
     shell = Shell(CLUSTER_DEFAULT)
     if not CLUSTER_DEFAULT.peer_configured:
         print(
-            "no peer configured — nothing to sync. Set MLX_PEER to a second "
+            "no peer configured — nothing to sync. Set SHARDLY_PEER to a second "
             "Mac's ssh target to mirror or prune weights there."
         )
         return 0
@@ -620,12 +620,12 @@ def cmd_sync(
         if not _ac.installed():
             log(
                 "this Mac has no agent token, so the read path never asked "
-                "the peer; fix: mlxshard agent install"
+                "the peer; fix: shardly agent install"
             )
             return 1
         log(
             f"peer {CLUSTER_DEFAULT.peer} did not answer — its node agent is not "
-            f"installed, or its token differs; fix: mlxshard sync --action token"
+            f"installed, or its token differs; fix: shardly sync --action token"
         )
         return 1
 
@@ -676,7 +676,7 @@ def cmd_sync(
         stale = pending_prunes(shell)
         if stale:
             print("peer already has every model this Mac can share")
-            print(f"but still holds {len(stale)} deleted here — run: mlxshard sync --action prune")
+            print(f"but still holds {len(stale)} deleted here — run: shardly sync --action prune")
             return 0
         print("peer already has every model this Mac can share")
         return 0
@@ -697,7 +697,7 @@ def cmd_sync(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Entry point for `python -m mlxshard.sync`; delegates to the shared App."""
+    """Entry point for `python -m shardly.sync`; delegates to the shared App."""
     from .cli import main as cli_main
 
     return cli_main(["sync"] + list(sys.argv[1:] if argv is None else argv))
@@ -709,15 +709,15 @@ if __name__ == "__main__":
 
 #: The one command an operator runs ON THE PEER to get this Mac's code there.
 #:
-#: Deliberately a `mlxshard` verb rather than a shell script: the peer ends up
-#: with the same tree the launcher has, so a later `mlxshard install` there can
+#: Deliberately a `shardly` verb rather than a shell script: the peer ends up
+#: with the same tree the launcher has, so a later `shardly install` there can
 #: repair it. A `curl | sh` or a copied script would leave the peer with no way
 #: to re-derive its own config, and nothing to re-run when it drifted.
 def cmd_peer(action: str = "bootstrap", *, source: str = "", dry_run: bool = False) -> int:
     """Copy this Mac's checkout from `source` to this one, then build the venv.
 
     Runs on the PEER, not the launcher, and assumes nothing is installed: only
-    `rsync` and `ssh` are needed, both shipped with macOS. `mlxshard` itself is
+    `rsync` and `ssh` are needed, both shipped with macOS. `shardly` itself is
     not required to start, because the copy happens before anything is imported.
 
     This does NOT install a rank-1 service. A rank 1 started by launchd cannot
@@ -734,7 +734,7 @@ def cmd_peer(action: str = "bootstrap", *, source: str = "", dry_run: bool = Fal
     if dry_run:
         print("dry run: nothing copied")
         return 0
-    print("next: mlxshard install")
+    print("next: shardly install")
     return 0
 
 
@@ -750,7 +750,7 @@ def _bootstrap_tree(source: str, *, dry_run: bool) -> Path | None:
 
     from . import config
 
-    dest = Path.home() / "mlxshard"
+    dest = Path.home() / "shardly"
     if dry_run:
         print(f"would rsync {source}:{config.SRC_ROOT.parent}/ -> {dest}/")
         return dest

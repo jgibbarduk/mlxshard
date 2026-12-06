@@ -14,7 +14,7 @@ differences physics forces:
   the resident transformer survives between generations.
 
 Nothing here imports mflux or PIL at module level: the tool env has neither. The
-child interpreter (`~/mlxshard/.venv/bin/python`) has both, so every check that
+child interpreter (`~/shardly/.venv/bin/python`) has both, so every check that
 needs them happens inside the subprocess.
 
 Three failures this module exists to prevent, each measured:

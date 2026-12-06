@@ -11,7 +11,7 @@ therefore decides on context length, and stays configurable because the
 crossover moves with model, quantization and machine.
 """
 
-from mlxshard.config import ModePolicy
+from shardly.config import ModePolicy
 
 
 class TestPolicyDefaults:
@@ -59,41 +59,41 @@ class TestPolicyDefaults:
 class TestPolicyDecides:
     def test_long_context_shards_even_when_the_model_fits(self, monkeypatch):
         """The whole point: fitting no longer implies single."""
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
         assert pair._serving_mode("/m", "", context_tokens=8000) == "shard"
 
     def test_short_context_stays_single_when_the_model_fits(self, monkeypatch):
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
         assert pair._serving_mode("/m", "", context_tokens=500) == "single"
 
     def test_a_model_that_does_not_fit_always_shards(self, monkeypatch):
         """Context cannot rescue a model that is too big for one Mac."""
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: False)
         assert pair._serving_mode("/m", "", context_tokens=10) == "shard"
 
     def test_unknown_context_falls_back_to_the_fit_rule(self, monkeypatch):
         """No context information must not mean 'assume long'."""
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
         assert pair._serving_mode("/m", "", context_tokens=None) == "single"
 
     def test_fit_strategy_ignores_context_entirely(self, monkeypatch):
         """`by = "fit"` restores the previous behaviour exactly."""
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
         policy = ModePolicy(by="fit", min_context_tokens=1000)
         assert pair._serving_mode("/m", "", context_tokens=100_000, policy=policy) == "single"
 
     def test_an_explicit_mode_still_wins(self, monkeypatch):
-        from mlxshard import pair
+        from shardly import pair
 
         policy = ModePolicy(by="context", min_context_tokens=1)
         assert pair._serving_mode("/m", "single", context_tokens=999_999, policy=policy) == "single"
@@ -103,12 +103,12 @@ class TestPolicyDecides:
 class TestStartUsesTheContext:
     def test_start_accepts_a_context_estimate_and_applies_the_policy(self, monkeypatch, tmp_path):
         """`mlx serve --context 8000` must shard even when the model fits."""
-        from mlxshard import pair
-        from mlxshard.config import Cluster
+        from shardly import pair
+        from shardly.config import Cluster
 
         cluster = Cluster(hostfile=tmp_path / "hosts.json", peer_override="peer@example.test")
         seen = []
-        monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
+        monkeypatch.setattr("shardly.models.supports_sharding", lambda p: (True, ""))
         monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)
         monkeypatch.setattr(pair, "_await_listener", lambda port, **kw: True)
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)

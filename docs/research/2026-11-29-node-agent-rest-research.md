@@ -39,7 +39,7 @@ Both Macs are macOS, so launchd is correct (no systemd path needed).
 
 | decision | choice | source |
 |---|---|---|
-| Agent vs daemon | **LaunchAgent** in `~/Library/LaunchAgents` — runs as the user, no root, can read `~/.ssh`, `~/mlx-cluster` | [olivetin](https://docs.olivetin.app/install/macos_service.html), [mole](https://mole.fit/blog/launchagents-launchdaemons-mac) |
+| Agent vs daemon | **LaunchAgent** in `~/Library/LaunchAgents` — runs as the user, no root, can read `~/.ssh`, `~/shardly-cluster` | [olivetin](https://docs.olivetin.app/install/macos_service.html), [mole](https://mole.fit/blog/launchagents-launchdaemons-mac) |
 | Keep it up | `RunAtLoad` + `KeepAlive` | [danielcosenza](https://danielcosenza.com/posts/mac-launchd-agents/) |
 | Crash loop | `ThrottleInterval` — a restarting agent must not hammer | [asiai](https://asiai.dev/zh/commands/daemon/) |
 | Load/unload | `launchctl bootstrap gui/$UID` / `bootout`, not legacy `load` | [macinternals](https://www.macinternals.app/en/glossary/launchd) |
@@ -47,7 +47,7 @@ Both Macs are macOS, so launchd is correct (no systemd path needed).
 
 That last row is not theoretical here: the **installed agent was already broken
 by exactly that mistake** — a retired supervisor plist pointed at
-a personal `~/mlx-cluster/backends/.../venv312/bin/python` running
+a personal `~/shardly-cluster/backends/.../venv312/bin/python` running
 `mlxcluster.supervisor` with `PYTHONPATH=/Volumes/Data/Development/local-ai` —
 the old repo name *and* old module name, both of which no longer exist.
 
@@ -86,7 +86,7 @@ privileged HTTP surface is a security decision nobody asked for. Out of scope.
 
 ## 4. Measured cost today
 
-`mlxshard ls` **2.23s**, `mlxshard ps` **1.52s** — dominated by ssh round-trips.
+`shardly ls` **2.23s**, `shardly ps` **1.52s** — dominated by ssh round-trips.
 `list_rows()` is already purely local (`models.py:765`), so `ls`'s cost is
 almost entirely peer probes it does not obviously need.
 

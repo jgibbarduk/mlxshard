@@ -1,17 +1,17 @@
-# mlxshard: one MLX model on your Mac, or across two
+# shardly: one MLX model on your Mac, or across two
 
-![mlxshard: two Macs linked by a glowing cable](docs/assets/hero.jpg)
+![shardly: two Macs linked by a glowing cable](docs/assets/hero.jpg)
 
-<img src="docs/assets/logo-mark.png" width="72" height="72" align="left" hspace="12" alt="mlxshard logo">
+<img src="docs/assets/logo-mark.png" width="72" height="72" align="left" hspace="12" alt="shardly logo">
 
-**mlxshard** is a local model server with a small command surface, for coding
+**shardly** is a local model server with a small command surface, for coding
 agents.
 
 ![Topology: a coding agent talks HTTP to the supervisor on :8420, which starts
 mlx_lm.server rank 0 on :8421; rank 1 on a peer Mac joins over the Thunderbolt ring
 only when a model is too large for one Mac](docs/assets/topology.svg)
 
-`mlxshard` downloads MLX weights, proves the model can actually serve an agent,
+`shardly` downloads MLX weights, proves the model can actually serve an agent,
 runs it behind an OpenAI-compatible endpoint, and points your editor at it. One
 Mac is a complete install. A second Mac is optional, and only used when a model
 is too large for one machine.
@@ -24,22 +24,22 @@ One command sets up a Mac: it builds the serving venv, installs the node agent,
 installs the boot-time supervisor, and finishes by running `doctor`.
 
 ```sh
-uv tool install -e .          # puts mlxshard on PATH
-mlxshard install              # venv, agent, autostart, then doctor
+uv tool install -e .          # puts shardly on PATH
+shardly install               # venv, agent, autostart, then doctor
 ```
 
-`mlxshard install --dry-run` prints the plan and writes nothing. Each step is
+`shardly install --dry-run` prints the plan and writes nothing. Each step is
 idempotent, so re-running it repairs a partial install rather than duplicating
 one; the venv is skipped when its interpreter already answers.
 
 The venv step is what the long form does by hand, and needs PyPI access:
 
 ```sh
-uv venv --python 3.12 ~/mlxshard/.venv
-uv pip install --python ~/mlxshard/.venv/bin/python -r runtime-requirements.lock
+uv venv --python 3.12 ~/shardly/.venv
+uv pip install --python ~/shardly/.venv/bin/python -r runtime-requirements.lock
 ```
 
-`mlxshard doctor` reports anything missing.
+`shardly doctor` reports anything missing.
 
 ### Setting up the second Mac
 
@@ -49,17 +49,17 @@ shipped with macOS. Run this **on the peer**:
 
 ```sh
 # on the peer, before anything is installed there
-sudo mkdir -p ~/mlxshard   # or just run the next line if ~/mlxshard exists
+sudo mkdir -p ~/shardly    # or just run the next line if ~/shardly exists
 rsync -a --exclude .venv --exclude .git --exclude __pycache__ \
-  you@10.99.0.1:~/mlxshard/ ~/mlxshard/
+  you@10.99.0.1:~/shardly/ ~/shardly/
 
-cd ~/mlxshard && uv tool install -e . && mlxshard install
+cd ~/shardly && uv tool install -e . && shardly install
 ```
 
 Or let the tool do the copy, once it is importable on the peer:
 
 ```sh
-mlxshard peer --source you@10.99.0.1     # run ON the peer
+shardly peer --source you@10.99.0.1      # run ON the peer
 ```
 
 Rank 1 itself is **not** installed as a service, and deliberately so: macOS
@@ -72,9 +72,9 @@ on the peer. See `Shell.remote_detached` for the measurements.
 ## Quickstart
 
 ```sh
-mlxshard pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
-mlxshard test Qwen3-Coder-30B-A3B-Instruct-3bit
-mlxshard use  Qwen3-Coder-30B-A3B-Instruct-3bit
+shardly pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
+shardly test Qwen3-Coder-30B-A3B-Instruct-3bit
+shardly use  Qwen3-Coder-30B-A3B-Instruct-3bit
 ```
 
 `pull` fetches the weights, `test` proves they serve, `use` runs the server and
@@ -96,27 +96,27 @@ both, or neither.
 machine comes up serving on the first request:
 
 ```sh
-mlxshard autostart --action install     # start at login, unload after 5 idle min
-mlxshard autostart --action install --idle 0   # never unload
-mlxshard autostart --action status
-mlxshard autostart --action remove
+shardly autostart --action install      # start at login, unload after 5 idle min
+shardly autostart --action install --idle 0    # never unload
+shardly autostart --action status
+shardly autostart --action remove
 ```
 
 **The node agent** is optional, and only needed for reading a *peer's* state
 over HTTP instead of one ssh round trip per question. Install it on each Mac:
 
 ```sh
-mlxshard agent install      # writes the LaunchAgent, mints a token, loads it
-mlxshard agent status
-mlxshard agent token        # the token file, its mode, and who shares it
+shardly agent install       # writes the LaunchAgent, mints a token, loads it
+shardly agent status
+shardly agent token         # the token file, its mode, and who shares it
 ```
 
-Installing mints `~/mlx-cluster/agent.token` (mode `0600`) — **one token per
+Installing mints `~/shardly-cluster/agent.token` (mode `0600`) — **one token per
 Mac, not yet shared**. Cross-machine reads answer `401` until you mirror it to
 the peer:
 
 ```sh
-mlxshard sync --action token
+shardly sync --action token
 ```
 
 That reads the peer's current token, writes this Mac's through the same atomic
@@ -125,7 +125,7 @@ against the peer's `/health`. From then on **the pair shares one credential**, s
 a compromise of either Mac reaches both control planes. Per-host tokens are
 deferred; if that trade is not acceptable, use ssh reads (no agent) instead.
 
-Logs, one file per process, all in `~/mlx-cluster/logs/`:
+Logs, one file per process, all in `~/shardly-cluster/logs/`:
 
 | file | what |
 |---|---|
@@ -135,12 +135,12 @@ Logs, one file per process, all in `~/mlx-cluster/logs/`:
 
 ## Getting out of trouble
 
-`mlxshard doctor` is the first thing to run. It checks leaked servers, swap,
+`shardly doctor` is the first thing to run. It checks leaked servers, swap,
 ports, the agent, and — the one that matters — **whether the pair can actually
 generate a token**:
 
 ```
-$ mlxshard doctor
+$ shardly doctor
 servers: none leaked
 memory: 72% of swap allocated
 agent: loaded and answering — peer me@10.99.0.2
@@ -153,38 +153,44 @@ is a check and not a footnote. It exits `1` on any problem.
 
 | symptom | fix |
 |---|---|
-| `generation thread died`, or completions hang | rank 1 froze or died; `mlxshard stop && mlxshard serve`. The supervisor does this itself when it owns the port. |
-| `MLX_RING_SOURCE_IPS has 0 addresses` | the peer's address is unknown — its agent is not installed or its token differs: `mlxshard sync --action token` |
+| `generation thread died`, or completions hang | rank 1 froze or died; `shardly stop && shardly serve`. The supervisor does this itself when it owns the port. |
+| `MLX_RING_SOURCE_IPS has 0 addresses` | the peer's address is unknown — its agent is not installed or its token differs: `shardly sync --action token` |
 | `401` from a peer read | same cause; the one token is not mirrored yet |
 | `no Thunderbolt address on the peer` | the link is down, or the peer's `en4` has no address on your subnet |
-| `not answering on its API` | a leaked process holds the port: `mlxshard stop` |
-| requests never return | `mlxshard ps --check` names it; `mlxshard serve` restarts |
+| `not answering on its API` | a leaked process holds the port: `shardly stop` |
+| requests never return | `shardly ps --check` names it; `shardly serve` restarts |
 
 ## Sharding across two Macs
 
-Set `MLX_PEER` to the second machine's ssh target. Anything `ssh` accepts works:
+Set `SHARDLY_PEER` to the second machine's ssh target. Anything `ssh` accepts works:
 `user@host`, or a `~/.ssh/config` alias.
 
+Every setting in this tool is spelled `SHARDLY_*`. The pre-rename `MLX_*`
+spelling is still read as a fallback, so an existing `.envrc`, launchd plist or
+shell rc keeps working; the `SHARDLY_*` name wins when both are set.
+
 ```sh
-MLX_PEER=me@10.0.0.2 mlxshard pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
-MLX_PEER=me@10.0.0.2 mlxshard use  mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
+SHARDLY_PEER=me@10.0.0.2 shardly pull mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
+SHARDLY_PEER=me@10.0.0.2 shardly use  mlx-community/Qwen3-Coder-30B-A3B-Instruct-3bit
 ```
 
 Both machines need the weights at the same absolute path, the serving
-interpreter, and passwordless ssh. `MLX_PEER_ROOT` overrides where the peer
-keeps its copy (default `~/mlx-cluster`).
+interpreter, and passwordless ssh. `SHARDLY_PEER_ROOT` overrides where the peer
+keeps its copy (default `~/shardly-cluster`; the legacy `MLX_PEER_ROOT` is still
+read).
 
 Mode is automatic: a model that fits runs alone, and only a larger one is
 sharded. Sharding loses decode speed, since every token crosses the link, and
-wins on prompt processing. `MLX_MODE_BY` and `MLX_MODE_MIN_CONTEXT` tune the
-crossover. A missing peer is not an error; `list` reports `no-peer` rather than
+wins on prompt processing. `SHARDLY_MODE_BY` and `SHARDLY_MODE_MIN_CONTEXT` tune
+the crossover (legacy spellings `MLX_MODE_BY` / `MLX_MODE_MIN_CONTEXT` still
+work). A missing peer is not an error; `list` reports `no-peer` rather than
 `unsupported` for a model that would shard given a second machine.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `pull <repo>` | Download weights to `~/mlx-cluster/models/<name>`. Text models go to both machines; packed checkpoints, drafters and the one-shot runtimes are local-only. Idempotent; refuses if the disk is short. |
+| `pull <repo>` | Download weights to `~/shardly-cluster/models/<name>`. Text models go to both machines; packed checkpoints, drafters and the one-shot runtimes are local-only. Idempotent; refuses if the disk is short. |
 | `list` / `ls` | Known models, size, whether verified, PLAN (what `use` would do: `single`, `pipeline`, `tensor`, `no-peer`, `unsupported`) and CONTEXT, the window this machine can actually serve. Then one table per non-text kind. |
 | `discover` | MLX models on the Hub this machine could serve. Read-only. |
 | `show <name>` | Kind, runtime, repo, revision, path, context, per-gate results. |
@@ -220,7 +226,7 @@ model proves load and speech.
 
 An advertised context window is usually unreachable: weights take most of the
 Metal working set, and attention memory per prompt step binds before the KV
-cache does. `mlxshard` serves 8-bit KV with small prefill steps, and `list`
+cache does. `shardly` serves 8-bit KV with small prefill steps, and `list`
 reports the window each model really holds on your machine.
 
 Your client's config sets the window you need. An agent sending 30k tokens of
@@ -232,10 +238,10 @@ short; `docs/agent-clients.md` has the measurements and the trim recipe.
 Image, speech and video models run behind the same `pull`/`test`/`use` surface:
 
 ```sh
-mlxshard pull mflux-community/qwen-image-2-1-turbo-mflux-q4
-mlxshard test qwen-image-2.1-turbo-q4
-mlxshard use  qwen-image-2.1-turbo-q4
-mlxshard image "a red ceramic cup" --size 512x512
+shardly pull mflux-community/qwen-image-2-1-turbo-mflux-q4
+shardly test qwen-image-2.1-turbo-q4
+shardly use  qwen-image-2.1-turbo-q4
+shardly image "a red ceramic cup" --size 512x512
 ```
 
 All three run as one-shot subprocesses on one Mac and never use the ring, so
@@ -251,9 +257,9 @@ runtime:
 
 ```sh
 task setup:packed:setup
-mlxshard pull shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB
-mlxshard test Inkling-2-Mini-LookAtMyQuant-12.8GB
-mlxshard use  Inkling-2-Mini-LookAtMyQuant-12.8GB
+shardly pull shinmegamiboson/Inkling-2-Mini-LookAtMyQuant-12.8GB
+shardly test Inkling-2-Mini-LookAtMyQuant-12.8GB
+shardly use  Inkling-2-Mini-LookAtMyQuant-12.8GB
 ```
 
 They run on one Mac only, since there is no `shard()` to split. The checkpoint's

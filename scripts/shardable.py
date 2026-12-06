@@ -18,8 +18,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from mlxshard.config import model_dir  # noqa: E402
-from mlxshard.models import list_rows, supports_sharding  # noqa: E402
+from shardly.config import model_dir  # noqa: E402
+from shardly.models import list_rows, supports_sharding  # noqa: E402
 
 
 def main() -> int:

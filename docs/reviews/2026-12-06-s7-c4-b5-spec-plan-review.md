@@ -19,16 +19,16 @@ that reintroduces a silent bug:
    machine:
 
    ```
-   $ python3 -c 'subprocess.run(["pgrep","-f",r"-m mlxshard\.supervisor|..."])'
+   $ python3 -c 'subprocess.run(["pgrep","-f",r"-m shardly\.supervisor|..."])'
    rc 2  err "pgrep: illegal option -- m"
-   $ pgrep -f -- "-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"
+   $ pgrep -f -- "-m shardly\.supervisor|-m shardly\.cli supervisor"
    rc 0  35320          # the live supervisor
    ```
 
 2. **A3's pattern also misses the third launch spelling**, the console script
-   `mlxshard supervisor`, which the repo's own docs call the manual form
+   `shardly supervisor`, which the repo's own docs call the manual form
    (`config.py:71`, `launchd.py:42`, `tests/unit/test_launchd.py:527`). Measured:
-   `/Users/j/.local/bin/mlxshard supervisor --idle 0` → no match.
+   `/Users/j/.local/bin/shardly supervisor --idle 0` → no match.
 
 3. **B5's predicate is right but incomplete without three guards the plan does not
    state**: the empty-name accessor must stay allowed, `resolve()` can raise
@@ -43,7 +43,7 @@ that reintroduces a silent bug:
 5. **C4's clamp is implementable without `context_budget`** — one call,
    `registry.context_window(path)` — but `packed.context_window()` is **not** "the
    `--context` the server was started with": it takes no path and returns the
-   module constant `LAMQ_CONTEXT` (`config.py:312`, env `MLX_LAMQ_CONTEXT`, default
+   module constant `LAMQ_CONTEXT` (`config.py:312`, env `SHARDLY_LAMQ_CONTEXT`, default
    32768). The plan's parenthetical is wrong and the clamp needs a stated
    behaviour for `context_window()` returning 0.
 
@@ -59,8 +59,8 @@ Everything else in the plan's evidence checks out. Details below.
 
 | claim | verdict |
 |---|---|
-| `pair.py:72` is `"mlxshard.supervisor|mlxshard.cli supervisor"` | **off by one.** The constant is `pair.py:73`; 72 is the comment's second line. The string itself is exactly as quoted. |
-| Its `.` is an unescaped wildcard; `vim src/mlxshard/supervisor.py` matches | **true**, reproduced. |
+| `pair.py:72` is `"shardly.supervisor|shardly.cli supervisor"` | **off by one.** The constant is `pair.py:73`; 72 is the comment's second line. The string itself is exactly as quoted. |
+| Its `.` is an unescaped wildcard; `vim src/shardly/supervisor.py` matches | **true**, reproduced. |
 | `omp.py:40` is `window = context if context else omp_context_window(entry, mode=mode)` | **true**, exact. |
 | `omp_context_window` returns `min(trained, servable)`, servable = `context_budget` | **true** (`omp.py:144-174`, servable at 169, `return min(...)` at 173). |
 | `config.py:403-407` rejects absolute and `..`, not `'.'` | **true**; 403-407 is the `if name:` block inside `model_dir` (394-407). |
@@ -113,18 +113,18 @@ path has a numeric ceiling.
 ### `packed.context_window()` is not per-checkpoint
 
 `packed.py:106-112` returns `LAMQ_CONTEXT`, a module constant read once from
-`MLX_LAMQ_CONTEXT` with default 32768. It is not recorded on the checkpoint and not
-read from the running process's argv. Consequence: `mlxshard use --context 50000`
-run from a shell where `MLX_LAMQ_CONTEXT=65536` against a supervisor launched by
+`SHARDLY_LAMQ_CONTEXT` with default 32768. It is not recorded on the checkpoint and not
+read from the running process's argv. Consequence: `shardly use --context 50000`
+run from a shell where `SHARDLY_LAMQ_CONTEXT=65536` against a supervisor launched by
 launchd (whose env sets only `PYTHONPATH`, `launchd.py:241-253`) clamps to 32768
 while the served process runs 32768 — correct. Inverted (explicit 50000 in a
-32768 shell against a `MLX_LAMQ_CONTEXT=65536` child) it under-advertises by 2x.
+32768 shell against a `SHARDLY_LAMQ_CONTEXT=65536` child) it under-advertises by 2x.
 Under-advertising is the safe direction, and the launchd path pins both ends to the
 default, but the plan must not state it as "the `--context` the server was started
 with". Replace that parenthetical with:
 
 > packed: `context_window(path)`, i.e. `packed.context_window()`, the module
-> constant `MLX_LAMQ_CONTEXT` (default 32768) that the packed server is started
+> constant `SHARDLY_LAMQ_CONTEXT` (default 32768) that the packed server is started
 > with in the same environment. Approximate when the serving env differs from the
 > invoking env; under-advertising is the safe direction.
 
@@ -247,7 +247,7 @@ call `model_dir(name)` in a loop over every registry name:
 `cli.py:266` (dict comprehension over `models`), `cli.py:489` (`_ps_row`),
 `cli.py:618` (`cmd_show`). A `'.'` entry already in someone's `registry.json`
 (half the point of the finding) makes the guard raise `ValueError` out of a
-comprehension: `mlxshard ls` dies instead of listing the other forty models.
+comprehension: `shardly ls` dies instead of listing the other forty models.
 `_registered_name_for` is worse — it catches `except OSError: continue`
 (`cli.py:569-573`), so a `'.'` name aborts the search and `ps` reports
 `(unknown)` for a running model it could have named.
@@ -302,7 +302,7 @@ with `_registered_name_for` widened to `except (OSError, ValueError): continue`.
 So the plan's blanket "route delete/size sites through `entry.path`" must be
 narrowed to the local delete and the three local size readings. Applying it to
 `_delete_on_peer` would send `rm -rf /Volumes/External/foo` to a peer that has
-`~/mlx-cluster/models/foo`, i.e. delete nothing and leave the real copy — a new
+`~/shardly-cluster/models/foo`, i.e. delete nothing and leave the real copy — a new
 instance of the "reported success, freed nothing" bug this module was just fixed
 for (`_delete_here` docstring).
 
@@ -330,7 +330,7 @@ pattern as written cannot be passed to `pgrep` at all.
 
 ### (a) `pgrep` option parsing — the blocking one
 
-`S = "-m mlxshard\.supervisor|-m mlxshard\.cli supervisor"` starts with `-m`.
+`S = "-m shardly\.supervisor|-m shardly\.cli supervisor"` starts with `-m`.
 `pgrep` sees an option:
 
 ```
@@ -349,17 +349,17 @@ the test plan is shaped to miss.**
 
 ### (b) The third spelling
 
-The console script is a real manual path: `[project.scripts] mlxshard =
-"mlxshard.cli:main"` and `cli.py` exposes a `supervisor` command (`cli.py:1749-1767`),
-so `mlxshard supervisor --idle 300` runs the same thing as
-`python -m mlxshard.cli supervisor`. The repo documents exactly that form:
+The console script is a real manual path: `[project.scripts] shardly =
+"shardly.cli:main"` and `cli.py` exposes a `supervisor` command (`cli.py:1749-1767`),
+so `shardly supervisor --idle 300` runs the same thing as
+`python -m shardly.cli supervisor`. The repo documents exactly that form:
 
-- `config.py:71` — "a manual `mlxshard supervisor` run";
-- `launchd.py:42` — "the launchd service and a manual `mlxshard supervisor` run";
+- `config.py:71` — "a manual `shardly supervisor` run";
+- `launchd.py:42` — "the launchd service and a manual `shardly supervisor` run";
 - `tests/unit/test_launchd.py:527` — same sentence.
 
 No *automated* launcher uses it (checked `launchd.supervisor` → `-m
-mlxshard.supervisor`, `agentcli.supervisor_service`, all five `Taskfile*.yml`,
+shardly.supervisor`, `agentcli.supervisor_service`, all five `Taskfile*.yml`,
 `scripts/`, `.github/workflows/ci.yml`), so it is user-driven only — which is
 precisely the case a process probe must handle.
 
@@ -367,14 +367,14 @@ precisely the case a process probe must handle.
 
 ```python
 #: How the idle-eviction supervisor appears in `ps`. Three spellings: launchd
-#: (`-m mlxshard.supervisor`), the module entry by hand (`-m mlxshard.cli
-#: supervisor`), and the console script the docs tell a user to run (`mlxshard
+#: (`-m shardly.supervisor`), the module entry by hand (`-m shardly.cli
+#: supervisor`), and the console script the docs tell a user to run (`shardly
 #: supervisor`). The leading group keeps the pattern from beginning with `-m`,
 #: which pgrep parses as an option and answers with exit 2 and no output.
 SUPERVISOR_PATTERN = (
-    r"(^|[ ])-m[ ]mlxshard[.]supervisor([ ]|$)"
-    r"|(^|[ ])-m[ ]mlxshard[.]cli supervisor([ ]|$)"
-    r"|(^|/)mlxshard supervisor([ ]|$)"
+    r"(^|[ ])-m[ ]shardly[.]supervisor([ ]|$)"
+    r"|(^|[ ])-m[ ]shardly[.]cli supervisor([ ]|$)"
+    r"|(^|/)shardly supervisor([ ]|$)"
 )
 ```
 
@@ -383,14 +383,14 @@ and in `grep -E`:
 
 | argv | matches |
 |---|---|
-| `…/Python -m mlxshard.supervisor --idle 300` | yes |
-| `…/Python -m mlxshard.cli supervisor --idle 0` | yes |
-| `/Users/j/.local/bin/mlxshard supervisor --idle 300` | yes |
-| `mlxshard supervisor --idle 0` | yes |
-| `vim src/mlxshard/supervisor.py` | no |
-| `less /logs/mlxshard.supervisor.log` | no |
-| `grep -r 'mlxshard supervisor' docs` | no |
-| `python -m mlxshard.supervisority` | no |
+| `…/Python -m shardly.supervisor --idle 300` | yes |
+| `…/Python -m shardly.cli supervisor --idle 0` | yes |
+| `/Users/j/.local/bin/shardly supervisor --idle 300` | yes |
+| `shardly supervisor --idle 0` | yes |
+| `vim src/shardly/supervisor.py` | no |
+| `less /logs/shardly.supervisor.log` | no |
+| `grep -r 'shardly supervisor' docs` | no |
+| `python -m shardly.supervisority` | no |
 
 `[.]` rather than `\.` keeps the string portable through both `pgrep` (BRE-ish
 on macOS for some flags, ERE for `-f`) and `re` without a double-escape question;
@@ -399,7 +399,7 @@ POSIX ERE has no `\s`. Do not use `(?:…)`: `grep -E` rejects it outright
 (`repetition-operator operand invalid`), measured, even though Python accepts it.
 
 Alternative if the author prefers the literal plan text: keep
-`-m mlxshard\.supervisor|…` and change both call sites to
+`-m shardly\.supervisor|…` and change both call sites to
 `pgrep -f -- <pattern>`. Measured `rc 0` with the live pid. But the `(^|[ ])`
 form is safer — it needs no change at three call sites and cannot regress if
 another caller is added.
@@ -438,7 +438,7 @@ All three land in sequence, so no textual conflict. The interactions are semanti
    (`cli.py:1785-1787`, logs `ValueError: …`, returns 1), which is safe but not the
    shape the signature promises. The list/ps/show comprehensions and
    `_registered_name_for` need the `except (OSError, ValueError)` treatment from §3
-   or `mlxshard ls` becomes unusable for anyone who already has the bad entry.
+   or `shardly ls` becomes unusable for anyone who already has the bad entry.
 2. **Group 2's clamp → `ps`/`show`.** Intended: `servable_context` reads
    `advertised_window` first, so the clamped value propagates. But this only stays
    consistent if the *read* path is bounded too (§2); otherwise a value written
@@ -465,7 +465,7 @@ Mac (`ci.yml`). Per proposed test:
 | A3 table over argv strings | yes | pure `re.search`; but it cannot catch the `pgrep`/`-m` failure — add the argv-shape test above |
 | C4 table over (trained, packed, explicit) | yes | monkeypatch `omp.context_window` (imported at `omp.py:13`, so patch `omp.context_window`, not `registry.context_window`) and `omp.packed`; no model needed |
 | C4 "writes the entry and reads it back through `advertised_window`" | yes | needs a temp `models.yml` with a `mlx-shard:` provider block; the existing test at `tests/unit/test_core.py:1994-2010` is the pattern (`monkeypatch.setattr(omp, "OMP_MODELS", target)`) |
-| B5 name table incl. `'.'`, `'./'`, `'..'`, absolute, normal, external `path` | yes | `MODELS = ~/mlx-cluster/models` need not exist; `resolve()` on a missing path returns the joined path (measured on 3.12), so `model_dir('Foo')` works in CI. Extend the existing `TestModelNameCannotEscapeTheModelsDir` at `test_core.py:735-756` |
+| B5 name table incl. `'.'`, `'./'`, `'..'`, absolute, normal, external `path` | yes | `MODELS = ~/shardly-cluster/models` need not exist; `resolve()` on a missing path returns the joined path (measured on 3.12), so `model_dir('Foo')` works in CI. Extend the existing `TestModelNameCannotEscapeTheModelsDir` at `test_core.py:735-756` |
 | B5 "`rm` on an entry whose `path` is a temp dir deletes that dir and nothing under `MODELS`" | yes, but the draft shape is a false pass | if the test monkeypatches `cli.model_dir` (as the existing symlink test does at `test_learned_behaviour.py:979`), `entry_path` never calls the guard and the "nothing under MODELS" half is untested. Set `entry.path = str(tmp_path/…)` and assert on the *real* `MODELS` directory listing before/after, with `cli.model_dir` unpatched |
 | B5 regression "`model_dir('.')` raises" | yes | direct call, no filesystem needed |
 

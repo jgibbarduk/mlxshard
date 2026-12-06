@@ -48,14 +48,14 @@ typing-inspection==0.4.5
 
 # ── One-shot runtimes (image, speech, video) ─────────────────────────────────
 # Not part of the resolved lock above: `uv pip install -r` would fail on a Mac
-# without a wheel, and none of these may enter the TOOL env (`mlxshard --help`
+# without a wheel, and none of these may enter the TOOL env (`shardly --help`
 # must run on a bare interpreter). Install them into this same venv after the
 # lock, when you want the corresponding kind:
 #
-#   image  uv pip install --python ~/mlxshard/.venv/bin/python mflux==0.24.0
-#   speech uv pip install --python ~/mlxshard/.venv/bin/python \
+#   image  uv pip install --python ~/shardly/.venv/bin/python mflux==0.24.0
+#   speech uv pip install --python ~/shardly/.venv/bin/python \
 #            "libra-tts[ja] @ https://github.com/ekambrar100/Libra-TTS/archive/refs/heads/main.zip"
-#   video  uv pip install --python ~/mlxshard/.venv/bin/python \
+#   video  uv pip install --python ~/shardly/.venv/bin/python \
 #            "ltx-pipelines-mlx @ git+https://github.com/dgrauet/ltx-2-mlx#subdirectory=packages/ltx-pipelines-mlx"
 #
 # mflux is already implied by the image checkpoint's card and is pinned to the

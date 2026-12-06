@@ -1,4 +1,4 @@
-# Bug hunt final review: mlxshard, 2026-12-05
+# Bug hunt final review: shardly, 2026-12-05
 
 ## Deliverables
 
@@ -40,7 +40,7 @@ measurements:
 |---|---|
 | C1 broken at 2,3,4,5-space | broken at 2,3,5,6,7; at 8 it parses but silently drops the next provider; only 4-space works |
 | B7 three `int(env)` sites | **four** (`config.py:247` `RING_PORT` was missing) |
-| B7 "kills every import" | only imports that load `config.py`; bare `import mlxshard` survives (verified) |
+| B7 "kills every import" | only imports that load `config.py`; bare `import shardly` survives (verified) |
 | B5 `cli.py:1293` | the call site; the destructive lines are `1286` and `1330-1336` |
 | B1 `api.py:81` as a catch site | `api.py:81` is a response-shape defect; the catch tuple is at `72`/`103` |
 | 40k called both "a ceiling" and "a measured kill" | now consistently "failed in today's sweep" |
@@ -91,7 +91,7 @@ cannot do its job:
   `pkill -9 -f SERVER_PATTERN` and peer-kills. It never kills what it found.
 
 Plus **A3**, mine from `c4eda17`: `SUPERVISOR_PATTERN` has an unescaped dot, so any
-editor with `src/mlxshard/supervisor.py` open reads as a live supervisor and
+editor with `src/shardly/supervisor.py` open reads as a live supervisor and
 `use`/`serve` silently no-op.
 
 GroupA's findings got one review pass (mine, on the four highest-severity claims),

@@ -34,13 +34,13 @@ Measured:
 
 | tombstone name | command sent to the peer |
 |---|---|
-| `""` | `rm -rf /Users/<user>/mlx-cluster/models` — **the whole models root** |
+| `""` | `rm -rf /Users/<user>/shardly-cluster/models` — **the whole models root** |
 | `"ok"` | `rm -rf …/models/ok` |
 
-`models` is user-supplied (`mlxshard sync prune ""` passes
+`models` is user-supplied (`shardly sync prune ""` passes
 `list(models)` straight through, sync.py:601 — note the positional form; `sync --action prune ""`
 is rejected by cyclopts 5.5.3 with `ArgumentOrderError`, so it reaches nothing, and `removed_names()` accepts any
-string from `removed.json`. So `mlxshard sync prune ""` — measured to reach `prune_peer([''])` with the real
+string from `removed.json`. So `shardly sync prune ""` — measured to reach `prune_peer([''])` with the real
 app — deletes every model on the peer. `models` is `['']`, which is truthy, so
 `models or ()` and `list(models) or pending_prunes(...)` both keep it.
 

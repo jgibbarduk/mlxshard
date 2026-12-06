@@ -1,6 +1,6 @@
-# Bug hunt consolidated: mlxshard, 2026-12-05
+# Bug hunt consolidated: shardly, 2026-12-05
 
-Hunt scope: `src/mlxshard/`, groups A/B/C. Index at HEAD `aa4d7c4`.
+Hunt scope: `src/shardly/`, groups A/B/C. Index at HEAD `aa4d7c4`.
 Status: **all three groups delivered and reviewed.** B and C reviewed by
 code-reviewer and architect-reviewer; A verified by me against the source.
 
@@ -32,7 +32,7 @@ mean the supervisor cannot do its job at all.
 | **A1** | S13 supervisor idle | **correctness (eviction never fires)** | `is_wedged(self.cluster)` probes the supervisor's own client port 8420, not the model's 8421, so every 5s repair probe re-arms the 300s idle clock. A sharded model is never evicted. | `supervisor.py:292-294`, `pair.py:1247`, `config.py:486`. Verified: `api_base` is `127.0.0.1:{api_port}`, and `self.upstream` is `api_port + 1`. Log shows 55,128 probe POSTs |
 | **A2b** | S13 supervisor lifecycle | **crash (orphaned model)** | no SIGTERM handler plus `start_new_session=True`, so `bootout`/`kill` orphans the loaded model on 8421 | `supervisor.py:648-662`, `shell.py:265` |
 | **A5** | S13 supervisor cleanup | **data-loss (kills healthy pair)** | `kill_leaks` reports specific pids then runs a blanket `pkill -9 -f SERVER_PATTERN` and peer-kills; it never kills the pids it found | `pair.py:1528-1536`. Verified by reading the body |
-| **A3** | S7 process probe | **correctness (commands no-op)** | `SUPERVISOR_PATTERN` is unescaped, so the `.` matches `/`: any editor with `src/mlxshard/supervisor.py` open reads as a live supervisor, and `use`/`serve` silently skip their work | `pair.py:72`, used at `:1373`, `:1388`. Proven: `vim src/mlxshard/supervisor.py` matches the pattern. **Introduced in commit `c4eda17`** |
+| **A3** | S7 process probe | **correctness (commands no-op)** | `SUPERVISOR_PATTERN` is unescaped, so the `.` matches `/`: any editor with `src/shardly/supervisor.py` open reads as a live supervisor, and `use`/`serve` silently skip their work | `pair.py:72`, used at `:1373`, `:1388`. Proven: `vim src/shardly/supervisor.py` matches the pattern. **Introduced in commit `c4eda17`** |
 | A4 | S13 | correctness | every `/health` read cold-starts 15.7 GiB, because health is proxied to a port the supervisor loads on demand | `supervisor.py:510-529`, `api.py:98` |
 | A6 | S13 | correctness | `in_flight` TOCTOU across the 10s probe can kill a busy pair | `supervisor.py:286-298` |
 | A7 | S13 | correctness | `_mode != "shard"` gate leaves single-Mac wedges unrepaired | `supervisor.py:281-282` |
@@ -108,7 +108,7 @@ contract cannot diverge · all user-influenced shell words are quoted.
    `advertised_window` read-path bound. It is the bug behind today's peer kills:
    40,000 failed in the same sweep as a 38,011 pass, and 34,000 failed at prefill
    step 256 while 34,011 passed at step 128. The step-128 ceiling holds only because
-   `MLX_PREFILL_STEP=128` is now pinned in the launchd plist.
+   `SHARDLY_PREFILL_STEP=128` is now pinned in the launchd plist.
    Clamp the explicit value by the *hard* ceilings (packed `context_window()`,
    trained window, sharded prefill ceiling at the pinned step) and by the last
    PROVEN pass (~38,000), not by the 40,000 constant, which failed in today's sweep.

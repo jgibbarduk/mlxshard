@@ -1,4 +1,4 @@
-"""`mlxshard agent` and doctor's agent line, pinned by their output and codes.
+"""`shardly agent` and doctor's agent line, pinned by their output and codes.
 
 The live probe is always injected: `test_agent.py` already owns real-server tests,
 so what matters here is what the command SAYS for each answer an agent can give
@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import agent, agentcli, agentclient, cli, config, launchd
-from mlxshard.exits import FAIL, OK, USAGE
+from shardly import agent, agentcli, agentclient, cli, config, launchd
+from shardly.exits import FAIL, OK, USAGE
 
 
 def _service(tmp_path: Path, *, exists: bool = True) -> launchd.Service:
@@ -268,7 +268,7 @@ class TestToken:
         monkeypatch.setattr(config, "peer_config", lambda: "me@10.99.0.2")
         assert agentcli.cmd_agent("token") == OK
         out = capsys.readouterr().out
-        assert "mlxshard sync --action token" in out
+        assert "shardly sync --action token" in out
         assert "sync --action token" in out
 
     def test_an_empty_0600_token_is_refused_just_as_the_daemon_does(self, token, capsys):
@@ -308,12 +308,12 @@ class TestDoctorAgentCheck:
         assert agentcli.agent_check() == 1
         out = capsys.readouterr().out
         assert "token is missing" in out
-        assert "mlxshard agent install" in out
+        assert "shardly agent install" in out
 
     def test_installed_but_not_loaded_names_the_fix(self, token, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(agentcli, "agent_service", lambda: _service(tmp_path, exists=False))
         assert agentcli.agent_check() == 1
-        assert "mlxshard agent install" in capsys.readouterr().out
+        assert "shardly agent install" in capsys.readouterr().out
 
     def test_loaded_unreachable_names_the_port(self, service, token, monkeypatch, capsys):
         monkeypatch.setattr(launchd, "status", lambda _s: (True, "running"))
@@ -421,7 +421,7 @@ class TestDoctorAgentCheck:
 
 
 class TestStartUsesTheLifecycleBudget:
-    """`mlxshard agent start` no longer times out at the 5 s probe default.
+    """`shardly agent start` no longer times out at the 5 s probe default.
 
     The relay leg was budgeted at the supervisor's worst case, but the CLI's own
     `command(action, method="POST")` did not pass a timeout, so it took
@@ -464,8 +464,8 @@ class TestStartUsesTheLifecycleBudget:
     def test_start_does_not_fall_back_to_the_probe_default(
         self, service, token, monkeypatch, capsys
     ):
-        from mlxshard import supervisor
-        from mlxshard.shell import DEFAULT_PROBE_BUDGET
+        from shardly import supervisor
+        from shardly.shell import DEFAULT_PROBE_BUDGET
 
         seen = self._slow_but_succeeding(monkeypatch)
         assert agentcli.cmd_agent("start") == OK

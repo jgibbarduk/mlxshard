@@ -129,7 +129,7 @@ if "\r" in text or "\n" in text:
 ```
 
 `INVALID_TOKEN_FIX` names the remedy the way the permissive refusal does, and
-reuses the wording already at `sync.py:422`: ``delete it and run `mlxshard agent
+reuses the wording already at `sync.py:422`: ``delete it and run `shardly agent
 install` ``. One string, one place.
 
 The `"invalid"` code is added to the docstring's enumerated list at
@@ -158,7 +158,7 @@ silently turns repair into a no-op.
 refusing on `"invalid"` in the peer program too, for symmetry with the local half.
 That would break the repair path: `mirror_token` exists to write *this* Mac's good
 token to the peer, and the local half's own refusal message (`sync.py:422`) tells
-the user the remedy is *"rotate it on this Mac with `mlxshard agent install`"*. A
+the user the remedy is *"rotate it on this Mac with `shardly agent install`"*. A
 corrupt peer token is therefore **repaired by overwriting it**; refusing there
 would make it unfixable without SSH, which is the thing the no-SSH install exists
 to avoid. The asymmetry is correct and is recorded in the code: the local half is

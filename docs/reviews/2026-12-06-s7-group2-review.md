@@ -3,7 +3,7 @@
 ## Cross-review
 
 Reviewer: CrossC4. Reviewed group 2 of `fix/s7-c4-b5` (`f7ea029` + `3ab748e`:
-`src/mlxshard/omp.py`, `src/mlxshard/cli.py`,
+`src/shardly/omp.py`, `src/shardly/cli.py`,
 `tests/unit/test_learned_behaviour.py`, `tests/unit/test_core.py`) against the
 plan (`docs/plans/2026-12-06-s7-c4-b5-plan.md`, §Group 2), the bug-hunt
 consolidation's seam map (S6), and the locked owner decision (hard ceilings

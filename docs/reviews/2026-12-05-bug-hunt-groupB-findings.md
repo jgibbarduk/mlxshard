@@ -1,7 +1,7 @@
 # Bug hunt: Group B (client protocol / agent): 2026-12-05
 
-Scope: `src/mlxshard/api.py`, `src/mlxshard/agentclient.py`,
-`src/mlxshard/agentcli.py`, `src/mlxshard/config.py`; `src/mlxshard/supervisor.py`
+Scope: `src/shardly/api.py`, `src/shardly/agentclient.py`,
+`src/shardly/agentcli.py`, `src/shardly/config.py`; `src/shardly/supervisor.py`
 read only where `api.py`/`agentclient.py` are consumed. Read-only: no source
 edits, no services started or stopped. Every `file:line` below was read in the
 file at HEAD `aa4d7c4`. Crash claims were reproduced against the real modules
@@ -18,8 +18,8 @@ of the plan's hypothesis labels** (`B1`–`B6`), which are referred to as
 ## Findings, most severe first
 
 ### B1: `api.chat` crashes instead of returning `ok=False` when the body is truncated or a field is the wrong shape
-**file:line** `src/mlxshard/api.py:44-45` (bare `urlopen(...).read()`), reached from
-`src/mlxshard/api.py:68`; the violated contract is `src/mlxshard/api.py:56`
+**file:line** `src/shardly/api.py:44-45` (bare `urlopen(...).read()`), reached from
+`src/shardly/api.py:68`; the violated contract is `src/shardly/api.py:56`
 ("Never raises; failures return `ok=False`").
 **severity** crash
 **confidence** high
@@ -40,13 +40,13 @@ config.py:268), and a rank dying mid-response leaves `Content-Length` unmet, so
 `Content-Length: 60` with a 42-byte body → `RAISED IncompleteRead IncompleteRead(42
 bytes read, 18 more expected)`; body `{"choices":["x"]}` → `RAISED AttributeError
 'str' object has no attribute 'get'`; `{"choices":[1]}`, `{"message":"hi"}` likewise.
-So `mlxshard run`, `mlxshard test` and `pair._await_generation` traceback on a
+So `shardly run`, `shardly test` and `pair._await_generation` traceback on a
 mid-stream death instead of getting the documented `Reply`.
 
 ### B2: `agentclient.command` (and `api.healthy`) crash on malformed peer data instead of returning the "unreachable" `Result`
-**file:line** `src/mlxshard/agentclient.py:315` (Bearer header from raw token text),
-`src/mlxshard/agentclient.py:353-356` (trusts `json.loads` gives an object);
-`src/mlxshard/api.py:100-104` for `healthy`.
+**file:line** `src/shardly/agentclient.py:315` (Bearer header from raw token text),
+`src/shardly/agentclient.py:353-356` (trusts `json.loads` gives an object);
+`src/shardly/api.py:100-104` for `healthy`.
 **severity** crash
 **confidence** high
 **evidence** `token = _token() if bearer is None else bearer` then
@@ -64,11 +64,11 @@ token containing `\n`/`\r`/NUL, and no clause catches `ValueError`. `_token()`
 b'Bearer abc\ndef'`; holding `b"\xff\xfe not utf8"` → `RAISED UnicodeDecodeError`.
 `api.healthy` against a socket answering `garbage\r\n\r\n` → `RAISED BadStatusLine
 garbage`. Surfacing sites: `sync.py:482,496` and every `agentcli` verb
-(`agentcli.py:176,198,210,226,297,328`): so `mlxshard agent status` and
-`mlxshard sync --action token` traceback instead of reporting a token fault.
+(`agentcli.py:176,198,210,226,297,328`): so `shardly agent status` and
+`shardly sync --action token` traceback instead of reporting a token fault.
 
 ### B3: `token_state` certifies a token no client can present: CR/LF or non-UTF-8 bytes pass "ok"
-**file:line** `src/mlxshard/launchd.py:84-96`, consumed by `agent.py:609-611`
+**file:line** `src/shardly/launchd.py:84-96`, consumed by `agent.py:609-611`
 (start) and `agentclient._token` (agentclient.py:177-182).
 **severity** security / correctness (agent comes up half-broken; every client crashes)
 **confidence** high
@@ -84,7 +84,7 @@ as "unreachable".
 on `b"\xff\xfe…"` → `('ok','')`; then B2's repros fire on the first client call.
 
 ### B4: `agentcli.agent_check` returns 0 ("healthy") for a configured peer that is unreachable or rejects this Mac
-**file:line** `src/mlxshard/agentcli.py:329-348`
+**file:line** `src/shardly/agentcli.py:329-348`
 **severity** correctness (a fault reported as success)
 **confidence** high
 **evidence** After the peer `/health` answer, `answer.status == 401` prints the
@@ -102,25 +102,25 @@ returns 0. Compare agentcli.py:298 (local, returns 1) with agentcli.py:345
 (peer, returns 0).
 
 ### B5: `model_dir` guard misses a bare `.` / `./`, so `rm` and `sync prune` can target the shared models root
-**file:line** `src/mlxshard/config.py:403-407`; delete sites `src/mlxshard/cli.py:1286`
-and `cli.py:1350`, `src/mlxshard/sync.py:291`.
+**file:line** `src/shardly/config.py:403-407`; delete sites `src/shardly/cli.py:1286`
+and `cli.py:1350`, `src/shardly/sync.py:291`.
 **severity** data-loss (latent: needs a registry/tombstone/pull name of `.`)
 **confidence** medium
 **evidence** `model_dir` refuses absolute paths and any `..` part (config.py:405-406).
 `Path(".").parts == ()`, so `model_dir(".")` returns the models root itself
-(verified: `model_dir('.') -> /…/mlx-cluster/models`). Registry keys are raw JSON
+(verified: `model_dir('.') -> /…/shardly-cluster/models`). Registry keys are raw JSON
 names (`registry.py:90-93`), tombstones accept any string (`sync.py:245-250`), and
 `pull --name` (`cli.py:1411` → `cmd_pull` → `plan_pull(name=…)`) records the
 user's name verbatim. `cmd_rm` then runs `shutil.rmtree(model_dir(entry.name))`
 (cli.py:1293-1294) → the models root; `sync prune` runs `rm -rf {models root}` on
 the peer (sync.py:291). No shipped code path writes `.` as a name today, so this
 is latent (medium), not observed.
-**repro/verification** `python3 -c "from mlxshard.config import model_dir;
+**repro/verification** `python3 -c "from shardly.config import model_dir;
 print(model_dir('.'))"` prints the models root; read cli.py:1286 and sync.py:291.
 A `not candidate.parts` guard in `model_dir` closes it for every caller.
 
 ### B6: supervisor `forward` and `api.chat` both assume a complete, unchunked body; SSE and a mid-body death are mis-answered
-**file:line** `src/mlxshard/supervisor.py:466-486` (`forward`), `src/mlxshard/api.py:44-45`.
+**file:line** `src/shardly/supervisor.py:466-486` (`forward`), `src/shardly/api.py:44-45`.
 **severity** correctness
 **confidence** medium
 **evidence** `forward` does `response.read()` inside `try/finally` with **no
@@ -137,21 +137,21 @@ rather than a `Reply`.
 has no `except` in `forward` and defers all error text to the outer handler.
 
 ### B7: `config` parses numeric env overrides with an unguarded `int(...)`, so a mistyped variable kills every import
-**file:line** `src/mlxshard/config.py:142` (`AGENT_PORT`), `config.py:229`
+**file:line** `src/shardly/config.py:142` (`AGENT_PORT`), `config.py:229`
 (`API_PORT`), `config.py:312` (`LAMQ_CONTEXT`).
 **severity** crash
 **confidence** high
-**evidence** `AGENT_PORT = int(os.environ.get("MLX_AGENT_PORT", "8422"))` etc.,
+**evidence** `AGENT_PORT = int(os.environ.get("SHARDLY_AGENT_PORT", "8422"))` etc.,
 unguarded. Since `config` is imported by `agent`, `supervisor`, `cli` and
 `launchd`, one bad value turns every command and both launchd jobs into an import
 traceback: and launchd restarts the agent on every non-zero exit (KeepAlive
 `{SuccessfulExit: false}`), giving a crash loop instead of a message. The module
 already has the forgiving pattern elsewhere (`ModePolicy.from_env`, config.py:537-550).
-**repro/verification** `MLX_AGENT_PORT=abc python -c "import mlxshard.config"` →
+**repro/verification** `SHARDLY_AGENT_PORT=abc python -c "import shardly.config"` →
 `ValueError: invalid literal for int() with base 10: 'abc'` at config.py:142.
 
 ### B8: `agentcli._status` calls any 200-with-a-dict "loaded and answering"
-**file:line** `src/mlxshard/agentcli.py:176-191`
+**file:line** `src/shardly/agentcli.py:176-191`
 **severity** usability
 **confidence** low
 **evidence** `_status` requires only `result.ok` (status 200 + a dict) and then
@@ -240,7 +240,7 @@ weak probe signal, not a defect to fix blindly.
 - **Extra negative result: the "partial commit" class**: *not present.* All
   module-level names referenced by `agentcli`/`agentclient`/`api`/`config` exist
   (checked by attribute enumeration after import); the modules compile clean
-  (`python -m compileall src/mlxshard`).
+  (`python -m compileall src/shardly`).
 
 ---
 

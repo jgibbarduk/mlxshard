@@ -61,13 +61,13 @@ golden pin proves the bytes are unchanged.
 ## Verified sound — do not re-litigate
 
 - **Supervisor byte-identity is real.** Independently reconstructed from
-  `git show 38a29d2~1:src/mlxshard/launchd.py` and diffed against
+  `git show 38a29d2~1:src/mlxshard/launchd.py` (that commit predates the rename) and diffed against
   `render(supervisor(...))`: identical, including paths with spaces. The golden in
   `test_launchd.py` matches the *old* renderer's output, so it is meaningful, not
   hand-written.
 - `plistlib.dumps` defaults `sort_keys=True`, so byte-identity does **not** depend on
   dict insertion order.
-- `MLX_PEER` has no route into either plist; pinned by test.
+- `SHARDLY_PEER` has no route into either plist; pinned by test.
 - `ensure_token`'s critical section **blocks across threads** (event-ordered test) and
   collapses relative/absolute spellings via `Path.resolve()`. 12 threads → one token.
 - No `_locked` caller can deadlock; every one goes through the same reentrant door.
@@ -88,7 +88,7 @@ config reader/writer pair. Split when `config.json` gains its second key.
 
 **Cross-Mac token distribution is owned by nobody.** The plan's Auth section says the
 token is "copied to the peer by `sync`"; `sync.py` contains **zero** token code
-(verified: `grep -c token src/mlxshard/sync.py` → 0). Until that lands, doctor's
+(verified: `grep -c token src/shardly/sync.py` → 0). Until that lands, doctor's
 cross-machine probe reads 401 by design. Routed to group D.
 
 ## Carried to group D

@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from mlxshard import supervisor as sup
+from shardly import supervisor as sup
 
 
 def _pair() -> tuple[socket.socket, socket.socket]:
@@ -292,7 +292,7 @@ class TestHealthNeverLoads:
         assert b"503 Service Unavailable" in head
         payload = json.loads(remainder)
         assert "no model is loaded" in payload["error"]["message"]
-        assert "mlxshard use" in payload["error"]["message"]
+        assert "shardly use" in payload["error"]["message"]
         assert supervisor.starts == 0
         assert supervisor.idle.last_activity == before, (
             "a health poll is not use; counting it would defeat idle eviction"

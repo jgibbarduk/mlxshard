@@ -21,10 +21,10 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import agent, agentclient, config, store
+from shardly import agent, agentclient, config, store
 
 #: The checkout's `src`, so a spawned agent child imports THIS tree rather than
-#: whatever `mlxshard` happens to be installed. `tests/conftest.py` computes the
+#: whatever `shardly` happens to be installed. `tests/conftest.py` computes the
 #: same path and exports it for exactly this reason.
 _SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 
@@ -215,13 +215,13 @@ class TestEndpoints:
     def test_the_server_header_leaks_nothing(self, server):
         response = server.request("GET", "/health", token="test-token-123")
         server_header = response.getheader("Server") or ""
-        assert server_header.startswith(f"mlxshard-agent/{agent._VERSION}")
+        assert server_header.startswith(f"shardly-agent/{agent._VERSION}")
         assert "Python" not in server_header
 
     def test_memory_is_cached_until_refresh(self, server, monkeypatch):
         """The working set costs a Metal init; `/memory` answers from cache and
         only `?refresh=1` re-probes."""
-        import mlxshard.models as models
+        import shardly.models as models
 
         calls: list[str] = []
 
@@ -266,7 +266,7 @@ class TestQuestionEndpointSeam:
             if question == "control":
                 # Served by the SUPERVISOR, not the agent: the agent's /start
                 # and /stop forward here through `agentclient.command`.
-                from mlxshard import control
+                from shardly import control
 
                 assert path == control.CONTROL_PATH
             elif question in ("reload", "shutdown", "start", "stop"):
@@ -282,7 +282,7 @@ class TestQuestionEndpointSeam:
         `agent start` worked only by string coincidence and a rename would 404
         invisibly. `start`/`stop` were exactly that — absent from `_ENDPOINTS`,
         absent from this test, present in `agentcli._lifecycle`."""
-        from mlxshard import control
+        from shardly import control
 
         served = set(agent.GET_ENDPOINTS) | set(agent.POST_ENDPOINTS) | {control.CONTROL_PATH}
         assert {path for path in agentclient._ENDPOINTS.values()} == served
@@ -337,7 +337,7 @@ class TestProcesses:
                 seen.append(list(cmd))
                 return subprocess.CompletedProcess(list(cmd), 0, "42\n", "")
 
-        import mlxshard.shell as shell
+        import shardly.shell as shell
 
         monkeypatch.setattr(shell.Shell, "local", FakeShell.local)
         pattern = urllib.parse.quote(r"mlx_lm\.server|x; rm -rf /")
@@ -347,7 +347,7 @@ class TestProcesses:
         assert json.loads(response.read()) == {"running": True, "pids": ["42"]}
 
     def test_a_nul_in_the_pattern_refuses_rather_than_raises(self, server, monkeypatch):
-        import mlxshard.shell as shell
+        import shardly.shell as shell
 
         monkeypatch.setattr(
             shell.Shell, "local", lambda *a, **k: pytest.fail("a NUL must be refused before execve")
@@ -491,7 +491,7 @@ class TestModelLifecycleVerbs:
         assert response.status == 503
         message = json.loads(response.read())["error"]
         assert "supervisor is not running" in message
-        assert "mlxshard autostart install" in message
+        assert "shardly autostart install" in message
         # KeepAlive is false for the supervisor, so claiming launchd will bring
         # it back would be a promise the plist does not make.
         assert "not restarted automatically" in message
@@ -512,10 +512,10 @@ class TestModelLifecycleVerbs:
         message = json.loads(response.read())["error"]
         assert "did not answer within" in message
         assert "not running" not in message
-        assert "mlxshard ps" in message
+        assert "shardly ps" in message
 
     def test_the_relay_budget_is_the_supervisors_worst_case(self, server, monkeypatch):
-        from mlxshard.supervisor import START_BUDGET, STOP_BUDGET
+        from shardly.supervisor import START_BUDGET, STOP_BUDGET
 
         budgets: list[float] = []
 
@@ -562,7 +562,7 @@ class TestTheCliLegGetsTheLifecycleBudget:
     `agent.py`'s relay leg was budgeted at the supervisor's worst case, but the
     CLI's own `agentclient.command(action, method="POST")` fell through
     `timeout_for` to `DEFAULT_PROBE_BUDGET` (5 s). A cold load takes 4-18 s and a
-    sharded start worst-cases at `START_BUDGET` (~660 s), so `mlxshard agent
+    sharded start worst-cases at `START_BUDGET` (~660 s), so `shardly agent
     start` timed out at five seconds and printed "unreachable" while the model
     came up a minute later. The suite missed it because every test stubbed
     `agentclient.command` and the relay-budget test pinned only the AGENT leg.
@@ -586,16 +586,16 @@ class TestTheCliLegGetsTheLifecycleBudget:
         return seen["timeout"]
 
     def test_start_with_no_explicit_timeout_uses_the_supervisor_start_budget(self, monkeypatch):
-        from mlxshard import supervisor
-        from mlxshard.shell import DEFAULT_PROBE_BUDGET
+        from shardly import supervisor
+        from shardly.shell import DEFAULT_PROBE_BUDGET
 
         budget = self._timeout_passed(monkeypatch, "start")
         assert budget == supervisor.START_BUDGET
         assert budget > DEFAULT_PROBE_BUDGET, "start must not use the probe default"
 
     def test_stop_with_no_explicit_timeout_uses_the_supervisor_stop_budget(self, monkeypatch):
-        from mlxshard import supervisor
-        from mlxshard.shell import DEFAULT_PROBE_BUDGET
+        from shardly import supervisor
+        from shardly.shell import DEFAULT_PROBE_BUDGET
 
         budget = self._timeout_passed(monkeypatch, "stop")
         assert budget == supervisor.STOP_BUDGET
@@ -624,7 +624,7 @@ class TestShutdownExitCode:
             p for p in (str(_SRC_ROOT), env.get("PYTHONPATH", "")) if p
         )
         child = subprocess.Popen(
-            [sys.executable, "-c", "import sys; from mlxshard.agent import main; sys.exit(main())"],
+            [sys.executable, "-c", "import sys; from shardly.agent import main; sys.exit(main())"],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -778,7 +778,7 @@ class TestPeerTarget:
         """`MLX_PEER=mac-mini.local` resolves but the Host allowlist refuses it,
         which `probe` used to collapse into a silent empty peer."""
         error = agentclient._parse_target("mac-mini.local").error
-        assert "not a literal IP" in error and "MLX_AGENT_URL" in error
+        assert "not a literal IP" in error and "SHARDLY_AGENT_URL" in error
 
     def test_a_bad_port_is_refused(self):
         assert agentclient._parse_target("10.99.0.2:notaport").error
@@ -786,11 +786,16 @@ class TestPeerTarget:
     def test_shell_probe_logs_the_problem_instead_of_a_silent_none(self, monkeypatch, capsys):
         import dataclasses
 
-        from mlxshard.config import CLUSTER_DEFAULT
-        from mlxshard.shell import Shell
+        from shardly.config import CLUSTER_DEFAULT
+        from shardly.shell import Shell
 
         monkeypatch.setattr(agentclient, "installed", lambda: True)
-        shell = Shell(dataclasses.replace(CLUSTER_DEFAULT, peer_override="peer@mac-mini.local"))  # allow-private-domain: the host under test
+        shell = Shell(
+            dataclasses.replace(
+                CLUSTER_DEFAULT,
+                peer_override="peer@mac-mini.local",  # allow-private-domain: mDNS name, the case under test
+            )
+        )  # allow-private-domain: the host under test
         assert shell.probe("state") is None
         assert "not a literal IP" in capsys.readouterr().err
 

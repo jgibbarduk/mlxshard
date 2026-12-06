@@ -1,6 +1,6 @@
-# Final review — `mlxshard` after the repo move
+# Final review — `shardly` after the repo move
 
-Date: 2026-11-27. Scope: the whole of `src/mlxshard/` (22 modules, ~7.1k lines),
+Date: 2026-11-27. Scope: the whole of `src/shardly/` (22 modules, ~7.1k lines),
 `tasks/unit/`, `Taskfile*.yml`, `pyproject.toml`, `README.md`, `AGENTS.md`.
 Baseline: `8db90ce` (the commit the 2026-11-26 review ended on).
 
@@ -39,7 +39,7 @@ Every item below was reproduced before it was fixed. Tests: 386 → 395 passing.
 | S2 | `rm -rf {target}` unquoted on the peer | `shlex.quote()` (matches `sync.prune_peer`, which already did) |
 | S3 | Peer download program embedded repo/revision/path, sent as a shell token via `json.dumps` | Program now goes on stdin (`python -`), the seam `image.py`/`tts.py` already use |
 | S4 | `model_dir(name)` = `MODELS / name`: an absolute name discards the base, `..` walks out — delete/write/serve arbitrary paths | Guarded at the single join: absolute or `..` raises |
-| S5 | Fixed `/tmp/mlx-*.log` paths opened with `open(path, "wb")` | One definition in `config.LOGS` under `~/mlx-cluster/logs`, created on write |
+| S5 | Fixed `/tmp/mlx-*.log` paths opened with `open(path, "wb")` | One definition in `config.LOGS` under `~/shardly-cluster/logs`, created on write |
 
 ### Correctness
 
@@ -121,7 +121,7 @@ Wrong: the rsync `--info=progress2` claim (fixed). Moot: there was never a
 ```
 uvx ruff@0.15.21 check src tests   → All checks passed
 uv run pytest tests/unit           → 395 passed
-mlxshard doctor                    → servers: none leaked; ring port free
+shardly doctor                    → servers: none leaked; ring port free
 ```
 
 New regression pins in `tests/unit/test_core.py`: the path-escape guard (3), the

@@ -132,7 +132,7 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = 
     # protect this file; a non-atomic writer is the one way left to lose it. The
     # same helper already guards the plists and the token (`launchd.py:319`,
     # `sync.py:380`), and it takes the `_locked` flock with it, so two concurrent
-    # `mlxshard use` runs cannot read-modify-write over each other either.
+    # `shardly use` runs cannot read-modify-write over each other either.
     # 0644, not the token writer's 0600: a models.yml is not a secret.
     store.write_bytes_atomic(
         OMP_MODELS, "".join(lines[:start] + [block] + lines[end:]).encode("utf-8"), 0o644
@@ -143,7 +143,7 @@ def write_omp_entry(entry: ModelEntry, *, mode: str = "", context: int | None = 
 def advertised_window(name: str) -> int:
     """The contextWindow omp is currently told this model has, or 0 when unset.
 
-    Read from the entry rather than recomputed, so `mlxshard ps`, `list` and `show`
+    Read from the entry rather than recomputed, so `shardly ps`, `list` and `show`
     report the number the client is actually planning against. Returns 0 when the
     entry is absent, names a different model, or carries no window, and the caller
     then falls back to deriving one.

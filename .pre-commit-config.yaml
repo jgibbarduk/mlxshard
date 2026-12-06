@@ -1,4 +1,4 @@
-# Pre-commit hooks for mlxshard / shardly.
+# Pre-commit hooks for shardly.
 #
 # Install once:   uv tool install pre-commit && pre-commit install
 # Run manually:   pre-commit run --all-files

@@ -16,9 +16,9 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import api, models as model_ops, omp, pair  # noqa: E402
-from mlxshard.config import Cluster, model_dir  # noqa: E402
-from mlxshard.registry import ModelEntry, context_window  # noqa: E402
+from shardly import api, models as model_ops, omp, pair  # noqa: E402
+from shardly.config import Cluster, model_dir  # noqa: E402
+from shardly.registry import ModelEntry, context_window  # noqa: E402
 
 #: Some of these tests read the weights actually installed in the cluster
 #: directory: they assert what the real Qwen3-Coder and GLM configs declare, not
@@ -303,7 +303,7 @@ class TestProviderBlockSpan:
 
         C1 and C2 exist to protect this file; a non-atomic `write_text` was the
         one way left to lose it. The house writer is `store.write_bytes_atomic`,
-        which also takes the `_locked` flock, so two concurrent `mlxshard use`
+        which also takes the `_locked` flock, so two concurrent `shardly use`
         runs cannot read-modify-write over each other.
         """
         target = tmp_path / "models.yml"
@@ -528,8 +528,8 @@ class TestAdvertisedWindowIsPerEntry:
         Only `advertised_window` was fixed here first; `supervisor._model_named_in_omp`
         does the same split and saw `"Foo:` instead of `Foo: bar`.
         """
-        from mlxshard import config
-        from mlxshard import supervisor as sup
+        from shardly import config
+        from shardly import supervisor as sup
 
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
@@ -555,13 +555,13 @@ class TestAdvertisedWindowIsPerEntry:
 
 class TestContextWindow:
     def test_reads_the_models_own_config(self, monkeypatch, tmp_path):
-        monkeypatch.setattr("mlxshard.config.model_dir", lambda name: tmp_path)
+        monkeypatch.setattr("shardly.config.model_dir", lambda name: tmp_path)
         (tmp_path / "config.json").write_text('{"max_position_embeddings": 262144}')
         assert context_window("m") == 262144
 
     def test_unreadable_config_is_zero_not_a_default(self, monkeypatch, tmp_path):
         """0 lets a caller choose a fallback; a fake 4096 hides a real model."""
-        monkeypatch.setattr("mlxshard.config.model_dir", lambda name: tmp_path)
+        monkeypatch.setattr("shardly.config.model_dir", lambda name: tmp_path)
         assert context_window("m") == 0
         (tmp_path / "config.json").write_text("not json")
         assert context_window("m") == 0
@@ -605,8 +605,8 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         return ModelEntry(name="m", path=str(root))
 
     def test_the_ceiling_is_the_model_window_or_none_at_all(self, tmp_path, monkeypatch):
-        from mlxshard import omp
-        from mlxshard.config import LAMQ_CONTEXT
+        from shardly import omp
+        from shardly.config import LAMQ_CONTEXT
 
         monkeypatch.setattr(omp, "omp_context_window", lambda entry, mode="": 24000)
         cases = [
@@ -624,13 +624,13 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
 
     def test_zero_ceiling_never_writes_zero(self, tmp_path):
         """`0` is the documented "unknown" answer; `min(context, 0)` would write it."""
-        from mlxshard import omp
+        from shardly import omp
 
         entry = self._unknown(tmp_path / "unknown")
         assert omp._advertised_window(entry, context=100000) == 100000
 
     def test_the_written_entry_round_trips_the_clamped_window(self, tmp_path, monkeypatch):
-        from mlxshard import omp
+        from shardly import omp
 
         entry = self._model(tmp_path / "trained", 40960)
         target = tmp_path / "models.yml"
@@ -644,7 +644,7 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
 
     def test_unset_still_derives_the_serving_mode_window(self, tmp_path, monkeypatch):
         """The clamp must not quietly reinstate the pre-514b2ab recompute."""
-        from mlxshard import omp
+        from shardly import omp
 
         entry = self._model(tmp_path / "trained", 40960)
         monkeypatch.setattr(
@@ -661,7 +661,7 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         8,000 tokens that die at prefill — `SHARD_PREFILL_CEILING` records a
         40,028-token prompt OOM'ing rank 1 at 20,224 tokens of prefill.
         """
-        from mlxshard import models as model_ops, omp
+        from shardly import models as model_ops, omp
 
         monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
         entry = self._model(tmp_path / "trained", 40960)
@@ -678,7 +678,7 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         explicit 30,000 down to 15,000 — that is the regression the flag exists to
         escape, and `_hard_ceiling` must only apply the pair's PREFILL wall.
         """
-        from mlxshard import models as model_ops, omp
+        from shardly import models as model_ops, omp
 
         monkeypatch.setattr(model_ops, "_effective_prefill_step", lambda _c: 256)
         monkeypatch.setattr(model_ops, "_swap_pressure", lambda: 0.99)
@@ -689,8 +689,8 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         """A GUARD (passes at base): packed weights never shard, so the pair wall
         must not cut their own enforced `--context` — 32,768 is not overridden by
         the 32,000 shard figure even if a stray mode says "shard"."""
-        from mlxshard import packed
-        from mlxshard.config import LAMQ_CONTEXT
+        from shardly import packed
+        from shardly.config import LAMQ_CONTEXT
 
         monkeypatch.setattr(packed, "is_packed", lambda path: True)
         entry = self._packed(tmp_path / "packed")
@@ -703,7 +703,7 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         must read a window that can actually be served: 40,960 trained and 32,000
         at the pinned step means 100,000 reports 32,000.
         """
-        from mlxshard import cli, models as model_ops, omp
+        from shardly import cli, models as model_ops, omp
 
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
@@ -732,7 +732,7 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         "(-5) trim agent prompt". The writer refuses a negative; the reader was
         only checking that the value was non-zero.
         """
-        from mlxshard import cli, models as model_ops, omp
+        from shardly import cli, models as model_ops, omp
 
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
@@ -758,7 +758,7 @@ class TestExplicitContextIsClampedByTheModelNotTheMachine:
         `min(advertised, 0)` would report a 0-token window for a machine that
         works. This is why the guard is not defensive noise.
         """
-        from mlxshard import cli, omp
+        from shardly import cli, omp
 
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
@@ -1365,7 +1365,7 @@ def test_duration_is_not_confused_with_a_timestamp():
     The leak message showed a process alive for seconds as 'up 20783 days ago',
     so durations need their own formatter.
     """
-    from mlxshard.formatting import human_duration
+    from shardly.formatting import human_duration
 
     assert human_duration(7) == "7 seconds"
     assert human_duration(90) == "1 minute"
@@ -1416,7 +1416,7 @@ def _unsharded_model_type() -> str:
     """
     import subprocess
 
-    from mlxshard.config import VENV_PY
+    from shardly.config import VENV_PY
 
     out = subprocess.run(
         [str(VENV_PY), "-c", _FIND_UNSHARDED],
@@ -1444,7 +1444,7 @@ class TestShardCapability:
         So the coder can now be split across both Macs, which it could not when
         this was first measured.
         """
-        from mlxshard.config import model_dir
+        from shardly.config import model_dir
 
         ok, reason = model_ops.supports_sharding(
             str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
@@ -1477,7 +1477,7 @@ class TestShardCapability:
         The old text check refused it, which refused `Ornith-1.5-35B-A3B` and any
         other MoE built on that base — a model this pair can actually split.
         """
-        from mlxshard.config import capabilities
+        from shardly.config import capabilities
 
         # The claim under test is about mlx-lm's class hierarchy, which lives in
         # the serving interpreter. capabilities() reports the MRO-resolved owner,
@@ -1532,7 +1532,7 @@ def test_a_failed_shard_probe_does_not_erase_serving_gates(monkeypatch, tmp_path
     overwrote a genuine single-Mac pass, and the model dropped out of `use` even
     though it serves fine on one Mac.
     """
-    from mlxshard import cli
+    from shardly import cli
 
     serving = ModelEntry(
         name="m",
@@ -1552,7 +1552,7 @@ def test_a_failed_shard_probe_does_not_erase_serving_gates(monkeypatch, tmp_path
     # persisting newly-found disk models is by design. Stub it so this test is
     # about the gate contract, not about what happens to be in ~/mlx-cluster.
     monkeypatch.setattr(cli, "with_disk", lambda: {"m": serving})
-    from mlxshard import models as model_ops
+    from shardly import models as model_ops
 
     monkeypatch.setattr(model_ops, "test_model", lambda *a, **k: {"memory": True, "load": False})
 
@@ -1629,7 +1629,7 @@ def test_the_server_is_launched_with_kv_quantization():
     `--kv-bits`, so the shim is gone and the flag is passed directly. This asserts
     the requirement, not the mechanism, so either implementation satisfies it.
     """
-    from mlxshard.config import Cluster
+    from shardly.config import Cluster
 
     argv = pair.rank0_command(Cluster(), "/models/x")
     assert "--kv-bits" in argv, argv
@@ -1647,10 +1647,10 @@ def test_the_process_pattern_matches_both_launch_modules():
     code that was never loaded."""
     import re
 
-    from mlxshard.config import SERVER_PATTERN
+    from shardly.config import SERVER_PATTERN
 
     pattern = re.compile(SERVER_PATTERN)
-    assert pattern.search("/venv/bin/python -m mlxshard.server_shim --model /models/x")
+    assert pattern.search("/venv/bin/python -m shardly.server_shim --model /models/x")
     assert pattern.search("/venv/bin/python -m mlx_lm.server --model /models/x")
     # and must not match this test runner or an editor buffer mentioning it
     assert not pattern.search("/venv/bin/python -m pytest tests/unit")
@@ -1664,7 +1664,7 @@ def test_prefill_step_size_is_configurable_and_passed_through():
     Dropping --prefill-step-size to 512 moved the ceiling to at least 34,816,
     because each step's transient attention buffers scale with step size.
     """
-    from mlxshard.config import Cluster
+    from shardly.config import Cluster
 
     argv = pair.rank0_command(Cluster(), "/models/x")
     assert "--prefill-step-size" in argv
@@ -1720,7 +1720,7 @@ def test_rm_handles_symlinked_weights_and_reports_real_bytes(tmp_path, monkeypat
     raises on a symlink and the old code caught that as FileNotFoundError and
     passed, so the command printed "deleted" having removed nothing.
     """
-    from mlxshard import cli
+    from shardly import cli
 
     real = tmp_path / "external-store" / "m"
     real.mkdir(parents=True)
@@ -1734,7 +1734,7 @@ def test_rm_handles_symlinked_weights_and_reports_real_bytes(tmp_path, monkeypat
     monkeypatch.setattr(cli, "model_dir", lambda name: link)
     # `entry_path` falls back to `config.model_dir` for an entry with no recorded
     # path, so both bindings name the same temp link.
-    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: link)
+    monkeypatch.setattr("shardly.config.model_dir", lambda name: link)
     monkeypatch.setattr(cli, "load_registry", lambda: {"m": ModelEntry(name="m")})
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
     monkeypatch.setattr(cli.Shell, "peer_running", lambda self, *a, **k: False)
@@ -1759,7 +1759,7 @@ def test_rm_deletes_the_entrys_recorded_path_not_a_derived_one(tmp_path, monkeyp
     into another store deleted a registry-derived directory that was not its
     weights -- freeing nothing here while claiming success.
     """
-    from mlxshard import cli
+    from shardly import cli
 
     models_root = tmp_path / "cluster" / "models"
     weights = tmp_path / "external-store" / "m"
@@ -1771,7 +1771,7 @@ def test_rm_deletes_the_entrys_recorded_path_not_a_derived_one(tmp_path, monkeyp
 
     entry = ModelEntry(name="m", path=str(weights))
     monkeypatch.setattr(cli, "model_dir", lambda name: models_root / name)
-    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: models_root / name)
+    monkeypatch.setattr("shardly.config.model_dir", lambda name: models_root / name)
     monkeypatch.setattr(cli, "load_registry", lambda: {"m": entry})
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
     monkeypatch.setattr(cli.Shell, "peer_running", lambda self, *a, **k: False)
@@ -1798,7 +1798,7 @@ def test_discovery_skips_hf_cache_style_directory_names(tmp_path):
     Registering it alongside the real `Foo-4bit` symlink gave `use` a 0-byte alias
     to pick instead of the weights.
     """
-    from mlxshard.registry import discover
+    from shardly.registry import discover
 
     real = tmp_path / "Foo-4bit"
     real.mkdir()
@@ -1834,7 +1834,7 @@ def test_sharded_ranks_use_pipeline_parallelism():
     trip per token instead of only the stage boundary. Both ranks must agree on
     the strategy or the layers cannot be split at all.
     """
-    from mlxshard.config import Cluster
+    from shardly.config import Cluster
 
     path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
     for mode in ("single", "shard"):
@@ -1853,7 +1853,7 @@ def test_sharded_ranks_use_an_fp16_cache_and_single_mode_quantizes():
     the flags must be absent in shard mode on BOTH ranks, and present in single
     mode -- the ranks still agree, which is what keeps the collectives in step.
     """
-    from mlxshard.config import Cluster
+    from shardly.config import Cluster
 
     path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
     for mode in ("single", "shard"):
@@ -1892,7 +1892,7 @@ def test_a_symlinked_model_reports_its_registered_name(tmp_path, monkeypatch):
     `mlx-community--GLM-4.7-Flash-4bit` at 0 B instead of `GLM-4.7-Flash-4bit` at
     23.8 GB -- the alias matched no registry entry.
     """
-    from mlxshard import cli
+    from shardly import cli
 
     real = tmp_path / "external" / "mlx-community--Foo-4bit"
     real.mkdir(parents=True)
@@ -1907,7 +1907,7 @@ def test_a_symlinked_model_reports_its_registered_name(tmp_path, monkeypatch):
 
 
 def test_an_unknown_served_path_falls_back_to_its_directory_name(tmp_path):
-    from mlxshard import cli
+    from shardly import cli
 
     monkeypatch_free = tmp_path / "NotRegistered-4bit"
     monkeypatch_free.mkdir()
@@ -1928,7 +1928,7 @@ class TestIdleEviction:
 
     def test_stays_up_while_a_request_is_in_flight(self):
         """A long completion must never be killed mid-stream."""
-        from mlxshard.supervisor import Idle
+        from shardly.supervisor import Idle
 
         idle = Idle(seconds=0.01)
         idle.begin()
@@ -1939,7 +1939,7 @@ class TestIdleEviction:
         assert idle.should_evict() is True
 
     def test_evicts_only_after_the_full_idle_period(self):
-        from mlxshard.supervisor import Idle
+        from shardly.supervisor import Idle
 
         idle = Idle(seconds=60)
         assert idle.should_evict() is False
@@ -1947,7 +1947,7 @@ class TestIdleEviction:
         assert idle.should_evict(now=idle.last_activity + 61) is True
 
     def test_activity_resets_the_timer(self):
-        from mlxshard.supervisor import Idle
+        from shardly.supervisor import Idle
 
         idle = Idle(seconds=60)
         start = idle.last_activity
@@ -1957,7 +1957,7 @@ class TestIdleEviction:
 
     def test_a_second_request_during_a_long_one_does_not_claim_idle(self):
         """Counting in-flight work, not boolean flag, is what makes nesting safe."""
-        from mlxshard.supervisor import Idle
+        from shardly.supervisor import Idle
 
         idle = Idle(seconds=0.01)
         idle.begin()
@@ -1978,9 +1978,9 @@ def test_supervised_argv_only_moves_the_port_and_pins_the_host():
     thing while the model ran with another. `--host` is the one other rewrite,
     and it is a security invariant (see the next test), not a serving choice.
     """
-    from mlxshard import pair
-    from mlxshard.config import API_PORT, Cluster, model_dir
-    from mlxshard.supervisor import _supervised_argv
+    from shardly import pair
+    from shardly.config import API_PORT, Cluster, model_dir
+    from shardly.supervisor import _supervised_argv
 
     path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
     original = pair.rank0_command(Cluster(), path)
@@ -2009,8 +2009,8 @@ def test_the_supervised_server_never_inherits_a_lan_bind(monkeypatch, mode):
     a module-level constant in `pair` and `packed`, so both are patched where
     they are read.
     """
-    from mlxshard import config, packed, pair, supervisor
-    from mlxshard.config import Cluster, model_dir
+    from shardly import config, packed, pair, supervisor
+    from shardly.config import Cluster, model_dir
 
     path = str(model_dir("Qwen3-Coder-30B-A3B-Instruct-3bit"))
     monkeypatch.setattr(pair, "API_HOST", "0.0.0.0")
@@ -2032,8 +2032,8 @@ def test_the_supervised_packed_branch_is_pinned_and_port_rewritten(tmp_path, mon
     """
     import json
 
-    from mlxshard import packed, supervisor
-    from mlxshard.config import Cluster
+    from shardly import packed, supervisor
+    from shardly.config import Cluster
 
     model = tmp_path / "packed"
     model.mkdir()
@@ -2059,26 +2059,26 @@ class TestPsStatus:
     """
 
     def test_an_in_flight_request_reads_as_busy_not_as_a_fault(self):
-        pytest.importorskip("mlxshard.cli")
-        from mlxshard import cli
+        pytest.importorskip("shardly.cli")
+        from shardly import cli
 
         assert cli._ps_status(True, True, None) == "busy (a request is in flight)"
 
     def test_a_wedged_server_says_how_to_restart_it(self):
-        pytest.importorskip("mlxshard.cli")
-        from mlxshard import cli
+        pytest.importorskip("shardly.cli")
+        from shardly import cli
 
-        assert "restart with: mlxshard serve" in cli._ps_status(True, True, True)
+        assert "restart with: shardly serve" in cli._ps_status(True, True, True)
 
     def test_both_ranks_up_when_nothing_was_checked(self):
-        pytest.importorskip("mlxshard.cli")
-        from mlxshard import cli
+        pytest.importorskip("shardly.cli")
+        from shardly import cli
 
         assert cli._ps_status(True, True, False) == "2 ranks up"
 
     def test_one_rank_and_rank_one_only_are_distinguished(self):
-        pytest.importorskip("mlxshard.cli")
-        from mlxshard import cli
+        pytest.importorskip("shardly.cli")
+        from shardly import cli
 
         assert cli._ps_status(True, False, False) == "1 Mac up"
         assert cli._ps_status(False, True, False) == "rank 1 only"
@@ -2103,7 +2103,7 @@ class TestServedModelName:
         import io
         import json as _json
 
-        from mlxshard import cli
+        from shardly import cli
 
         body = _json.dumps(payload).encode()
 
@@ -2117,7 +2117,7 @@ class TestServedModelName:
         monkeypatch.setattr(cli.urllib.request, "urlopen", lambda *a, **k: _Resp(body))
 
     def test_a_path_style_id_is_mapped_back_through_the_registry(self, monkeypatch):
-        from mlxshard import cli
+        from shardly import cli
 
         self._reply(monkeypatch, {"data": [{"id": "/models/external/Foo-4bit"}]})
         monkeypatch.setattr(cli, "_registered_name_for", lambda path: f"registered:{path.name}")
@@ -2125,7 +2125,7 @@ class TestServedModelName:
 
     def test_a_home_relative_id_is_also_a_path(self, monkeypatch):
         """`~` never appears in a real model id, but the server may emit one."""
-        from mlxshard import cli
+        from shardly import cli
 
         self._reply(monkeypatch, {"data": [{"id": "~/models/Foo-4bit"}]})
         monkeypatch.setattr(cli, "_registered_name_for", lambda path: f"registered:{path.name}")
@@ -2133,7 +2133,7 @@ class TestServedModelName:
 
     def test_a_plain_id_is_returned_as_is(self, monkeypatch):
         """Non-path ids are already names; the registry lookup must not run."""
-        from mlxshard import cli
+        from shardly import cli
 
         self._reply(monkeypatch, {"data": [{"id": "default_model"}]})
 
@@ -2147,7 +2147,7 @@ class TestServedModelName:
         """`mlx ps` must still print when the pair is down."""
         import urllib.error
 
-        from mlxshard import cli
+        from shardly import cli
 
         def refuse(*a, **k):
             raise urllib.error.URLError("connection refused")
@@ -2156,7 +2156,7 @@ class TestServedModelName:
         assert cli._served_model_name() == "unknown"
 
     def test_an_empty_list_says_unknown(self, monkeypatch):
-        from mlxshard import cli
+        from shardly import cli
 
         self._reply(monkeypatch, {"data": []})
         assert cli._served_model_name() == "unknown"
@@ -2172,14 +2172,14 @@ class TestOneConfigReader:
     """
 
     def test_reads_the_top_level_type(self, tmp_path):
-        from mlxshard.config import model_type_of
+        from shardly.config import model_type_of
 
         (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
         assert model_type_of(str(tmp_path)) == "qwen3"
 
     def test_falls_back_to_text_config(self, tmp_path):
         """A multimodal wrapper nests the language model's type one level down."""
-        from mlxshard.config import model_type_of
+        from shardly.config import model_type_of
 
         (tmp_path / "config.json").write_text(
             json.dumps(
@@ -2192,7 +2192,7 @@ class TestOneConfigReader:
         assert model_type_of(str(tmp_path)) == "inkling2_loop"
 
     def test_reads_text_config_when_there_is_no_top_level_type(self, tmp_path):
-        from mlxshard.config import model_type_of
+        from shardly.config import model_type_of
 
         (tmp_path / "config.json").write_text(
             json.dumps(
@@ -2204,14 +2204,14 @@ class TestOneConfigReader:
         assert model_type_of(str(tmp_path)) == "qwen3_5_moe_text"
 
     def test_an_unreadable_config_yields_empty_not_an_exception(self, tmp_path):
-        from mlxshard.config import model_type_of
+        from shardly.config import model_type_of
 
         assert model_type_of(str(tmp_path)) == ""
         (tmp_path / "config.json").write_text("{not json")
         assert model_type_of(str(tmp_path)) == ""
 
     def test_a_config_with_no_type_yields_empty(self, tmp_path):
-        from mlxshard.config import model_type_of
+        from shardly.config import model_type_of
 
         (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 8}))
         assert model_type_of(str(tmp_path)) == ""
@@ -2220,7 +2220,7 @@ class TestOneConfigReader:
         """mlx-lm serves `mistral` through models/llama. Resolving the module by
         the raw type reports "no module for 'mistral'" and refuses a model that
         loads fine — measured on Mistral-7B-v0.3-OBLITERATED."""
-        from mlxshard.config import capabilities
+        from shardly.config import capabilities
 
         facts = capabilities("mistral")
         assert facts.get("found") is True, "mistral must resolve to a module"
@@ -2234,7 +2234,7 @@ class TestOneConfigReader:
         `uv tool` install never does, and keeping it alongside the subprocess
         probe was two detection paths that could disagree.
         """
-        from mlxshard.config import capabilities
+        from shardly.config import capabilities
 
         facts = capabilities("not_a_real_architecture")
         assert facts.get("found") is False
@@ -2244,8 +2244,8 @@ class TestOneConfigReader:
         """The four old copies must now give one answer, not four."""
         import json as _json
 
-        from mlxshard import models, pair
-        from mlxshard.config import model_type_of
+        from shardly import models, pair
+        from shardly.config import model_type_of
 
         (tmp_path / "config.json").write_text(
             _json.dumps(
@@ -2275,13 +2275,13 @@ class TestOmpAdvertisesTheServableWindow:
     def _entry(self, tmp_path, **cfg):
         import json
 
-        from mlxshard.registry import ModelEntry
+        from shardly.registry import ModelEntry
 
         (tmp_path / "config.json").write_text(json.dumps(cfg))
         return ModelEntry(name=tmp_path.name, path=str(tmp_path))
 
     def test_a_window_larger_than_the_machine_supports_is_capped(self, tmp_path, monkeypatch):
-        from mlxshard import models, omp, pair
+        from shardly import models, omp, pair
 
         # Idle machine: this is the arithmetic ceiling, deliberately unpinned from
         # whatever swap the test machine happens to be in. The pressure case has
@@ -2297,7 +2297,7 @@ class TestOmpAdvertisesTheServableWindow:
 
     def test_a_window_the_machine_can_hold_is_not_inflated(self, tmp_path, monkeypatch):
         """Qwen3-14B advertises 40,960 and an idle Mac can serve all of it."""
-        from mlxshard import models, omp, pair
+        from shardly import models, omp, pair
 
         monkeypatch.setattr(models, "_swap_pressure", lambda: 0.0)
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
@@ -2306,7 +2306,7 @@ class TestOmpAdvertisesTheServableWindow:
         assert omp.omp_context_window(entry) == 40960
 
     def test_an_unknown_window_falls_back_to_a_conservative_default(self, tmp_path, monkeypatch):
-        from mlxshard import omp, pair
+        from shardly import omp, pair
 
         monkeypatch.setattr(pair, "local_working_set", lambda: 0)
         monkeypatch.setattr(pair, "weights_bytes", lambda p: 0)
@@ -2319,8 +2319,8 @@ class TestOmpAdvertisesTheServableWindow:
         wrong place silently reports the default window."""
         import json
 
-        from mlxshard import omp
-        from mlxshard.registry import ModelEntry
+        from shardly import omp
+        from shardly.registry import ModelEntry
 
         (tmp_path / "config.json").write_text(
             json.dumps({"model_type": "qwen3", "max_position_embeddings": 40960})
@@ -2334,8 +2334,8 @@ class TestOmpAdvertisesTheServableWindow:
         question. Both must come from the servable figure."""
         import json
 
-        from mlxshard import cli, omp, pair
-        from mlxshard.registry import ModelEntry
+        from shardly import cli, omp, pair
+        from shardly.registry import ModelEntry
 
         monkeypatch.setattr(pair, "local_working_set", lambda: int(17.76 * 2**30))
         monkeypatch.setattr(pair, "weights_bytes", lambda p: int(7.49 * 2**30))
@@ -2348,8 +2348,8 @@ class TestOmpAdvertisesTheServableWindow:
 
     def test_ps_uses_the_servable_window_for_the_running_model(self, monkeypatch, capsys):
         """The displayed figure must match what omp was told, not the config."""
-        from mlxshard import cli, pair
-        from mlxshard.registry import ModelEntry
+        from shardly import cli, pair
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(
             name="Qwen3-4B-OBL-262k",
@@ -2368,8 +2368,8 @@ class TestOmpAdvertisesTheServableWindow:
 
     def test_show_reports_the_servable_window_too(self, monkeypatch, capsys):
         """`show` is where a user checks a model's limits before using it."""
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name="m", path="/tmp/m")
         monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})

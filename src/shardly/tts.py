@@ -4,7 +4,7 @@ Same shape as `image.py` — a predicate on the artifacts, an argv builder that 
 pure, and a sentinel-parsed subprocess — because the same two facts hold:
 
 * **The tool env has none of it.** `libra_tts` needs MLX, numpy, soundfile and
-  tokenizers; `mlxshard --help` must keep working on a bare interpreter, so every
+  tokenizers; `shardly --help` must keep working on a bare interpreter, so every
   import of it happens inside the child.
 * **One process per request.** Loading the 0.3B talker plus its codec decoder
   costs ~2.0 GB and a few seconds; there is no resident server to keep it warm,

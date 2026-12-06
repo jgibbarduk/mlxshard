@@ -21,7 +21,7 @@ Method, and why each choice:
   model on decode alone would blame the architecture for what is really an
   active-parameter difference.
 
-Each model is started through `python -m mlxshard.cli serve`, the real code
+Each model is started through `python -m shardly.cli serve`, the real code
 path, so what is
 measured is what a user gets.
 """
@@ -43,8 +43,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-PY = Path.home() / "mlxshard" / ".venv" / "bin" / "python"
-MODELS_DIR = Path.home() / "mlx-cluster" / "models"
+PY = Path.home() / "shardly" / ".venv" / "bin" / "python"
+MODELS_DIR = Path.home() / "shardly-cluster" / "models"
 
 #: Benchmarks serve on their own port, never omp's. `mlx use` points omp's
 #: shared provider at whatever is being served, so a run on :8420 also becomes
@@ -132,14 +132,14 @@ def model_facts(name: str) -> ModelFacts | None:
     # steering tensors, so a safetensors-only sum reports 0.0 GiB for a 12.7 GB
     # model. `pair.weights_bytes` is the one probe that counts both layouts.
     sys.path.insert(0, str(ROOT / "src"))
-    from mlxshard import pair
+    from shardly import pair
 
     gib = pair.weights_bytes(str(path)) / 2**30
     return ModelFacts(name, path, arch, kind, layers, gib)
 
 
 def stop_all() -> None:
-    sh(sys.executable, "-m", "mlxshard.cli", "stop")
+    sh(sys.executable, "-m", "shardly.cli", "stop")
     sh("pkill", "-9", "-f", "mlx_lm")
     sh("pkill", "-9", "-f", "runtime_mlx serve")
     peer = os.environ.get("MLX_PEER", "").strip()
@@ -155,7 +155,7 @@ def serve(name: str, mode: str) -> str:
     # readiness probe uses, keeping the benchmark off omp's port entirely.
     env = {**os.environ, "MLX_API_PORT": str(BENCH_PORT)}
     proc = subprocess.Popen(
-        [sys.executable, "-m", "mlxshard.cli", "serve", name, "--mode", mode],
+        [sys.executable, "-m", "shardly.cli", "serve", name, "--mode", mode],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -255,8 +255,8 @@ def measure(mode: str) -> list[Sample]:
 
 def run(args) -> int:
     sys.path.insert(0, str(ROOT / "src"))
-    from mlxshard import packed as packed_mod
-    from mlxshard.registry import _is_drafter
+    from shardly import packed as packed_mod
+    from shardly.registry import _is_drafter
 
     names = args.models or sorted(
         d.name
@@ -332,7 +332,7 @@ def _record_history(results: list[ModelResult], args) -> int:
     """
     import statistics as _stats
 
-    from mlxshard import bench_history
+    from shardly import bench_history
 
     written = 0
     for r in results:

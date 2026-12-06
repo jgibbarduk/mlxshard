@@ -6,8 +6,9 @@
 version: '3'
 
 vars:
-  # The second Mac, as an ssh target. Override with `MLX_PEER=you@10.0.0.2`.
-  PEER: '{{.MLX_PEER | default ""}}'
+  # The second Mac, as an ssh target. Override with `SHARDLY_PEER=you@10.0.0.2`
+  # (the pre-rename `MLX_PEER` is still read as a fallback).
+  PEER: '{{.SHARDLY_PEER | default .MLX_PEER | default ""}}'
   RING_PORT: '5555'
 
   # LookAtMyQuant packed runtime: its own interpreter, because these
@@ -129,5 +130,5 @@ tasks:
     cmds:
       - |
         m='{{.MODEL | default .INKLING}}'
-        case "$m" in /*|~*) ;; *) m="$HOME/mlx-cluster/models/$m" ;; esac
+        case "$m" in /*|~*) ;; *) m="$HOME/shardly-cluster/models/$m" ;; esac
         {{.LAMQ_VENV}}/bin/lamq info "$m"

@@ -19,10 +19,10 @@ from pathlib import Path
 import pytest
 from types import SimpleNamespace
 
-from mlxshard import editors, pair  # noqa: E402
-from mlxshard.config import Cluster, GATES, SRC_ROOT, hostfile_ports  # noqa: E402
-from mlxshard.formatting import human_age, human_size, list_table, ps_table  # noqa: E402
-from mlxshard.registry import (  # noqa: E402
+from shardly import editors, pair  # noqa: E402
+from shardly.config import Cluster, GATES, SRC_ROOT, hostfile_ports  # noqa: E402
+from shardly.formatting import human_age, human_size, list_table, ps_table  # noqa: E402
+from shardly.registry import (  # noqa: E402
     ModelEntry,
     load_registry,
     record_gates,
@@ -81,7 +81,7 @@ class TestRegistry:
         assert entry.verified_at > 0.0
 
     def test_a_stale_writer_cannot_erase_a_newer_gate_record(self, tmp_path):
-        """Two `mlxshard` commands both read, both write; the slower one must not
+        """Two `shardly` commands both read, both write; the slower one must not
         revert the faster one's verdict.
 
         Measured: a `pull` holding a snapshot from before two `test` runs finished
@@ -198,13 +198,13 @@ class TestFormatting:
 
     def test_empty_list_explains_the_next_command(self):
         # Same rename as ps_table's hint: the launcher this named was deleted.
-        assert "mlxshard pull" in list_table([])
+        assert "shardly pull" in list_table([])
 
     def test_empty_ps_explains_the_next_command(self):
         # The message must name the command that actually exists. It said
         # "mlx use" for a while after the tool was renamed, so the hint sent a
         # user to a launcher that no longer exists.
-        assert "mlxshard use" in ps_table([])
+        assert "shardly use" in ps_table([])
 
 
 # --------------------------------------------------------------------------
@@ -326,7 +326,7 @@ def test_rank1_launches_only_after_rank0_listens(monkeypatch, tmp_path):
 
     # Ordering is the subject; the architecture probe shells out to the serving
     # interpreter, so stub it rather than make it a precondition of this test.
-    monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
+    monkeypatch.setattr("shardly.models.supports_sharding", lambda p: (True, ""))
     monkeypatch.setattr(pair, "write_hostfile", lambda c, s: calls.append("hostfile"))
     monkeypatch.setattr(
         pair, "_await_listener", lambda port, **kw: calls.append(f"wait:{port}") or True
@@ -374,7 +374,7 @@ def test_start_fails_clearly_when_rank0_never_listens(monkeypatch, tmp_path):
     """A rank 0 that never binds must be reported, not waited on forever."""
     cluster = Cluster(hostfile=tmp_path / "hosts.json", peer_override="peer@example.test")
     calls: list[str] = []
-    monkeypatch.setattr("mlxshard.models.supports_sharding", lambda p: (True, ""))
+    monkeypatch.setattr("shardly.models.supports_sharding", lambda p: (True, ""))
     monkeypatch.setattr(pair, "write_hostfile", lambda c, s: None)
     monkeypatch.setattr(pair, "_await_listener", lambda port, **kw: False)
 
@@ -453,7 +453,7 @@ def test_a_held_ring_port_does_not_refuse_a_test_start(monkeypatch, tmp_path):
     suite's critical path. `_listening_pids` is deliberately left unpatched and
     checked directly, so the test cannot pass against an unheld port.
     """
-    from mlxshard.config import RING_PORT
+    from shardly.config import RING_PORT
 
     monkeypatch.setattr(pair, "stop", lambda *a, **k: pair.KillResult(True))
     monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
@@ -506,7 +506,7 @@ def test_readiness_accepts_a_choice_even_when_content_is_empty():
     empty content. That still proves both ranks ran the same collectives, so
     readiness must accept it — treating it as a failure made a healthy pair look
     broken for the whole readiness timeout."""
-    from mlxshard.api import Reply
+    from shardly.api import Reply
 
     thinking = Reply(ok=False, completed=True, text="", finish_reason="length")
     assert thinking.completed and not thinking.ok
@@ -577,7 +577,7 @@ class TestServingMode:
 def test_load_gate_does_not_require_a_peer_in_single_mac_mode(monkeypatch, tmp_path):
     """Single-Mac mode has no rank 1. Requiring a live peer failed every model
     that fits on one machine — the common case — while the server was healthy."""
-    from mlxshard import models as model_ops
+    from shardly import models as model_ops
 
     model = tmp_path / "m"
     model.mkdir()
@@ -620,7 +620,7 @@ def test_the_context_gate_proves_the_served_mode(monkeypatch, tmp_path):
     `test_model` resolves the serving mode for the memory gate and then discarded
     it, so the context gate asked for a window computed from the entire model.
     """
-    from mlxshard import models as model_ops
+    from shardly import models as model_ops
 
     model = tmp_path / "m"
     model.mkdir()
@@ -661,7 +661,7 @@ def test_the_context_gate_proves_the_served_mode(monkeypatch, tmp_path):
 def test_context_gate_is_capped_by_memory_not_the_advertised_window(monkeypatch):
     """75% of a 262k window is a 140k-token prompt whose KV cache alone exceeds
     a 24 GiB Mac, so the old gate failed models that serve 32k turns fine."""
-    from mlxshard import models as model_ops
+    from shardly import models as model_ops
 
     monkeypatch.setattr(model_ops, "_context_window", lambda name: 262_144)
     monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: 19_067_000_000)
@@ -675,7 +675,7 @@ def test_context_gate_is_capped_by_memory_not_the_advertised_window(monkeypatch)
 
 
 def test_context_gate_still_respects_a_small_window(monkeypatch):
-    from mlxshard import models as model_ops
+    from shardly import models as model_ops
 
     monkeypatch.setattr(model_ops, "_context_window", lambda name: 4096)
     monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: 19_067_000_000)
@@ -862,7 +862,7 @@ class TestTemplateArgs:
     """
 
     def test_a_reasoning_model_is_told_not_to_think(self):
-        from mlxshard.config import TEMPLATE_ARGS
+        from shardly.config import TEMPLATE_ARGS
 
         # Both causes are covered: an emitted ` thinking` (GLM) and a template that
         # never loads at all (qwen3_5 packs ship an empty chat_template in
@@ -875,7 +875,7 @@ class TestTemplateArgs:
     def test_a_plain_model_gets_no_template_arguments(self):
         """Passing the flag to a template that does not read it is a template
         error, so unknown model types must get nothing rather than a default."""
-        from mlxshard.config import TEMPLATE_ARGS
+        from shardly.config import TEMPLATE_ARGS
 
         assert TEMPLATE_ARGS.get("qwen3", "") == ""
         assert TEMPLATE_ARGS.get("llama", "") == ""
@@ -897,41 +897,41 @@ class TestModelNameCannotEscapeTheModelsDir:
 
     @pytest.mark.parametrize("name", [".", "./", "..", "../outside", "/etc", "models/.."])
     def test_a_name_that_escapes_or_names_the_root_is_refused(self, name):
-        from mlxshard.config import model_dir
+        from shardly.config import model_dir
 
         with pytest.raises(ValueError):
             model_dir(name)
 
     def test_a_plain_name_still_resolves_under_the_models_root(self):
-        from mlxshard.config import MODELS, model_dir
+        from shardly.config import MODELS, model_dir
 
         assert model_dir("Qwen3-14B-4bit") == MODELS / "Qwen3-14B-4bit"
 
     def test_dot_is_refused(self):
         """The regression pin: `pull --name .` made `rm .` rmtree the models root."""
-        from mlxshard.config import model_dir
+        from shardly.config import model_dir
 
         with pytest.raises(ValueError, match="models directory"):
             model_dir(".")
 
     def test_the_models_root_itself_is_still_reachable_by_an_empty_name(self):
         """`sync` lists and measures the models directory through `model_dir("")`."""
-        from mlxshard.config import MODELS, model_dir
+        from shardly.config import MODELS, model_dir
 
         assert model_dir("") == MODELS
 
     def test_an_entry_carrying_an_external_path_resolves_to_that_path(self, tmp_path):
         """A pulled-into-an-external-store entry is read and deleted there."""
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name="m", path=str(tmp_path / "store" / "m"))
         assert cli._entry_dir(entry) == tmp_path / "store" / "m"
 
     def test_a_legacy_dot_entry_has_no_weights_path(self, tmp_path):
         """A `'.'` entry recorded the models root as its own path; do not trust it."""
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name=".", path=str(tmp_path))
         assert cli._entry_dir(entry) is None
@@ -991,7 +991,7 @@ class TestPullRefusesASizeItCannotRead:
     """
 
     def test_an_unlistable_repo_raises_instead_of_planning_zero_bytes(self, monkeypatch):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         class Hub:
             def model_info(self, *a, **k):
@@ -1108,8 +1108,8 @@ class TestPsShowsServedAndPlannedModes:
     """`ps` reports both, because the two can disagree without any other signal."""
 
     def test_a_mismatch_is_stated_not_silently_displayed(self, monkeypatch, capsys):
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name="m", path="/tmp/m")
         monkeypatch.setattr(cli, "with_disk", lambda: {"m": entry})
@@ -1128,11 +1128,11 @@ class TestPsShowsServedAndPlannedModes:
         assert pair.SERVE_TENSOR in captured.out
         assert pair.SERVE_PIPELINE in captured.out
         # And a line saying what to do about it, rather than leaving it implied.
-        assert "restart with: mlxshard serve" in captured.err
+        assert "restart with: shardly serve" in captured.err
 
     def test_matching_modes_emit_no_note(self, monkeypatch, capsys):
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name="m", path="/tmp/m")
         monkeypatch.setattr(cli, "_served_model_name", lambda: "m")
@@ -1156,8 +1156,8 @@ class TestShowAndPsPriceTheSameMode:
     """
 
     def test_show_and_ps_agree_on_the_context(self, monkeypatch):
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name="m", path="/tmp/m")
         modes: list[str] = []
@@ -1184,8 +1184,8 @@ class TestShowAndPsPriceTheSameMode:
         The explicit branch matters because `plan or "shard"` would pass
         `"unsupported"` as a mode and price a configuration nothing serves.
         """
-        from mlxshard import cli
-        from mlxshard.registry import ModelEntry
+        from shardly import cli
+        from shardly.registry import ModelEntry
 
         entry = ModelEntry(name="m", path="/tmp/m")
         modes: list[str] = []
@@ -1212,7 +1212,7 @@ def test_stop_process_never_raises_when_the_model_will_not_die(monkeypatch):
     """
     import subprocess
 
-    from mlxshard import supervisor as sup
+    from shardly import supervisor as sup
 
     class Wedged:
         pid = 4242
@@ -1246,7 +1246,7 @@ class TestFillGrowth:
     """
 
     def test_the_slack_goes_to_the_lead_columns_only(self):
-        from mlxshard.formatting import fill_growth
+        from shardly.formatting import fill_growth
 
         widths = [10, 8, 20, 5, 6, 6, 8, 7]
         growth = fill_growth(widths, 120)
@@ -1254,14 +1254,14 @@ class TestFillGrowth:
         assert sum(widths) + 2 * (len(widths) - 1) + sum(growth) == 120
 
     def test_the_remainder_goes_to_the_earlier_column(self):
-        from mlxshard.formatting import fill_growth
+        from shardly.formatting import fill_growth
 
         # 20 content + 2 gaps = 22; 5 spare splits 3/2.
         assert fill_growth([10, 10], 27) == [3, 2]
 
     def test_a_narrow_terminal_grows_nothing(self):
         """Never shrink: a truncated model name is worse than an unfilled table."""
-        from mlxshard.formatting import fill_growth
+        from shardly.formatting import fill_growth
 
         assert fill_growth([40, 20, 30], 50) == [0, 0]
 
@@ -1272,7 +1272,7 @@ class TestFillGrowth:
         each, and the sections marched out of step down the page. One growth
         vector for the whole report is what keeps NAME at one x.
         """
-        from mlxshard import formatting as fmt
+        from shardly import formatting as fmt
 
         llm = [
             (
@@ -1316,7 +1316,7 @@ class TestFillGrowth:
 
     def test_piped_output_is_not_padded(self):
         """`| less` and `> file` must not get 120 columns of trailing spaces."""
-        from mlxshard import formatting as fmt
+        from shardly import formatting as fmt
 
         assert fmt.terminal_width() == 0, "pytest's stdout is not a tty"
 
@@ -1342,7 +1342,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
         )
 
     def test_a_small_window_still_starts_the_model(self, monkeypatch):
-        from mlxshard import cli
+        from shardly import cli
 
         started: list = []
 
@@ -1363,7 +1363,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
         assert started, "a small window must not block a working setup"
 
     def test_the_warning_carries_the_measurements_and_the_failure(self, monkeypatch, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         class Ok:
             ok = True
@@ -1385,7 +1385,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
         assert "404" in err, "name the failure being warned about"
 
     def test_a_roomy_window_is_not_warned_about(self, monkeypatch, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         class Ok:
             ok = True
@@ -1405,7 +1405,7 @@ class TestUseWarnsAboutASmallWindowInsteadOfRefusing:
 
     def test_list_marks_the_window_that_needs_a_trimmed_prompt(self, monkeypatch):
         """Not a verdict: the same window works with a trimmed agent prompt."""
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli, "servable_context", lambda e, **k: 20679)
         assert "trim agent prompt" in cli._context_cell(self._entry())
@@ -1425,7 +1425,7 @@ class TestANonPositiveContextIsAUsageError:
 
     @pytest.mark.parametrize("bad", [0, -5])
     def test_the_flag_is_rejected_before_anything_is_written(self, monkeypatch, bad, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         writes: list = []
         monkeypatch.setattr(cli, "write_omp_entry", lambda e, **k: writes.append(k) or True)
@@ -1444,7 +1444,7 @@ class TestANonPositiveContextIsAUsageError:
         and a negative, so `serve --context 0` would behave differently from
         `use --context 0` for the same flag.
         """
-        from mlxshard import cli
+        from shardly import cli
 
         started: list = []
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(k))
@@ -1454,7 +1454,7 @@ class TestANonPositiveContextIsAUsageError:
         assert "--context" in capsys.readouterr().err
 
     def test_a_positive_context_still_reaches_the_writer(self, monkeypatch):
-        from mlxshard import cli
+        from shardly import cli
 
         writes: list = []
 
@@ -1486,7 +1486,7 @@ class TestServeStartsWhatUseRecorded:
     """
 
     def _run(self, monkeypatch, models, default):
-        from mlxshard import cli
+        from shardly import cli
 
         started: list = []
 
@@ -1578,7 +1578,7 @@ class TestServeStartsWhatUseRecorded:
         assert not started
         err = capsys.readouterr().err
         assert "Pic is a image model" in err
-        assert "mlxshard image" in err
+        assert "shardly image" in err
         assert "no verified model" not in err
 
 
@@ -1596,7 +1596,7 @@ class TestShardedModelsAreSizedByTheirShare:
     """
 
     def test_a_sharded_model_is_charged_its_own_stage_only(self, monkeypatch):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         monkeypatch.setattr(model_ops.pair, "weights_bytes", lambda p: int(15.70 * 2**30))
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * 2**30))
@@ -1610,7 +1610,7 @@ class TestShardedModelsAreSizedByTheirShare:
 
     def test_both_mode_vocabularies_mean_two_ranks(self, monkeypatch):
         """`shard` from the launcher and `pipeline`/`tensor` from the plan."""
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         monkeypatch.setattr(model_ops.pair, "weights_bytes", lambda p: 15 * 2**30)
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(17.76 * 2**30))
@@ -1622,7 +1622,7 @@ class TestShardedModelsAreSizedByTheirShare:
         assert model_ops.resident_weights("/m", "single") == 15 * 2**30
 
     def test_a_single_mac_model_is_charged_in_full(self, monkeypatch):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         monkeypatch.setattr(model_ops.pair, "weights_bytes", lambda p: 8 * 2**30)
         assert model_ops.resident_weights("/m", "single") == 8 * 2**30
@@ -1640,7 +1640,7 @@ class TestSupervisorStartsBothRanks:
     def _supervisor(
         self, monkeypatch, mode: str, *, listener: bool = True, peer: str = "peer@example.test"
     ):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         started: list[dict] = []
         launched: list[str] = []
@@ -1673,17 +1673,17 @@ class TestSupervisorStartsBothRanks:
         )
         monkeypatch.setattr(sup, "_await_health", lambda *a, **k: True)
         monkeypatch.setattr(
-            "mlxshard.pair._await_listener", lambda port, *, deadline: listener, raising=False
+            "shardly.pair._await_listener", lambda port, *, deadline: listener, raising=False
         )
         monkeypatch.setattr(
-            "mlxshard.pair.rank1_command", lambda c, p, mode="shard": "RANK1 " + mode, raising=False
+            "shardly.pair.rank1_command", lambda c, p, mode="shard": "RANK1 " + mode, raising=False
         )
         monkeypatch.setattr(
-            "mlxshard.pair._server_env",
+            "shardly.pair._server_env",
             lambda c, m: {"MLX_RANK": "0"} if m == "shard" else {},
             raising=False,
         )
-        from mlxshard.config import Cluster
+        from shardly.config import Cluster
 
         return sup.Supervisor(Cluster(peer_override=peer)), started, launched
 
@@ -1836,7 +1836,7 @@ class TestPeerReadsGoThroughTheAgent:
         return Fake
 
     def test_peer_state_reads_the_agent_answer(self, monkeypatch):
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(
             pair, "Shell", self._shell({"running": True, "pid": "123", "model": "/m/GLM-4.7"})
@@ -1844,14 +1844,14 @@ class TestPeerReadsGoThroughTheAgent:
         assert pair.peer_state() == {"running": True, "pid": "123", "model": "/m/GLM-4.7"}
 
     def test_peer_state_reports_absence_not_an_error(self, monkeypatch):
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "Shell", self._shell(None))
         assert pair.peer_state()["running"] is False
 
     def test_peer_kill_verifies_the_process_is_gone(self, monkeypatch):
         """`pkill` exiting 0 means "matched", not "dead"."""
-        from mlxshard import pair
+        from shardly import pair
 
         calls = {"n": 0}
 
@@ -1875,14 +1875,14 @@ class TestPeerReadsGoThroughTheAgent:
         assert pair.peer_kill().gone is True
 
     def test_peer_start_refuses_without_a_model(self, monkeypatch):
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "Shell", lambda *a, **k: None)
         assert pair.peer_start().ok is False
 
     def test_peer_start_does_not_claim_success_for_a_dead_process(self, monkeypatch):
         """Reporting "started" is not reporting "running"."""
-        from mlxshard import pair
+        from shardly import pair
 
         class Fake:
             def __init__(self, *a, **k):
@@ -1911,7 +1911,7 @@ class TestSupervisorRepairsACollapsedPair:
     """
 
     def test_a_live_but_unhealthy_sharded_pair_is_restarted(self, monkeypatch):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         rebuilt: list = []
         sup_obj = sup.Supervisor()
@@ -1925,7 +1925,7 @@ class TestSupervisorRepairsACollapsedPair:
         assert rebuilt == ["kill", "start"]
 
     def test_a_healthy_pair_is_left_alone(self, monkeypatch):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._mode = "shard"
@@ -1948,7 +1948,7 @@ class TestSupervisorRepairsACollapsedPair:
         nothing. The old gate asked only `/health`, saw 200, and left the pair
         wedged indefinitely.
         """
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         rebuilt: list = []
         sup_obj = sup.Supervisor()
@@ -1964,7 +1964,7 @@ class TestSupervisorRepairsACollapsedPair:
 
     def test_the_repair_probe_asserts_the_server_is_idle(self, monkeypatch):
         """`expect_idle` is what makes a timeout mean hung rather than busy."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         seen: dict = {}
         sup_obj = sup.Supervisor()
@@ -1984,7 +1984,7 @@ class TestSupervisorRepairsACollapsedPair:
 
     def test_a_request_in_flight_means_no_probe_at_all(self, monkeypatch):
         """Probing during a real turn would queue behind it and look hung."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._mode = "shard"
@@ -2009,7 +2009,7 @@ class TestSupervisorRepairsACollapsedPair:
         as unservable as a frozen pair, and with the gate it stayed wedged until
         something else happened to restart it.
         """
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         rebuilt: list = []
         sup_obj = sup.Supervisor()
@@ -2031,7 +2031,7 @@ class TestSupervisorRepairsACollapsedPair:
         never come up. `in_flight` did not cover it, because a `/control start`
         never enters a client request.
         """
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._loading.set()
@@ -2046,7 +2046,7 @@ class TestSupervisorRepairsACollapsedPair:
 
     def test_a_just_started_model_is_given_the_settle_window(self, monkeypatch):
         """A start that succeeded a moment ago is warming, not wedged."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._started_at = time.monotonic()
@@ -2060,7 +2060,7 @@ class TestSupervisorRepairsACollapsedPair:
 
     def test_past_the_settle_window_a_wedge_is_still_repaired(self, monkeypatch):
         """The guard expires: otherwise it would be the mode gate A7 removed."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         rebuilt: list = []
         sup_obj = sup.Supervisor()
@@ -2081,7 +2081,7 @@ class TestSupervisorRepairsACollapsedPair:
         asserted `X >= X` and passed at any value, including the 95 s one that
         counted the pauses between twelve protocol calls and none of the calls.
         """
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         # pkill 120 + (pkill 30 + 10 asks at 30 + 10 pauses) + SIGKILL 30 +
         # final ask 30 + sleep 1 + terminate/wait 20 + kill/wait 10.
@@ -2092,7 +2092,7 @@ class TestSupervisorRepairsACollapsedPair:
 
     def test_an_in_flight_request_is_not_a_collapse(self, monkeypatch):
         """A busy pair answers health slowly; restarting it would kill the turn."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._mode = "shard"
@@ -2113,7 +2113,7 @@ class TestALoadingModelIsNeverEvicted:
     """
 
     def test_evict_is_skipped_while_a_load_is_in_progress(self, monkeypatch):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._loading.set()
@@ -2126,7 +2126,7 @@ class TestALoadingModelIsNeverEvicted:
         sup_obj.idle_loop(interval=0.0)
 
     def test_evict_still_fires_when_nothing_is_loading(self, monkeypatch):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         evicted: list = []
@@ -2254,7 +2254,7 @@ class TestStopReportsEveryOutcome:
         unknown=False` fell through every branch, so a user asking to stop a
         pair was told nothing while the peer's rank 1 was confirmed alive.
         """
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(
             cli.pair, "stop", lambda *a, **k: cli.pair.KillResult(False, "still alive")
@@ -2278,7 +2278,7 @@ class TestRepairProbesTheWorker:
     """
 
     def test_the_probe_cluster_points_at_the_upstream_port(self):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor(Cluster(api_port=8420), upstream_port=8421)
         probe = sup_obj._probe_cluster()
@@ -2288,7 +2288,7 @@ class TestRepairProbesTheWorker:
     def test_a_healthy_worker_behind_a_closed_client_port_is_usable(self, monkeypatch):
         """Regression pin: the probe asked the supervisor's own port, so it saw
         the proxy (or a closed port) and restarted a perfectly healthy pair."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         seen: list[Cluster] = []
 
@@ -2305,7 +2305,7 @@ class TestRepairProbesTheWorker:
 
     def test_a_probe_does_not_advance_the_idle_clock(self, monkeypatch):
         """The clock is only touched by real client traffic."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
         monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: True)
@@ -2324,7 +2324,7 @@ class TestRepairProbesTheWorker:
         the eviction the proxy-probe made impossible."""
         import time as _time
 
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
         monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: True)
@@ -2337,7 +2337,7 @@ class TestRepairProbesTheWorker:
         assert sup_obj.idle.should_evict() is True, "a probe tick kept the model alive"
 
     def test_idle_zero_still_means_never_evict_even_after_a_probe(self, monkeypatch):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
         monkeypatch.setattr(sup, "_healthy_once", lambda port, timeout=5.0: True)
@@ -2360,7 +2360,7 @@ class TestTheIdleLoopEvictsWhileRepairProbes:
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         class _Upstream(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -2447,7 +2447,7 @@ class TestRepairRechecksInFlightUnderTheLock:
     """
 
     def _supervisor(self, monkeypatch, usable):
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         sup_obj = sup.Supervisor()
         sup_obj._mode = "shard"
@@ -2493,7 +2493,7 @@ class TestRepairRechecksInFlightUnderTheLock:
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         probe_started = threading.Event()
         release = threading.Event()
@@ -2591,7 +2591,7 @@ class TestSigtermRunsTheCleanup:
 
     SCRIPT = """
 import os, subprocess, sys
-from mlxshard import config, supervisor as sup
+from shardly import config, supervisor as sup
 
 client = int(sys.argv[1])
 sleeper = subprocess.Popen(
@@ -2662,12 +2662,12 @@ class TestUnquantizableKVCachesAreExcluded:
     """
 
     def test_gpt_oss_gets_no_kv_quantisation(self):
-        from mlxshard import pair
+        from shardly import pair
 
         assert "gpt_oss" in pair.MLA_MODEL_TYPES
 
     def test_a_rotating_cache_architecture_produces_no_kv_flags(self, monkeypatch):
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "model_type_of", lambda p: "gpt_oss")
         monkeypatch.setattr(pair, "supports_pipelining", lambda p: False)
@@ -2676,7 +2676,7 @@ class TestUnquantizableKVCachesAreExcluded:
 
     def test_a_plain_architecture_still_quantises(self, monkeypatch):
         """The exclusion must not disable KV quantisation for everyone."""
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "model_type_of", lambda p: "qwen3")
         monkeypatch.setattr(pair, "supports_pipelining", lambda p: False)
@@ -2694,7 +2694,7 @@ class TestEveryShardedSpellingIsSharded:
     """
 
     def test_pipeline_and_tensor_are_sharded(self):
-        from mlxshard import pair
+        from shardly import pair
 
         for mode in ("shard", pair.SERVE_PIPELINE, pair.SERVE_TENSOR):
             assert pair.is_sharded(mode), mode
@@ -2707,7 +2707,7 @@ class TestEveryShardedSpellingIsSharded:
         Pinned rather than read from disk: the model named in the report happens to
         be installed here, and a test that needs it would fail on a clean machine.
         """
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setattr(pair, "model_type_of", lambda p: "qwen3")
         assert pair.kv_bits_for("/m/any", mode=pair.SERVE_PIPELINE) == 0
@@ -2729,14 +2729,14 @@ class TestAnUnparseableToolFormatIsNamedAsTheRuntimesFault:
     """
 
     def test_the_gate_fails_and_logs_the_runtime_reason(self, monkeypatch, capsys):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         class NoCalls:
             ok = True
             tool_calls = []
 
         monkeypatch.setattr(model_ops.api, "chat", lambda *a, **k: NoCalls())
-        monkeypatch.setattr("mlxshard.config.model_type_of", lambda p: "gpt_oss")
+        monkeypatch.setattr("shardly.config.model_type_of", lambda p: "gpt_oss")
 
         assert model_ops._gate_tools(None, "/m/gpt-oss") is False
         err = capsys.readouterr().err
@@ -2744,20 +2744,20 @@ class TestAnUnparseableToolFormatIsNamedAsTheRuntimesFault:
         assert "chat, not as an agent" in err
 
     def test_an_ordinary_model_gets_no_such_excuse(self, monkeypatch, capsys):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         class NoCalls:
             ok = True
             tool_calls = []
 
         monkeypatch.setattr(model_ops.api, "chat", lambda *a, **k: NoCalls())
-        monkeypatch.setattr("mlxshard.config.model_type_of", lambda p: "qwen3")
+        monkeypatch.setattr("shardly.config.model_type_of", lambda p: "qwen3")
 
         assert model_ops._gate_tools(None, "/m/qwen") is False
         assert "harmony" not in capsys.readouterr().err
 
     def test_a_parsed_call_passes_without_any_note(self, monkeypatch, capsys):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         class Calls:
             ok = True
@@ -2782,7 +2782,7 @@ class TestOmpConfigGetsTheWindowThePairActuallyServes:
         )
 
     def test_the_written_window_uses_the_serving_mode(self, monkeypatch, tmp_path):
-        from mlxshard import omp
+        from shardly import omp
 
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
@@ -2796,8 +2796,8 @@ class TestOmpConfigGetsTheWindowThePairActuallyServes:
 
     def test_the_mode_label_follows_the_mode_not_the_fit_answer(self, monkeypatch):
         """An explicit `--mode shard` on a model that fits is still sharded."""
-        from mlxshard import omp
-        from mlxshard import pair
+        from shardly import omp
+        from shardly import pair
 
         monkeypatch.setattr(pair, "fits_one_mac", lambda p: True)
         assert "this Mac" in omp._mode_label("/m/x", mode="single")
@@ -2806,7 +2806,7 @@ class TestOmpConfigGetsTheWindowThePairActuallyServes:
         assert "this Mac" in omp._mode_label("/m/x")
 
     def test_use_does_not_warn_about_a_window_it_actually_serves(self, monkeypatch, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         class Ok:
             ok = True
@@ -2831,7 +2831,7 @@ def _bench_omp_module():
     """Load `scripts/bench_omp.py`, which is a script, not an importable module.
 
     It lives outside the package on purpose (the package only ships what
-    `mlxshard` needs at runtime), so the test loads it by path.
+    `shardly` needs at runtime), so the test loads it by path.
     """
     path = Path(__file__).resolve().parents[2] / "scripts" / "bench_omp.py"
     spec = importlib.util.spec_from_file_location("bench_omp", path)
@@ -2922,7 +2922,7 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
     """
 
     def _budget(self, monkeypatch, *, swap, ws_gib=17.76, weights_gib=9.68, mode="shard", kv=8):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(ws_gib * 2**30))
@@ -2957,8 +2957,8 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         Fails at HEAD: `context_budget` has no width handling at all and prices
         8-bit, so the two numbers below are equal instead of 3.55x apart.
         """
-        from mlxshard import models as model_ops
-        from mlxshard import omp
+        from shardly import models as model_ops
+        from shardly import omp
 
         self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single")
         # The real entry point: it is `omp.py:300` that passes no width, so the
@@ -2996,7 +2996,7 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         16 GiB of weights against 17.76 GiB leaves 816,043,786 B of headroom, so
         the KV term is what binds and the width is directly visible in the answer.
         """
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         headroom = int(17.76 * 2**30) - int(16.0 * 2**30) - model_ops.ACTIVATION_RESERVE_BYTES
         fp16 = self._budget(monkeypatch, swap=0.0, weights_gib=16.0, mode="single", kv=0)
@@ -3028,7 +3028,7 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         activation dtype, measured on mlx 0.32.5 at 160 KiB/token in bf16 versus
         320 KiB in fp32 for Qwen3-14B's geometry.
         """
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         layers = ["sliding_attention", "full_attention"] * 12
         (tmp_path / "config.json").write_text(
@@ -3078,7 +3078,7 @@ class TestAWindowIsNotAdvertisedPastTheMemoryTheMachineHas:
         assert fp16 > eight, "derived bf16 width is cheaper than 8-bit: never a cut"
 
     def test_an_unreadable_config_keeps_the_measured_constant(self, tmp_path):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         assert model_ops.kv_bytes_per_token(str(tmp_path)) == model_ops.KV_BYTES_PER_TOKEN_FP16
 
@@ -3093,7 +3093,7 @@ class TestACrashSurvivesTheNextRestart:
     """
 
     def test_the_log_is_appended_not_truncated(self, tmp_path):
-        from mlxshard import shell as shell_mod
+        from shardly import shell as shell_mod
 
         log = tmp_path / "rank1.log"
         log.write_text("the crash we are trying to read\n")
@@ -3108,8 +3108,8 @@ class TestACrashSurvivesTheNextRestart:
 
     def test_rank1_is_launched_unbuffered(self):
         """Its stdout is a pipe; a killed process loses a buffered tail."""
-        from mlxshard import pair
-        from mlxshard.config import Cluster
+        from shardly import pair
+        from shardly.config import Cluster
 
         cmd = pair.rank1_command(Cluster(), "/tmp/model", mode="shard")
         assert "PYTHONUNBUFFERED=1" in cmd
@@ -3127,7 +3127,7 @@ class TestAShardedWindowCannotExceedWhatThePairProved:
     """
 
     def _budget(self, monkeypatch, *, mode, swap=0.0, ws_gib=17.76, weights_gib=9.68):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         monkeypatch.setattr(model_ops, "_context_window", lambda n: 262_144)
         monkeypatch.setattr(model_ops.pair, "local_working_set", lambda: int(ws_gib * 2**30))
@@ -3142,7 +3142,7 @@ class TestAShardedWindowCannotExceedWhatThePairProved:
         return model_ops.context_budget("m", mode=mode)
 
     def test_a_sharded_window_is_capped_at_the_proven_figure(self, monkeypatch):
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         assert self._budget(monkeypatch, mode="shard") == model_ops.SHARD_PREFILL_CEILING
         assert model_ops.SHARD_PREFILL_CEILING < 48_000, "the figure that killed the peer"
@@ -3154,7 +3154,7 @@ class TestAShardedWindowCannotExceedWhatThePairProved:
 
     def test_single_mac_is_not_capped(self, monkeypatch):
         """The cap is about the peer dying, so it must not touch single-Mac serving."""
-        from mlxshard import models as model_ops
+        from shardly import models as model_ops
 
         single = self._budget(monkeypatch, mode="single", weights_gib=7.74)
         assert single > model_ops.SHARD_PREFILL_CEILING or single == 48_000
@@ -3167,11 +3167,11 @@ class TestDoctorDoesNotMistakeTheSshHolderForAServer:
     that holds rank 1 open carries the remote command it is running — so it
     matches `mlx_lm.server` while being `ssh`. Every `doctor` on a working pair
     then printed "2 model servers running — a single-Mac setup expects one" and
-    advised `mlxshard stop`, which would have taken the pair down.
+    advised `shardly stop`, which would have taken the pair down.
     """
 
     def test_the_ssh_holder_is_not_counted(self, monkeypatch):
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli, "_server_pids", lambda: ["100", "200"])
         pids = {
@@ -3185,7 +3185,7 @@ class TestDoctorDoesNotMistakeTheSshHolderForAServer:
         assert cli._check_duplicate_servers() == 0
 
     def test_two_real_servers_still_report(self, monkeypatch, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli, "_server_pids", lambda: ["100", "200"])
         monkeypatch.setattr(cli, "_is_server_process", lambda pid: True)
@@ -3200,7 +3200,7 @@ class TestExposingTheApiIsDeliberate:
     def test_the_default_is_loopback(self, monkeypatch):
         import importlib
 
-        from mlxshard import config as cfg
+        from shardly import config as cfg
 
         monkeypatch.delenv("MLX_API_HOST", raising=False)
         assert importlib.reload(cfg).API_HOST == "127.0.0.1"
@@ -3208,7 +3208,7 @@ class TestExposingTheApiIsDeliberate:
     def test_an_explicit_host_is_honoured(self, monkeypatch):
         import importlib
 
-        from mlxshard import config as cfg
+        from shardly import config as cfg
 
         monkeypatch.setenv("MLX_API_HOST", "0.0.0.0")
         assert importlib.reload(cfg).API_HOST == "0.0.0.0"
@@ -3218,7 +3218,7 @@ class TestExposingTheApiIsDeliberate:
     def test_an_empty_value_falls_back_to_loopback(self, monkeypatch):
         import importlib
 
-        from mlxshard import config as cfg
+        from shardly import config as cfg
 
         monkeypatch.setenv("MLX_API_HOST", "   ")
         assert importlib.reload(cfg).API_HOST == "127.0.0.1"
@@ -3243,7 +3243,7 @@ class TestThePrefillStepIsWhatKillsLargePrompts:
     def test_the_step_is_overridable(self, monkeypatch):
         import importlib
 
-        from mlxshard import pair
+        from shardly import pair
 
         monkeypatch.setenv("MLX_PREFILL_STEP", "128")
         assert importlib.reload(pair).PREFILL_STEP_SIZE == "128"
@@ -3257,8 +3257,8 @@ class TestALowerPrefillStepBuysALargerWindow:
     def _budget(self, monkeypatch, step):
         import importlib
 
-        from mlxshard import models as model_ops
-        from mlxshard import pair as pair_mod
+        from shardly import models as model_ops
+        from shardly import pair as pair_mod
 
         monkeypatch.setenv("MLX_PREFILL_STEP", step)
         importlib.reload(pair_mod)
@@ -3308,16 +3308,16 @@ class TestAgentclientImportSet:
     rest of the suite already loaded and prove nothing.
     """
 
-    FORBIDDEN = ("mlxshard.pair", "mlxshard.sync", "mlxshard.models")
+    FORBIDDEN = ("shardly.pair", "shardly.sync", "shardly.models")
 
     def test_agentclient_never_imports_its_own_callers(self):
         import sys
 
         program = (
             "import sys\n"
-            "import mlxshard.agentclient\n"
+            "import shardly.agentclient\n"
             "print('\\n'.join(sorted(m for m in sys.modules"
-            " if m.startswith('mlxshard'))))\n"
+            " if m.startswith('shardly'))))\n"
         )
         out = subprocess.run(
             [sys.executable, "-c", program], capture_output=True, text=True, timeout=120
@@ -3380,7 +3380,7 @@ class TestOneSpellingOfWhereTheCodeIs:
 
     def test_the_services_and_the_server_launch_agree(self):
         """The plist's PYTHONPATH and the server's must be the same directory."""
-        from mlxshard import agentcli
+        from shardly import agentcli
 
         assert str(agentcli._service_root()) == str(SRC_ROOT)
         env = pair._server_env(Cluster(), "single")
@@ -3398,30 +3398,30 @@ class TestPeerAgentHost:
     """
 
     def test_the_url_wins_when_set(self, monkeypatch):
-        import mlxshard.config as _c
+        import shardly.config as _c
 
         monkeypatch.setattr(_c, "AGENT_URL", "alias.example:8422")
         assert _c.peer_agent_host("james@10.99.0.2") == "alias.example:8422"
 
     def test_a_user_at_host_loses_the_user(self):
-        import mlxshard.config as _c
+        import shardly.config as _c
 
         assert _c.peer_agent_host("james@10.99.0.2") == "10.99.0.2"
 
     def test_a_bare_literal_is_unchanged(self):
-        import mlxshard.config as _c
+        import shardly.config as _c
 
         assert _c.peer_agent_host("10.99.0.2") == "10.99.0.2"
 
     def test_an_empty_peer_falls_back_to_the_configured_one(self, monkeypatch):
-        import mlxshard.config as _c
+        import shardly.config as _c
 
         monkeypatch.setattr(_c, "peer_config", lambda: "someone@10.99.0.9")
         assert _c.peer_agent_host() == "10.99.0.9"
 
     def test_no_peer_configured_is_an_empty_host(self, monkeypatch):
         """Not the string "-" or an exception: callers check for falsy."""
-        import mlxshard.config as _c
+        import shardly.config as _c
 
         monkeypatch.setattr(_c, "peer_config", lambda: "")
         assert _c.peer_agent_host() == ""
@@ -3450,8 +3450,8 @@ class TestPeerAgentHost:
                     and node.args[0].value == "@"
                 ):
                     hits.append(f"{f.name}:{node.lineno}")
-        assert not hits, "use config.peer_agent_host() so MLX_AGENT_URL is honoured: " + ", ".join(
-            hits
+        assert not hits, (
+            "use config.peer_agent_host() so SHARDLY_AGENT_URL is honoured: " + ", ".join(hits)
         )
 
 
@@ -3467,15 +3467,15 @@ class TestTheRunningServerChoosesTheCeiling:
     """
 
     def test_the_live_argv_wins_over_the_configured_value(self, monkeypatch):
-        import mlxshard.cli as _cli
-        from mlxshard import models as model_ops
+        import shardly.cli as _cli
+        from shardly import models as model_ops
 
         monkeypatch.setattr(_cli, "_server_argv", lambda: [])
         assert model_ops._effective_prefill_step("256") == 256
 
     def test_a_running_server_at_128_lifts_the_ceiling(self, monkeypatch):
-        import mlxshard.cli as _cli
-        from mlxshard import models as model_ops
+        import shardly.cli as _cli
+        from shardly import models as model_ops
 
         monkeypatch.setattr(
             _cli,
@@ -3485,8 +3485,8 @@ class TestTheRunningServerChoosesTheCeiling:
         assert model_ops._effective_prefill_step("256") == 128
 
     def test_a_running_server_at_256_keeps_the_lower_ceiling(self, monkeypatch):
-        import mlxshard.cli as _cli
-        from mlxshard import models as model_ops
+        import shardly.cli as _cli
+        from shardly import models as model_ops
 
         monkeypatch.setattr(
             _cli,
@@ -3496,15 +3496,15 @@ class TestTheRunningServerChoosesTheCeiling:
         assert model_ops._effective_prefill_step("128") == 256
 
     def test_a_missing_flag_falls_back_to_the_configured_value(self, monkeypatch):
-        import mlxshard.cli as _cli
-        from mlxshard import models as model_ops
+        import shardly.cli as _cli
+        from shardly import models as model_ops
 
         monkeypatch.setattr(_cli, "_server_argv", lambda: ["python", "-m", "x"])
         assert model_ops._effective_prefill_step("128") == 128
 
     def test_a_non_numeric_setting_is_not_a_crash(self, monkeypatch):
-        import mlxshard.cli as _cli
-        from mlxshard import models as model_ops
+        import shardly.cli as _cli
+        from shardly import models as model_ops
 
         monkeypatch.setattr(
             _cli,
@@ -3524,7 +3524,7 @@ class TestDoctorAsksTheServerToGenerate:
     """
 
     def test_a_hung_pair_is_a_failure(self, monkeypatch, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
         monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: True)
@@ -3532,11 +3532,11 @@ class TestDoctorAsksTheServerToGenerate:
         out = capsys.readouterr().out
         assert "no token in 10s" in out
         assert "rank 1 has died or frozen" in out
-        assert "mlxshard stop && mlxshard serve" in out
-        assert "mlxshard restart" not in out
+        assert "shardly stop && shardly serve" in out
+        assert "shardly restart" not in out
 
     def test_a_generating_pair_passes(self, monkeypatch, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
         monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: False)
@@ -3545,7 +3545,7 @@ class TestDoctorAsksTheServerToGenerate:
 
     def test_nothing_serving_is_not_a_fault(self, monkeypatch, capsys):
         """A stopped model is supposed to be stopped."""
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: False)
         monkeypatch.setattr(
@@ -3556,7 +3556,7 @@ class TestDoctorAsksTheServerToGenerate:
 
     def test_a_busy_pair_is_not_called_hung(self, monkeypatch, capsys):
         """`None` is the ambiguous answer and must not fail a live turn."""
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli.api, "healthy", lambda *a, **k: True)
         monkeypatch.setattr(pair, "is_wedged", lambda *a, **k: None)
@@ -3565,7 +3565,7 @@ class TestDoctorAsksTheServerToGenerate:
 
     def test_doctor_asks_it_only_when_idle(self, monkeypatch):
         """`expect_idle` is the flag that turns a timeout into a verdict."""
-        from mlxshard import cli
+        from shardly import cli
 
         seen: dict = {}
 
@@ -3597,7 +3597,7 @@ class TestIsWedgedTellsHungFromBusy:
     """
 
     def _reply(self, monkeypatch, *, completed, error):
-        from mlxshard import pair as p
+        from shardly import pair as p
 
         monkeypatch.setattr(p.api, "healthy", lambda *a, **k: True)
         monkeypatch.setattr(p.api, "chat", lambda *a, **k: _R(completed=completed, error=error))
@@ -3632,7 +3632,7 @@ class TestServingFlagsReportTheTruth:
     """
 
     def _report(self, monkeypatch, argv, capsys):
-        from mlxshard import cli
+        from shardly import cli
 
         monkeypatch.setattr(cli, "_server_argv", lambda: argv)
         cli._report_serving_flags()
@@ -3675,7 +3675,7 @@ class TestSupervisorClientBind:
 
     def _bind(self, monkeypatch, **kwargs):
         """Capture the address `serve_forever` binds, without serving."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         seen = {}
 
@@ -3717,8 +3717,8 @@ class TestSupervisorClientBind:
 
     def test_the_upstream_stays_pinned_whatever_the_client_bind(self):
         """The raw server must never follow the client's host."""
-        from mlxshard import supervisor as sup
-        from mlxshard.config import CLUSTER_DEFAULT
+        from shardly import supervisor as sup
+        from shardly.config import CLUSTER_DEFAULT
 
         argv = sup._supervised_argv(CLUSTER_DEFAULT, "/tmp/m", 8421, mode="dense")
         assert argv[argv.index("--host") + 1] == "127.0.0.1"
@@ -3734,7 +3734,7 @@ class TestARecordedDefaultThatPointsNowhere:
     """
 
     def _entry(self, name):
-        from mlxshard.registry import ModelEntry
+        from shardly.registry import ModelEntry
 
         return ModelEntry(
             name=name,
@@ -3746,12 +3746,12 @@ class TestARecordedDefaultThatPointsNowhere:
 
     def test_the_omp_block_is_the_documented_second_source(self, monkeypatch, tmp_path):
         """Source 2 existed in the docstring only — it was never implemented."""
-        from mlxshard import supervisor as sup
-        from mlxshard import config
+        from shardly import supervisor as sup
+        from shardly import config
 
         models = {"GLM-4.7-Flash-MLX-4bit": self._entry("GLM-4.7-Flash-MLX-4bit")}
-        monkeypatch.setattr("mlxshard.registry.load_registry", lambda: models)
-        import mlxshard.kinds as _k
+        monkeypatch.setattr("shardly.registry.load_registry", lambda: models)
+        import shardly.kinds as _k
 
         monkeypatch.setattr(_k, "default_name", lambda kind: "")
         provider = tmp_path / "models.yml"
@@ -3764,12 +3764,12 @@ class TestARecordedDefaultThatPointsNowhere:
         assert sup._resident_path().endswith("GLM-4.7-Flash-MLX-4bit")
 
     def test_a_stale_default_is_named_as_stale(self, monkeypatch):
-        from mlxshard import config
-        from mlxshard import supervisor as sup
+        from shardly import config
+        from shardly import supervisor as sup
 
         models = {"A": self._entry("A"), "B": self._entry("B")}
-        monkeypatch.setattr("mlxshard.registry.load_registry", lambda: models)
-        import mlxshard.kinds as _k
+        monkeypatch.setattr("shardly.registry.load_registry", lambda: models)
+        import shardly.kinds as _k
 
         monkeypatch.setattr(_k, "default_name", lambda kind: "Qwen3-8B")
         monkeypatch.setattr(sup, "_model_named_in_omp", lambda: "")
@@ -3803,7 +3803,7 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
         answer is deliberately not kept, so a restart is observed — pinned
         separately below.
         """
-        from mlxshard import cli
+        from shardly import cli
 
         cli._PROBE_SCOPE.clear()
         cli._PROBE_SCOPE_OPEN = True
@@ -3820,7 +3820,7 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
         The advertised window would be derived from a prefill step that is no
         longer running: the stale-config failure C11 exists to prevent.
         """
-        from mlxshard import cli, pair
+        from shardly import cli, pair
 
         port = self._fake_port()
         cli._PROBE_SCOPE_OPEN = False
@@ -3856,7 +3856,7 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
         is a python process whose argv carries `mlx_lm.server` and its own
         `--prefill-step-size` — not a bare socket, whose `ps args` would be the
         pytest command line and would fail the pattern filter itself."""
-        from mlxshard import cli, pair
+        from shardly import cli, pair
 
         port = self._fake_port()
         decoy = self._spawn(
@@ -3885,10 +3885,10 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
         """Fails at HEAD. The supervisor binds `api_port` in its own process and
         the model binds `api_port + 1`; a `comm` filter would let the supervisor
         win and silently drop `--prefill-step-size`."""
-        from mlxshard import cli, pair
+        from shardly import cli, pair
 
         port = self._fake_port()
-        supervisor = self._spawn(["-m", "mlxshard.supervisor", "--idle", "300"])
+        supervisor = self._spawn(["-m", "shardly.supervisor", "--idle", "300"])
         model = self._spawn(
             [
                 "-m",
@@ -3921,10 +3921,10 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
         """Fails at HEAD: with a decoy alive `pgrep`'s first hit was returned;
         the answer must be [] — every consumer handles it, and a wrong argv is
         worse than none."""
-        from mlxshard import cli, pair
+        from shardly import cli, pair
 
         port = self._fake_port()
-        supervisor = self._spawn(["-m", "mlxshard.supervisor", "--idle", "300"])
+        supervisor = self._spawn(["-m", "shardly.supervisor", "--idle", "300"])
         decoy = self._spawn(["-m", "mlx_lm.server", "--prefill-step-size", "999"])
         try:
             monkeypatch.setattr(pair, "_listening_pids", lambda p: [str(supervisor.pid)])
@@ -3939,7 +3939,7 @@ class TestTheProbeFindsTheListenerNotTheFirstPgrepHit:
     def test_the_probe_runs_once_per_port_pair(self, monkeypatch):
         """`cmd_list` asks once per row; two `lsof` per row would make `list`
         slower. The memo is keyed on the port pair, so three reads probe once."""
-        from mlxshard import cli, pair
+        from shardly import cli, pair
 
         port = self._fake_port()
         listener = self._spawn(["-m", "mlx_lm.server", "--prefill-step-size", "64"])

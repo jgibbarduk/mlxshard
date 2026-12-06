@@ -9,7 +9,7 @@ asks the peer for 7.85 GiB when it can afford 6.51, so a gate that hardcodes
 
 import pytest
 
-from mlxshard import models as model_ops
+from shardly import models as model_ops
 
 GIB = 2**30
 

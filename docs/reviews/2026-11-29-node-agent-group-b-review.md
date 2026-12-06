@@ -131,7 +131,7 @@ body larger than the socket buffer resets the connection mid-send, so a 200 beco
 | S4 | Two spellings of the version in one file: `server_version` uses frozen `_VERSION`; `_health` re-calls `_version()` per request. Can drift by construction. | `agent.py:59,127,259` |
 | S5 | **Unauthenticated `ifconfig` fork per request.** `_admit` orders Origin→Host→token; `_host_ok` → `_local_ip_strings` → `pair.local_addresses` → `subprocess.run("ifconfig")`. A LAN client drives process churn with no token. `timeout=10` bounds duration, not thread count; no cap on concurrent handler threads. | security AGENT-RB-001 |
 | S6 | `/reload` — the load-bearing verb of the token lifecycle — has **zero test coverage**, including its subtle documented behaviour: a failed re-read keeps the old token. | none in `test_agent.py` |
-| S7 | `AGENT_URL` is a `host[:port]`, not a URL; the docstring's only working form is `10.99.0.2:8421`, and a `http://…` spelling breaks `HTTPConnection` (Errno 8). A `MLX_PEER` that resolves but is not a literal IP is then 403'd by the Host allowlist and `probe` collapses it to `None` — the natural peer spellings produce a silent empty peer. | verified experimentally |
+| S7 | `AGENT_URL` is a `host[:port]`, not a URL; the docstring's only working form is `10.99.0.2:8421`, and a `http://…` spelling breaks `HTTPConnection` (Errno 8). A `SHARDLY_PEER` that resolves but is not a literal IP is then 403'd by the Host allowlist and `probe` collapses it to `None` — the natural peer spellings produce a silent empty peer. | verified experimentally |
 | S8 | Two weak tests: `test_empty_header_is_401_not_authenticated` asserts `not status == 200` (any non-200 passes); the `server` fixture's `monkeypatch.setattr(agent, "AGENT_TOKEN_FILE", …)` is **inert** because `_Token.load`'s default argument was bound at import. | `test_agent.py` |
 
 ## NOTE (accepted, not fixed here)
@@ -154,10 +154,10 @@ body larger than the socket buffer resets the connection mid-send, so a 200 beco
 
 ## Carried to group C / D
 
-- **S4-arch:** nothing writes `{"peer": …}` to `~/mlx-cluster/config.json`, yet
+- **S4-arch:** nothing writes `{"peer": …}` to `~/shardly-cluster/config.json`, yet
   `peer_config()` reads it — group C's installer needs that writer and one
   convention. Also the plan is internally inconsistent about launchd env: if the
-  plist sets `EnvironmentVariables.MLX_PEER` and env wins, editing the file never
+  plist sets `EnvironmentVariables.SHARDLY_PEER` and env wins, editing the file never
   reaches the daemon, which contradicts "moving the cable does not require a
   reinstall".
 - **Auth core verified sound** — no empty-token, empty-header, ordering or reload

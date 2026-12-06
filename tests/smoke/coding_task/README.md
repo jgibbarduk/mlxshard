@@ -8,7 +8,7 @@ Measured on Qwen3-Coder-30B-A3B-Instruct-3bit (one Mac, 24 GiB): 6 tests green
 after 3 tool turns, ~13s wall.
 
 ```sh
-mlx serve                      # or: mlx use <name>
+shardly serve                  # or: shardly use <name>
 uv run python tests/smoke/coding_task/agent.py
 ```
 

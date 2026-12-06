@@ -11,7 +11,7 @@ Two contracts are pinned here, both of which were live faults:
   `discover` decides, and they are decidable in isolation.
 
 The tests that actually run the serving interpreter are skipped when it is
-absent, like the rest of the suite: `mlxshard` is a `uv tool` install and has no
+absent, like the rest of the suite: `shardly` is a `uv tool` install and has no
 mlx-lm of its own.
 """
 
@@ -24,9 +24,9 @@ import sys
 
 import pytest
 
-from mlxshard import config, discover
-from mlxshard.config import VENV_PY
-from mlxshard.proc import parse_result
+from shardly import config, discover
+from shardly.config import VENV_PY
+from shardly.proc import parse_result
 
 needs_runtime = pytest.mark.skipif(
     not VENV_PY.is_file(), reason=f"needs the serving interpreter at {VENV_PY}"
@@ -50,7 +50,7 @@ class TestAPollutedProbeStillClassifies:
             assert kwargs["capture_output"] is True
             assert kwargs["check"] is False
             return subprocess.CompletedProcess(
-                argv, 0, banner + "MLXSHARD_RESULT " + json.dumps(payload) + "\n", ""
+                argv, 0, banner + "SHARDLY_RESULT " + json.dumps(payload) + "\n", ""
             )
 
         monkeypatch.setattr(config.subprocess, "run", fake_run)
@@ -58,14 +58,14 @@ class TestAPollutedProbeStillClassifies:
 
     def test_the_probe_prints_the_shared_sentinel(self):
         """The child source carries `proc.RESULT_PREFIX`, not a second literal."""
-        assert "RESULT_PREFIX = 'MLXSHARD_RESULT '" in config._CAPABILITIES_PROBE
+        assert "RESULT_PREFIX = 'SHARDLY_RESULT '" in config._CAPABILITIES_PROBE
 
     def test_a_failed_child_is_still_reported_as_missing(self, monkeypatch):
         """The return code still gates: a crash is not a classification."""
 
         def fake_run(argv, **kwargs):
             return subprocess.CompletedProcess(
-                argv, 1, "MLXSHARD_RESULT " + json.dumps({"olmo": {"found": True}}), ""
+                argv, 1, "SHARDLY_RESULT " + json.dumps({"olmo": {"found": True}}), ""
             )
 
         monkeypatch.setattr(config.subprocess, "run", fake_run)
@@ -98,12 +98,20 @@ class TestAPollutedProbeStillClassifies:
             "    def pipeline(self):\n"
             "        pass\n"
         )
+        # `-S` and a cleared PYTHONPATH: without `-S` the interpreter puts
+        # site-packages ahead of the fake, so a REAL installed mlx-lm answers the
+        # `mlx_lm.utils` import and the fake's `models/noisy.py` is then "missing"
+        # -- the test failed on any machine that had mlx-lm installed, for a
+        # reason that had nothing to do with what it checks.
         completed = subprocess.run(
-            [sys.executable, "-c", config._CAPABILITIES_PROBE, "noisy"],
+            [sys.executable, "-S", "-c", config._CAPABILITIES_PROBE, "noisy"],
             capture_output=True,
             text=True,
             check=False,
-            env=dict(os.environ, PYTHONPATH=str(tmp_path)),
+            env={
+                **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+                "PYTHONPATH": str(tmp_path),
+            },
         )
         assert completed.returncode == 0
         # Two independent facts, both required: the stdout really is polluted,

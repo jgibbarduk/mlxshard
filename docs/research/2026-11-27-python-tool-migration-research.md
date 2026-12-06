@@ -134,7 +134,7 @@ There is no official uv guidance for "a tool that shells out to another environm
 prohibitions are that tool envs are isolated and must never be mutated
 (https://docs.astral.sh/uv/concepts/tools/). The clean shape is already half-built here:
 
-1. `target_python` resolved once: `$MLX_PYTHON` → persisted config → `~/mlx-cluster/backends/.../venv312/bin/python`.
+1. `target_python` resolved once: `$MLX_PYTHON` (the pre-rename spelling) → persisted config → `~/shardly-cluster/backends/.../venv312/bin/python`.
 2. Cross a **process boundary** for anything MLX, using the idiom already used for the peer
    (`models.py:415-432`).
 3. `doctor` verifies the interpreter can `import mlx_lm`, and the launch path refuses with the
@@ -182,7 +182,7 @@ Registry status verified directly (`pypi.org/pypi/<n>/json`, `api.github.com/sea
 | `mlx` | **200** | 7110 | **200** | Apple's package **and** Apple's formula (`mlx.launch`, `mlx.distributed_config`) |
 | `mlx-cluster` | **200** | 11 | 404 | unrelated MLX graph library, uploaded 2026-11-26 |
 | `mlxcluster` | 404 | 0 | 404 | visually identical to the taken hyphenated name |
-| **`mlxshard`** | **404** | **0** | **404** | clean on all three; matches repo vocabulary |
+| **`mlxshard`** (the name chosen then; now `shardly`) | **404** | **0** | **404** | clean on all three; matches repo vocabulary |
 | **`mlxpair`** | **404** | **0** | **404** | clean on all three; says "two" |
 | `mlxc` | 404 | 70 | 404 | unpronounceable |
 | `twomac` | 404 | 16 | 404 | no MLX signal |
@@ -232,7 +232,7 @@ See `2026-11-27-cleanup-inventory.md` (agent report) for the full table. Summary
 
 ## Open decisions deferred to the owner
 
-1. **Name** — `mlxshard` (recommended) vs `mlxpair` vs another.
+1. **Name** — `mlxshard` then; since renamed to `shardly`. `mlxpair` was the alternative.
 2. **Image scope** — owner chose "full peer": appears in `list`, gets `pull`/`test`/`use` gates.
    Note this collides with finding 0.3/0.4: the gates assume sharding and a 17.76 GiB budget, so
    image entries need a different gate set and a "stop the LLM first" policy.

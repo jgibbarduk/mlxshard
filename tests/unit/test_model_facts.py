@@ -6,7 +6,7 @@ benchmark cannot disagree about what a model is.
 
 import json
 
-from mlxshard import models as model_ops
+from shardly import models as model_ops
 
 
 def _write(tmp_path, config: dict, weights_gib: float = 1.0, name="m"):
@@ -76,7 +76,7 @@ class TestFacts:
 class TestListTable:
     def test_table_columns(self, tmp_path, monkeypatch):
         """Name, arch, dense/MoE, layers, size, verified — one line per model."""
-        from mlxshard import models as m
+        from shardly import models as m
 
         monkeypatch.setattr(m, "model_dir", lambda name: tmp_path / name)
         monkeypatch.setattr(m, "_models_root", lambda: tmp_path, raising=False)
@@ -99,7 +99,7 @@ class TestListTable:
 
     def test_broken_model_is_reported_not_hidden(self, tmp_path, monkeypatch):
         """A directory with no readable config still appears, marked unknown."""
-        from mlxshard import models as m
+        from shardly import models as m
 
         monkeypatch.setattr(m, "model_dir", lambda name: tmp_path / name)
         monkeypatch.setattr(m, "_models_root", lambda: tmp_path, raising=False)

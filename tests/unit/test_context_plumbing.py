@@ -17,10 +17,10 @@ import json
 
 import pytest
 
-from mlxshard import cli, kinds, pair
-from mlxshard import supervisor as sup
-from mlxshard.config import GATES
-from mlxshard.registry import ModelEntry
+from shardly import cli, kinds, pair
+from shardly import supervisor as sup
+from shardly.config import GATES
+from shardly.registry import ModelEntry
 
 
 def _llm(name: str = "m", path: str = "/tmp/m") -> ModelEntry:
@@ -30,7 +30,7 @@ def _llm(name: str = "m", path: str = "/tmp/m") -> ModelEntry:
 @pytest.fixture()
 def defaults_file(tmp_path, monkeypatch):
     """`defaults.json` in the temp tree, so no test writes the developer's file."""
-    import mlxshard.config as config
+    import shardly.config as config
 
     target = tmp_path / "defaults.json"
     monkeypatch.setattr(config, "DEFAULTS", target)
@@ -73,7 +73,7 @@ class TestUseResolvesTheModeOnce:
             cli, "_warn_if_window_short", lambda name, entry, mode: warnings.append(mode)
         )
         monkeypatch.setattr(cli.pair, "start", lambda *a, **k: started.append(k) or Ok())
-        monkeypatch.setattr("mlxshard.packed.is_packed", lambda p: packed)
+        monkeypatch.setattr("shardly.packed.is_packed", lambda p: packed)
 
         assert cli.cmd_use("m", context=context) == cli.EXIT_OK
         return writes, started, warnings
@@ -134,7 +134,7 @@ class TestTheSupervisorIsToldTheDecision:
 
         seen: list = []
         monkeypatch.setattr(pair, "_serving_mode", lambda p, m, **k: seen.append((m, k)) or "shard")
-        monkeypatch.setattr("mlxshard.packed.is_packed", lambda p: False)
+        monkeypatch.setattr("shardly.packed.is_packed", lambda p: False)
         assert sup._resident_mode("/tmp/m") == "shard"
         assert seen == [("shard", {"context_tokens": 40000})]
 
@@ -148,7 +148,7 @@ class TestTheSupervisorIsToldTheDecision:
         monkeypatch.setattr(
             pair, "_serving_mode", lambda p, m, **k: seen.append((m, k)) or "single"
         )
-        monkeypatch.setattr("mlxshard.packed.is_packed", lambda p: False)
+        monkeypatch.setattr("shardly.packed.is_packed", lambda p: False)
         assert sup._resident_mode("/tmp/m") == "single"
         assert seen == [("", {"context_tokens": None})]
 
@@ -160,7 +160,7 @@ class TestTheSupervisorIsToldTheDecision:
             raise AssertionError("packed weights must not consult the shard policy")
 
         monkeypatch.setattr(pair, "_serving_mode", boom)
-        monkeypatch.setattr("mlxshard.packed.is_packed", lambda p: True)
+        monkeypatch.setattr("shardly.packed.is_packed", lambda p: True)
         assert sup._resident_mode("/tmp/packed") == "single"
 
 
@@ -168,7 +168,7 @@ class TestTheWriterRefusesNonsense:
     """`write_omp_entry(context=-5)` wrote `contextWindow: -5`; `0` wrote `0`."""
 
     def _writer(self, tmp_path, monkeypatch):
-        from mlxshard import omp
+        from shardly import omp
 
         target = tmp_path / "models.yml"
         target.write_text("providers:\n    mlx-shard:\n        baseUrl: x\n")
@@ -190,7 +190,7 @@ class TestTheWriterRefusesNonsense:
         assert "contextWindow" not in target.read_text()
 
     def test_the_message_names_the_value(self):
-        from mlxshard import omp
+        from shardly import omp
 
         with pytest.raises(ValueError, match=r"context must be positive, not -5"):
             omp._advertised_window(_llm(), context=-5)
@@ -209,7 +209,7 @@ class TestTheModeIsResolvedByTheLauncherOnlyForMlxLm:
         monkeypatch.setattr(
             pair, "_serving_mode", lambda p, m, **k: seen.append((p, m, k)) or "shard"
         )
-        monkeypatch.setattr("mlxshard.packed.is_packed", lambda p: False)
+        monkeypatch.setattr("shardly.packed.is_packed", lambda p: False)
         assert cli._start_mode("/tmp/m", "", 40000) == "shard"
         assert seen == [("/tmp/m", "", {"context_tokens": 40000})]
 
@@ -217,5 +217,5 @@ class TestTheModeIsResolvedByTheLauncherOnlyForMlxLm:
         monkeypatch.setattr(
             pair, "_serving_mode", lambda *a, **k: pytest.fail("no policy for packed")
         )
-        monkeypatch.setattr("mlxshard.packed.is_packed", lambda p: True)
+        monkeypatch.setattr("shardly.packed.is_packed", lambda p: True)
         assert cli._start_mode("/tmp/packed", "", 40000) == ""

@@ -11,16 +11,16 @@ RFC 9110, Apple docs).
 ## The finding that mattered: a ceiling read from the wrong source
 
 `models.context_budget` picked the shard prefill ceiling from the **configured**
-`MLX_PREFILL_STEP`, which is read at import time. But the step that decides
+`SHARDLY_PREFILL_STEP`, which is read at import time. But the step that decides
 whether a prefill OOMs is the one the **running server** was started with.
 
-So a process that computed a budget after `MLX_PREFILL_STEP=128` was exported,
+So a process that computed a budget after `SHARDLY_PREFILL_STEP=128` was exported,
 against a server actually started at 256, would advertise the 40,000-token
 step-128 ceiling for a pair whose measured wall is 32,000. That is exactly the
 failure the ceiling exists to prevent — *omp plans a turn the server refuses* —
 and it is silent, because both numbers are individually defensible.
 
-Now the live argv wins. `MLX_PREFILL_STEP=128` and a live `--prefill-step-size
+Now the live argv wins. `SHARDLY_PREFILL_STEP=128` and a live `--prefill-step-size
 128` agree on 24,000 today (swap pressure is the binding cap at 92%).
 
 **The test-suite consequence was its own bug**, and worth recording: four
@@ -33,7 +33,7 @@ that are *about* that function.
 ## Same class one level up: three spellings of "where is the peer's agent"
 
 `sync.py`, `agentcli.py` and `shell.py` each wrote `peer.rsplit("@", 1)[-1]`, and
-**only the sync copy consulted `MLX_AGENT_URL`**. That variable exists for the
+**only the sync copy consulted `SHARDLY_AGENT_URL`**. That variable exists for the
 peer whose name is an ssh alias rather than a literal IP — so it was honoured on
 the token path and silently ignored on the read path, which is every
 cross-machine question. This is verbatim the defect MLXS-21 had just cured for
@@ -104,10 +104,10 @@ back a tree that fails the `lint` task beside it.
 ## Recorded, not fixed
 
 - **Peer-side importability is now load-bearing.** `sync token` runs
-  `from mlxshard import config, launchd, store` on the peer, while the plan said
+  `from shardly import config, launchd, store` on the peer, while the plan said
   the agent needs "no packaging beyond copying `agent.py`". Corrected in the
   plan: the package must be importable there (true of any pair running
-  `mlxshard` on both Macs).
+  `shardly` on both Macs).
 - **Guard blind spots, both latent, neither false-green:** the import guard
   observes a plain `import` only, so a *function-local* back-import from
   `agentclient` would evade it; the `parents[N]` guard does not see

@@ -1,7 +1,7 @@
 # S13 research: supervisor eviction, shutdown, and kill targeting
 
 Phase 0 grounding for the first fix epic of the 2026-12-05 bug hunt.
-Scope: four verified defects in `src/mlxshard/supervisor.py` and `src/mlxshard/pair.py`.
+Scope: four verified defects in `src/shardly/supervisor.py` and `src/shardly/pair.py`.
 
 Every claim below is sourced from a fetched page or a read of the cited repository.
 `[INFERENCE]` marks anything reasoned rather than read.

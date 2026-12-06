@@ -19,7 +19,7 @@ diverged. Reproduced:
 
 ```
 empty agent.token, mode 0600
-  mlxshard agent token  -> "token: …/agent.token (0o600)", rc 0     # certified GOOD
+  shardly agent token  -> "token: …/agent.token (0o600)", rc 0     # certified GOOD
   agent._Token().load() -> False, reason "… is empty"              # daemon REFUSES
 ```
 
@@ -43,7 +43,7 @@ reviewers** (python BLOCKING 2, architect B-D1), which is what made it a confirm
 defect rather than an opinion.
 
 Now: absence of **both** plist and token is the single-Mac OK state; a plist with no
-token is a real fault (`the daemon refuses to start; fix: mlxshard agent install`).
+token is a real fault (`the daemon refuses to start; fix: shardly agent install`).
 
 ### D3 — the "wrote it but launchd refused" diagnostic was duplicated
 

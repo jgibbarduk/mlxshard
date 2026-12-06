@@ -22,9 +22,9 @@ import time
 
 import pytest
 
-from mlxshard import agentclient, api, config
-from mlxshard.config import Cluster
-from mlxshard.supervisor import _await_health, _healthy_once
+from shardly import agentclient, api, config
+from shardly.config import Cluster
+from shardly.supervisor import _await_health, _healthy_once
 
 
 class Hostile:
@@ -225,7 +225,7 @@ class TestAgentClientToken:
 class TestIdleLoopSurvivesAMalformedHealth:
     def test_one_repair_tick_against_a_garbage_listener_does_not_kill_the_thread(self, monkeypatch):
         """`_repair_if_collapsed` -> `_pair_usable` -> `_healthy_once` has no try."""
-        from mlxshard import supervisor as sup
+        from shardly import supervisor as sup
 
         server = Hostile(GARBAGE_STATUS)
         try:

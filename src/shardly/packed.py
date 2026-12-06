@@ -133,7 +133,7 @@ def drafter_for(model_path: str | os.PathLike) -> str:
 
     # Resolve before listing siblings: a model directory may be a symlink into
     # an external store, so the drafter sits beside the *target*, not beside the
-    # link in ~/mlx-cluster/models. Scanning the unresolved parent finds nothing
+    # link in ~/shardly-cluster/models. Scanning the unresolved parent finds nothing
     # and silently drops to serial decoding.
     try:
         resolved = root.resolve()

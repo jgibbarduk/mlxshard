@@ -17,17 +17,17 @@ from pathlib import Path
 
 import pytest
 
-from mlxshard import cli, image, kinds, media, models as models_ops, pair, tts, video
-from mlxshard.config import GATES
-from mlxshard.formatting import (
+from shardly import cli, image, kinds, media, models as models_ops, pair, tts, video
+from shardly.config import GATES
+from shardly.formatting import (
     column_start,
     kind_label,
     kind_table,
     list_table,
     list_widths,
 )
-from mlxshard import registry
-from mlxshard.registry import (
+from shardly import registry
+from shardly.registry import (
     ModelEntry,
     load_registry,
     record_gates,
@@ -236,7 +236,7 @@ def test_list_prints_a_text_table_and_an_image_table(monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_registry", lambda: dict(entries))
     monkeypatch.setattr(registry, "discover", lambda *a, **k: [], raising=False)
     monkeypatch.setattr(cli, "save_registry", lambda *a, **k: None)
-    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: Path("/nonexistent") / name)
+    monkeypatch.setattr("shardly.config.model_dir", lambda name: Path("/nonexistent") / name)
     monkeypatch.setattr(cli, "with_disk", lambda: dict(entries))
     monkeypatch.setattr(models_ops, "model_facts", lambda path: None)
 
@@ -264,7 +264,7 @@ def test_list_renders_one_bad_entry_as_unknown_instead_of_aborting(tmp_path, mon
     monkeypatch.setattr(cli, "with_disk", lambda: dict(entries))
     # Patch the root, not the function: `_entry_dir` must consult the real guard,
     # and `(".").resolve()` has to be the models root for it to fire.
-    monkeypatch.setattr("mlxshard.config.MODELS", tmp_path / "models")
+    monkeypatch.setattr("shardly.config.MODELS", tmp_path / "models")
     monkeypatch.setattr(models_ops, "model_facts", lambda path: None)
     monkeypatch.setattr(cli.pair, "serve_plans", lambda *a, **k: {})
 
@@ -277,7 +277,7 @@ def test_list_renders_one_bad_entry_as_unknown_instead_of_aborting(tmp_path, mon
 def test_list_omits_the_image_table_when_there_is_no_image_model(monkeypatch, capsys):
     entries = {"Qwen3-8B": ModelEntry("Qwen3-8B")}
     monkeypatch.setattr(cli, "with_disk", lambda: dict(entries))
-    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: Path("/nonexistent") / name)
+    monkeypatch.setattr("shardly.config.model_dir", lambda name: Path("/nonexistent") / name)
     monkeypatch.setattr(models_ops, "model_facts", lambda path: None)
 
     cli.cmd_list()
@@ -400,7 +400,7 @@ def test_use_on_an_image_model_never_starts_the_llm_pair(monkeypatch, capsys):
     assert stopped, "the resident LLM must be stopped: the two do not co-fit"
     assert default == {"image": "img"}
     out = capsys.readouterr().out
-    assert 'mlxshard image "<prompt>"' in out
+    assert 'shardly image "<prompt>"' in out
 
 
 def test_refuse_while_serving_sees_a_live_but_unhealthy_server(monkeypatch):
@@ -447,7 +447,7 @@ def test_use_on_an_llm_model_still_starts_the_pair(monkeypatch):
 def test_show_reports_the_gates_its_kind_has(monkeypatch, capsys):
     entry = ModelEntry("img", kind="image", gates={"512": "pass"})
     monkeypatch.setattr(cli, "with_disk", lambda: {"img": entry})
-    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: Path("/nonexistent") / name)
+    monkeypatch.setattr("shardly.config.model_dir", lambda name: Path("/nonexistent") / name)
 
     cli.cmd_show("img")
     out = capsys.readouterr().out
@@ -465,7 +465,7 @@ def test_the_allowlist_matches_a_nested_mflux_pack():
     """Measured: `model*.safetensors` matched 0.01 GB of this pack's 9.28."""
     from fnmatch import fnmatchcase
 
-    from mlxshard.config import MLX_ALLOW_PATTERNS
+    from shardly.config import SHARDLY_ALLOW_PATTERNS
 
     for path in (
         "transformer/0.safetensors",
@@ -473,16 +473,16 @@ def test_the_allowlist_matches_a_nested_mflux_pack():
         "text_encoder/0.safetensors",
         "vae/0.safetensors",
     ):
-        assert any(fnmatchcase(path, p) for p in MLX_ALLOW_PATTERNS), path
+        assert any(fnmatchcase(path, p) for p in SHARDLY_ALLOW_PATTERNS), path
 
 
 def test_a_voice_pack_keeps_its_frontend_lexicon():
     """The pack loads and then fails on the first sentence without it."""
     from fnmatch import fnmatchcase
 
-    from mlxshard.config import MLX_ALLOW_PATTERNS
+    from shardly.config import SHARDLY_ALLOW_PATTERNS
 
-    assert any(fnmatchcase("frontend/en_lexicon.tsv", p) for p in MLX_ALLOW_PATTERNS)
+    assert any(fnmatchcase("frontend/en_lexicon.tsv", p) for p in SHARDLY_ALLOW_PATTERNS)
 
 
 class TestRepoKind:
@@ -530,7 +530,7 @@ def test_pull_skips_the_peer_for_a_one_shot_pack(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "_pull_peer", lambda *a, **k: pytest.fail("no peer copy"))
     monkeypatch.setattr(cli, "load_registry", lambda: {})
     monkeypatch.setattr(cli, "save_registry", lambda models, **kwargs: None)
-    monkeypatch.setattr("mlxshard.config.model_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr("shardly.config.model_dir", lambda name: tmp_path / name)
 
     assert cli.cmd_pull("mflux-community/qwen") == 0
     assert "skipping peer" in capsys.readouterr().err
@@ -874,14 +874,14 @@ class TestSizeParsing:
 
 
 def test_the_tool_env_still_imports_none_of_the_runtimes():
-    """`mlxshard --help` must work on a bare interpreter: mflux, MLX, PIL,
+    """`shardly --help` must work on a bare interpreter: mflux, MLX, PIL,
     libra_tts and ltx_pipelines_mlx are all absent from `uv tool` installs."""
     import subprocess
     import sys
 
     code = (
-        "import sys; import mlxshard.cli, mlxshard.kinds, mlxshard.tts, "
-        "mlxshard.video; "
+        "import sys; import shardly.cli, shardly.kinds, shardly.tts, "
+        "shardly.video; "
         "bad = [m for m in ('mflux', 'mlx', 'PIL', 'libra_tts', "
         "'ltx_pipelines_mlx', 'numpy') if m in sys.modules]; "
         "print(bad); sys.exit(1 if bad else 0)"
