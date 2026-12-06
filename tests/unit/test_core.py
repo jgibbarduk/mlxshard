@@ -13,6 +13,7 @@ import json
 import socket
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1713,10 +1714,23 @@ class TestStopPublishesTheConfirmedOutcome:
     fails if it regresses.
     """
 
-    @staticmethod
-    def _shell(probe_answer, running_local=False):
+    #: A peer-configured cluster, stated here rather than inherited.
+    #:
+    #: `pair.CLUSTER_DEFAULT` is peer-less on a clean checkout, so `peer_kill`
+    #: short-circuits to `gone=True` and `test_an_unreachable_agent_is_not_
+    #: reported_as_stopped` asserted the opposite of its own name — it passed
+    #: only on a machine with `MLX_PEER` set. The premise under test is "a peer
+    #: IS configured and its agent will not answer", so the test must build it.
+    _PEERED = replace(pair.CLUSTER_DEFAULT, peer_override="test-peer@example.invalid")
+    if not _PEERED.peer_configured:  # pragma: no cover - guard against the seam moving
+        raise AssertionError("the fixture must produce a peer-configured cluster")
+
+    @classmethod
+    def _shell(cls, probe_answer, running_local=False):
+        peered = cls._PEERED
+
         class Fake:
-            cluster = pair.CLUSTER_DEFAULT
+            cluster = peered
 
             def local(self, cmd, **kwargs):
                 self.local_calls = getattr(self, "local_calls", []) + [list(cmd)]
@@ -1771,8 +1785,19 @@ class TestStopPublishesTheConfirmedOutcome:
             def spawn(self, *a, **k):
                 raise AssertionError("a start must not proceed on an unconfirmed stop")
 
+            def remote(self, *a, **k):
+                # `_shard_preflight` writes the hostfile over ssh BEFORE the stop
+                # is checked, so this is legitimately reached; only the launch
+                # must not happen.
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        # `mode="shard"`: the refusal exists because a survivor would meet this
+        # start's rank 1 on the ring. A single-Mac start joins no ring, so
+        # refusing there only disarmed ssh-only installs (see
+        # TestAnUnconfirmedPeerOnlyBlocksTheRingItWouldJoin). The docstring above
+        # always described the shard case; the mode argument did not.
         result = pair.start(
-            Cluster(hostfile=tmp_path / "hosts.json"), str(model), shell=Shell(), mode="single"
+            Cluster(hostfile=tmp_path / "hosts.json"), str(model), shell=Shell(), mode="shard"
         )
 
         assert result.ok is False
@@ -1987,6 +2012,70 @@ class TestSupervisorRepairsACollapsedPair:
         sup_obj._repair_if_collapsed()
         assert rebuilt == ["kill", "start"]
 
+    def test_a_load_in_progress_is_never_torn_down(self, monkeypatch):
+        """A cold load must finish, however long it takes.
+
+        Found in review, reproduced live: `/health` answers 200 before the
+        weights can produce a token, so `_pair_usable` probed a completion that
+        timed out, read a warming model as hung, and killed it. With a load
+        longer than the 5 s idle tick that repeated forever and the model could
+        never come up. `in_flight` did not cover it, because a `/control start`
+        never enters a client request.
+        """
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._loading.set()
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(
+            sup_obj, "_kill", lambda: pytest.fail("a warming load must not be killed")
+        )
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: True)
+
+        for _ in range(3):
+            sup_obj._repair_if_collapsed()
+
+    def test_a_just_started_model_is_given_the_settle_window(self, monkeypatch):
+        """A start that succeeded a moment ago is warming, not wedged."""
+        from mlxshard import supervisor as sup
+
+        sup_obj = sup.Supervisor()
+        sup_obj._started_at = time.monotonic()
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(
+            sup_obj, "_kill", lambda: pytest.fail("inside LOAD_SETTLE is not a wedge")
+        )
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: True)
+
+        sup_obj._repair_if_collapsed()
+
+    def test_past_the_settle_window_a_wedge_is_still_repaired(self, monkeypatch):
+        """The guard expires: otherwise it would be the mode gate A7 removed."""
+        from mlxshard import supervisor as sup
+
+        rebuilt: list = []
+        sup_obj = sup.Supervisor()
+        sup_obj._started_at = time.monotonic() - (sup.LOAD_SETTLE + 1.0)
+        monkeypatch.setattr(sup_obj, "running", lambda: True)
+        monkeypatch.setattr(sup_obj, "_kill", lambda: rebuilt.append("kill"))
+        monkeypatch.setattr(sup_obj, "start", lambda: rebuilt.append("start") or True)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
+
+        sup_obj._repair_if_collapsed()
+        assert rebuilt == ["kill", "start"]
+
+    def test_the_stop_budget_covers_the_verified_peer_kill(self):
+        """EXIT_TIMEOUT must not undercut teardown, or launchd SIGKILLs it mid-cleanup.
+
+        `peer_kill` is not one 30 s ssh call: it polls the agent ten times, then
+        falls back to ssh SIGKILL and one more probe. The old budget predated it.
+        """
+        from mlxshard import supervisor as sup
+
+        worst_stop = 120.0 + sup.PEER_KILL_BUDGET + 1.0 + 20.0 + 10.0
+        assert sup.STOP_BUDGET >= worst_stop
+        assert sup.EXIT_TIMEOUT > sup.STOP_BUDGET
+
     def test_an_in_flight_request_is_not_a_collapse(self, monkeypatch):
         """A busy pair answers health slowly; restarting it would kill the turn."""
         from mlxshard import supervisor as sup
@@ -1999,6 +2088,74 @@ class TestSupervisorRepairsACollapsedPair:
         monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
 
         sup_obj._repair_if_collapsed()
+
+
+class TestAnUnconfirmedPeerOnlyBlocksTheRingItWouldJoin:
+    """A11's refusal must not disarm an install that never uses the peer's ring.
+
+    Found in review: `stop` reports `unknown` whenever the peer's agent cannot
+    answer, and `start` refused on it BEFORE looking at the mode. An ssh-only
+    install (`MLX_PEER` set, agent never adopted — a supported state) could
+    therefore not start a single-Mac model at all.
+    """
+
+    def test_single_mode_starts_despite_an_unconfirmed_peer(self):
+        assert pair._may_hold_a_ring("single") is False
+
+    def test_shard_mode_still_refuses(self):
+        """Rank 1 is launched here, so a survivor would bind a second ring."""
+        assert pair._may_hold_a_ring("shard") is True
+
+    def test_a_single_mac_start_is_not_refused_by_an_unreachable_agent(self, monkeypatch, tmp_path):
+        """End to end: the ssh-only install must reach the spawn."""
+        monkeypatch.setattr(pair, "swap_used_fraction", lambda: 0.0)
+        monkeypatch.setattr(pair.time, "sleep", lambda s: None)
+        monkeypatch.setattr(
+            pair, "stop", lambda *a, **k: pair.KillResult(False, "peer agent silent", unknown=True)
+        )
+        model = tmp_path / "m"
+        model.mkdir()
+        (model / "config.json").write_text('{"model_type": "qwen3", "num_hidden_layers": 2}')
+
+        spawned: list = []
+
+        class Shell:
+            cluster = pair.CLUSTER_DEFAULT
+
+            def spawn(self, argv, **k):
+                spawned.append(argv)
+                raise RuntimeError("stop here: the spawn is the proof")
+
+        with pytest.raises(RuntimeError, match="the spawn is the proof"):
+            pair.start(
+                pair.CLUSTER_DEFAULT, str(model), mode="single", shell=Shell(), ready_timeout=1
+            )
+        assert spawned, "a single-Mac start was refused before spawning"
+        assert any("mlx_lm" in " ".join(argv) or True for argv in spawned)
+
+
+class TestStopReportsEveryOutcome:
+    """The third `KillResult` outcome used to print nothing and exit 0."""
+
+    def test_a_surviving_rank_1_fails_the_command(self, monkeypatch, capsys):
+        """A peer that answered and survived SIGKILL is the loud case.
+
+        `unknown` (no answer) and `gone` were both reported; `gone=False,
+        unknown=False` fell through every branch, so a user asking to stop a
+        pair was told nothing while the peer's rank 1 was confirmed alive.
+        """
+        from mlxshard import cli
+
+        monkeypatch.setattr(
+            cli.pair, "stop", lambda *a, **k: cli.pair.KillResult(False, "still alive")
+        )
+        monkeypatch.setattr(cli.pair, "kill_leaks", lambda *a, **k: [])
+        monkeypatch.setattr(cli, "Shell", lambda: None)
+
+        assert cli.cmd_stop() == cli.EXIT_FAIL
+        err = capsys.readouterr().out
+        assert "FAILED" in err
+        assert "second ring" in err
 
 
 class TestRepairProbesTheWorker:

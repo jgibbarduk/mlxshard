@@ -59,7 +59,25 @@ STARTUP_TIMEOUT = 300.0
 #: stop:  `pair.stop` -> `Shell.local` pkill (default 120) + `peer_kill`
 #:        (30) + `time.sleep(1)` + `terminate/wait(20)` + possible `kill/wait(10)`.
 START_BUDGET = 2 * STARTUP_TIMEOUT + 60.0
-STOP_BUDGET = 120.0 + 30.0 + 1.0 + 20.0 + 10.0
+
+#: How long after `start()` reports healthy the repair is still suppressed.
+#:
+#: `/health` answers 200 before the weights are ready to produce a token, so the
+#: instant `start()` returns is the LEAST safe moment to probe: a one-token
+#: completion times out, `_pair_usable` reads that as hung, and the repair kills
+#: a load that was still warming. A minute is above the warmup this pair showed
+#: once health answered, and well below the wedge the repair exists for.
+LOAD_SETTLE = 60.0
+
+#: stop: `pair.stop` -> `Shell.local` pkill (default 120) + `peer_kill`.
+#:
+#: `peer_kill` is NOT one 30 s ssh call any more: it sends the kill, then polls
+#: the peer's agent up to ten times at 0.5 s, then falls back to ssh SIGKILL
+#: (30 s) and one more probe (30 s) — 95 s worst case. The budget has to follow,
+#: or `EXIT_TIMEOUT` undercuts teardown and launchd SIGKILLs the supervisor
+#: mid-cleanup, which is the orphaning `EXIT_TIMEOUT` exists to prevent.
+PEER_KILL_BUDGET = 30.0 + 10 * 0.5 + 30.0 + 30.0
+STOP_BUDGET = 120.0 + PEER_KILL_BUDGET + 1.0 + 20.0 + 10.0
 
 #: What launchd's `ExitTimeOut` must be for this job. Derived from `STOP_BUDGET`
 #: plus a minute of margin, because launchd SIGKILLs the job when it expires: the
@@ -227,6 +245,10 @@ class Supervisor:
         self._evictions = 0
         self._starts = 0
         self._repairs = 0
+        #: True for the whole duration of `start()`, waits included.
+        self._loading = threading.Event()
+        #: When the last successful `start()` returned. 0.0 when never.
+        self._started_at = 0.0
 
     # -- model lifecycle ---------------------------------------------------
 
@@ -270,9 +292,14 @@ class Supervisor:
             log_path = SUPERVISED_LOG
 
             argv = _supervised_argv(self.cluster, path, self.upstream, mode=mode)
-            self._process = shell.spawn(
-                argv, log_path=log_path, env=_server_env(self.cluster, mode)
-            )
+            self._loading.set()
+            try:
+                self._process = shell.spawn(
+                    argv, log_path=log_path, env=_server_env(self.cluster, mode)
+                )
+            except Exception:
+                self._loading.clear()
+                raise
             self._starts += 1
 
         if mode == "shard":
@@ -290,11 +317,15 @@ class Supervisor:
                 )
             shell.remote_detached(rank1_command(self.cluster, path, mode=mode), timeout=60)
 
-        if not _await_health(self.upstream, STARTUP_TIMEOUT, self._stopping):
-            self._kill()
-            raise RuntimeError(
-                f"model did not become healthy within {STARTUP_TIMEOUT:.0f}s; see {log_path}"
-            )
+        try:
+            if not _await_health(self.upstream, STARTUP_TIMEOUT, self._stopping):
+                self._kill()
+                raise RuntimeError(
+                    f"model did not become healthy within {STARTUP_TIMEOUT:.0f}s; see {log_path}"
+                )
+        finally:
+            self._loading.clear()
+        self._started_at = time.monotonic()
         return True
 
     def _kill(self) -> None:
@@ -383,6 +414,28 @@ class Supervisor:
             self._probe_cluster(), probe_timeout=REPAIR_PROBE_TIMEOUT, expect_idle=True
         )
 
+    def _settling(self) -> bool:
+        """Whether a load is still warming, making the liveness probe a lie.
+
+        Two windows, because a load has two halves in this process:
+
+        * `_loading` — `start()` is inside its waits. A `/control start` runs
+          here with `in_flight` at 0, so the repair saw a live process, probed
+          a completion the server could not answer yet, called it hung, and
+          killed the load. On a model that takes longer than the 5 s idle tick
+          to load, that restarted forever and never finished.
+        * `LOAD_SETTLE` after `start()` returned — `/health` answers 200 before
+          the weights can produce a token, so the instant a start succeeds is
+          the worst moment to probe.
+
+        This is not a mode gate: it protects single-Mac and sharded loads alike,
+        and it expires. Past it, a model that still cannot produce a token is
+        the wedge the repair exists for.
+        """
+        if self._loading.is_set():
+            return True
+        return bool(self._started_at) and time.monotonic() - self._started_at < LOAD_SETTLE
+
     def _repair_if_collapsed(self) -> None:
         """Restart a live-but-unusable model, in ANY mode. Never raises.
 
@@ -421,6 +474,8 @@ class Supervisor:
         froze mid-generation stayed wedged until something else restarted it.
         """
         if not self.running():
+            return
+        if self._settling():
             return
         with self.idle.lock:
             if self.idle.in_flight:

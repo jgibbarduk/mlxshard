@@ -1079,6 +1079,13 @@ def cmd_stop() -> int:
         print(
             "  the peer may still hold the ring; check it with: ssh <peer> pgrep -fl mlx_lm.server"
         )
+    elif not result.gone:
+        # The third outcome, and the loudest one: the kill was sent, the peer
+        # answered, and its rank 1 survived SIGKILL. Printing nothing here said
+        # "stopped" to a user whose peer is demonstrably still holding the ring.
+        print(f"FAILED: {result.detail}")
+        print("  rank 1 is still alive on the peer; a start now would bind a second ring")
+        return EXIT_FAIL
     return EXIT_OK
 
 

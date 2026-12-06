@@ -359,6 +359,23 @@ def peer_kill(shell: Shell | None = None) -> KillResult:
     return KillResult(True, "rank 1 is gone")
 
 
+def _may_hold_a_ring(mode: str) -> bool:
+    """Whether an unconfirmed peer could be holding the ring this start needs.
+
+    `KillResult.unknown` means "the peer's agent did not answer", which is only a
+    reason to refuse a start when the peer could be holding a rank 1.
+
+    Only `mode == "shard"` makes the peer's rank 1 matter: that is the one mode
+    where this process launches rank 1 and forms a ring, so a survivor would meet
+    the new one there and bind a second ring. A single-Mac start never launches a
+    peer process and never joins a ring, so an unreachable peer cannot conflict
+    with it — and refusing there made a supported install (`MLX_PEER` set, agent
+    never adopted) unable to start any model at all. A stale local holder is
+    still caught by the ring-port check that follows.
+    """
+    return mode == "shard"
+
+
 def peer_start(
     shell: Shell | None = None, *, model_path: str = "", mode: str = "shard"
 ) -> StartResult:
@@ -1187,8 +1204,14 @@ def start(
     _warn_swap(swap_used_fraction())
 
     stopped = stop(shell)
-    if stopped.unknown:
+    if stopped.unknown and _may_hold_a_ring(mode):
         return StartResult(False, _unconfirmed_stop_detail(stopped), time.time() - started)
+    if stopped.unknown:
+        # A peer whose agent was never adopted is an ssh-only install: `start`
+        # does not launch rank 1 there, so nothing this process began can be
+        # holding the ring, and refusing would block a supported configuration
+        # on nothing. The ring-port check below still catches a stale holder.
+        log(f"peer state unconfirmed ({stopped.detail}); no agent is adopted, continuing")
 
     # A previous run's rank 0 can survive a kill long enough to keep 5555 bound;
     # MLX then fails with `Couldn't bind socket (error: 49)` and the message
