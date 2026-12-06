@@ -254,11 +254,11 @@ class _Upstream(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _one_shot(supervisor) -> bytes:
+def _one_shot(supervisor, path: str = "/health") -> bytes:
     """Run `handle_connection` against a client socket and return the raw reply."""
     client, server = _pair()
     try:
-        _send_request(client, method="GET", path="/health", headers={})
+        _send_request(client, method="GET", path=path, headers={})
         handler = threading.Thread(
             target=sup.handle_connection, args=(server, supervisor), daemon=True
         )
@@ -297,6 +297,24 @@ class TestHealthNeverLoads:
         assert supervisor.idle.last_activity == before, (
             "a health poll is not use; counting it would defeat idle eviction"
         )
+
+    def test_models_with_no_child_answers_503_and_does_not_start(self):
+        """`ps` asks `/v1/models`, and must not load 15.7 GiB to find out.
+
+        Found in review: only `/health` was exempted, but `cli._served_model_name`
+        dials `/v1/models`, which `ps` reaches whenever ANY process is alive --
+        including the live-but-unhealthy state `ps` exists to diagnose. So `ps`
+        cold-started the model and then reported "unknown" after its 5 s timeout.
+        The finding named both paths; this is the second one.
+        """
+        supervisor = _DeadSupervisor()
+        before = supervisor.idle.last_activity
+        response = _one_shot(supervisor, path="/v1/models")
+        head, _, remainder = response.partition(b"\r\n\r\n")
+        assert b"503 Service Unavailable" in head
+        assert "no model is loaded" in json.loads(remainder)["error"]["message"]
+        assert supervisor.starts == 0, "reading the model list is not a request to load"
+        assert supervisor.idle.last_activity == before
 
     def test_health_with_a_live_child_passes_the_upstream_answer_through(self):
         """The 200 pass-through is preserved: a sharded pair with a dead rank 1

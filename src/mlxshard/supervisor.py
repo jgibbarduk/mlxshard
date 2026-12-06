@@ -733,8 +733,8 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
         )
         return
 
-    if _is_health_request(path):
-        _answer_health(conn, supervisor, method, body)
+    if _is_metadata_request(path):
+        _answer_metadata(conn, supervisor, method, path, headers, body)
         return
 
     supervisor.idle.begin()
@@ -757,27 +757,50 @@ def handle_connection(conn: socket.socket, supervisor: Supervisor) -> None:
     _write_response(conn, status, response_headers, payload)
 
 
-def _is_health_request(path: str) -> bool:
-    """Whether this request addresses `/health`, whatever its method.
+#: Read-only metadata paths that must not load the model to answer.
+#:
+#: `/health` is polled by every liveness check, and `/v1/models` is asked by
+#: `cli._served_model_name`, which `ps` reaches whenever ANY process is alive —
+#: including the live-but-unhealthy state `ps` exists to diagnose. Exempting only
+#: `/health` left that path cold-starting a 15.7 GiB load and then reporting
+#: "unknown" after its 5 s timeout, which is the same bug the health exemption
+#: fixed, one URL over. The finding named both paths.
+_RESIDENT_METADATA_PATHS = ("/health", "/v1/models")
+
+
+def _is_metadata_request(path: str) -> bool:
+    """Whether this request addresses a path that must not load the model.
 
     Same shape as `control.is_control_request`: the query string is not part of
     the path, and a trailing slash still names the same resource.
     """
-    return path.split("?", 1)[0].rstrip("/") == "/health"
+    return path.split("?", 1)[0].rstrip("/") in _RESIDENT_METADATA_PATHS
 
 
-def _answer_health(conn: socket.socket, supervisor: Supervisor, method: str, body: bytes) -> None:
-    """Answer `/health` without ever starting the model.
+def _answer_metadata(
+    conn: socket.socket,
+    supervisor: Supervisor,
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    body: bytes,
+) -> None:
+    """Answer a read-only metadata path without ever starting the model.
 
     When a child is running its own answer is forwarded, because that is the only
     honest readiness signal: a sharded pair whose rank 1 died still has a live
-    rank 0, and the upstream reports that as 503. When nothing is loaded this
-    answers 503 itself — never `start()`.
+    rank 0, and the upstream reports that as 503 — and `ps` needs the real model
+    list, not an empty one. When nothing is loaded this answers 503 itself —
+    never `start()`.
+
+    The idle answer is a 503 rather than an empty 200 list because "no model is
+    loaded" is the same fact for both paths, and a client that reads an empty
+    model list cannot tell it from a broken server.
     """
     if supervisor.running():
         try:
             status, response_headers, payload = forward(
-                method, "/health", {}, body, supervisor.upstream
+                method, path, headers, body, supervisor.upstream
             )
         except Exception as exc:  # noqa: BLE001 - a proxy must answer, not crash
             status, response_headers = 503, [("Content-Type", "application/json")]
