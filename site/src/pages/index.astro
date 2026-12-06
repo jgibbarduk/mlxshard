@@ -103,7 +103,7 @@ const docs = [
               <span>terminal</span>
               <button class="copy" data-copy={install} type="button">copy</button>
             </div>
-            <pre><span class="c"># the tool itself: no MLX, no torch, ~2 dependencies</span>
+            <pre><span class="c"># the tool env stays small; MLX lives in the serving venv</span>
 <span class="p">$</span> uv tool install git+https://gitlab.com/devbytesuk/shardly
 <span class="p">$</span> shardly install   <span class="c"># venv, agent, autostart, doctor</span></pre>
           </div>
@@ -187,7 +187,7 @@ generate: <span class="good">one token in reply</span></pre>
       <section>
         <div class="wrap">
           <p class="kicker">Two Macs, one model</p>
-          <h2>Sharding is for models that do not fit one Mac.</h2>
+          <h2>Sharding is for models that do not fit one Mac, and for prompts long enough to pay for it.</h2>
           <p class="section-lede">
             A 16.9 GB checkpoint does not load into a 16 GiB Mac. Sharded across a 24 GiB and a
             16 GiB machine it runs, costing about a fifth of decode speed, because every token

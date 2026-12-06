@@ -22,9 +22,9 @@ is too large for one Mac.
 
 **One model is resident at a time.**
 
-Loading a second needs both sets of weights in memory, which fails inside Metal. That is
-not a policy choice to work around; it is the reason `use` restarts the server rather than
-switching models in-process, and the reason the model id is always `default_model`.
+Loading a second needs both sets of weights in memory, which fails inside Metal. `use`
+therefore restarts the server rather than switching models in-process, and the model id is
+always `default_model`.
 
 ## Why upstream `mlx_lm.server`
 
