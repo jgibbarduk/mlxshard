@@ -60,6 +60,7 @@ from .registry import (
 )
 from .shell import Shell, log
 
+
 def _cmd() -> str:
     """The name this process was invoked as: `shardly` or `mlxshard`.
 
