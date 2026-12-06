@@ -206,15 +206,19 @@ def pull_to_peer(names: list[str], shell: Shell) -> int:
             log(f"{name}: no repo id recorded, cannot pull — use sync:mirror")
             continue
         from .cli import _pull_peer  # the peer-side downloader, one definition
-        from .models import PullPlan
+        from .models import plan_pull
 
-        plan = PullPlan(
-            repo=entry.repo,
-            name=entry.name,
-            revision=entry.revision,
-            total_bytes=0,
-            free_bytes=0,
-        )
+        # A REAL plan, not a stub with an empty file list. `_pull_peer` sends
+        # `plan.files` when it has them, and `files=()` silently falls back to
+        # the glob allowlist -- which downloads every quantisation in the repo
+        # instead of the one model the peer needs. Planning here also prices the
+        # selection against the peer's free space, which the stub's zeros could
+        # not. A repo that cannot be sized raises, and that is reported per name.
+        try:
+            plan = plan_pull(entry.repo, name=entry.name, revision=entry.revision)
+        except (ValueError, OSError) as exc:
+            log(f"{name}: cannot plan the peer pull: {exc}")
+            continue
         log(f"{name}: pulling {entry.repo} on the peer")
         if _pull_peer(plan):
             done += 1

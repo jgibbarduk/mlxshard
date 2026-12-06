@@ -227,14 +227,24 @@ def _pull_peer(plan) -> bool:
     has no shell for it to be interpreted by, which is the same seam `image.py`
     and `tts.py` already use for their child programs.
     """
+    # `plan.files` is the EXACT file list the local pull priced and chose; the
+    # glob allowlist is only its fallback for when the tree listing failed. This
+    # used to send the allowlist unconditionally, so the peer downloaded every
+    # `*.safetensors` / `*.npz` in the repo while this Mac downloaded the subset
+    # `select_files` picked -- different bytes on each machine, and for a repo
+    # carrying several quantisations, more than the model needs. C3.
     from .config import MLX_ALLOW_PATTERNS
 
-    patterns = ", ".join(repr(pat) for pat in MLX_ALLOW_PATTERNS)
+    if plan.files:
+        selection = "allow_patterns=" + repr(list(plan.files))
+    else:
+        patterns = ", ".join(repr(pat) for pat in MLX_ALLOW_PATTERNS)
+        selection = f"allow_patterns=[{patterns}]"
     program = (
         "from huggingface_hub import snapshot_download\n"
         f"snapshot_download({plan.repo!r}, revision={plan.revision or None!r},\n"
         f"                local_dir={str(model_dir(plan.name))!r},\n"
-        f"                allow_patterns=[{patterns}])\n"
+        f"                {selection})\n"
     )
     res = Shell().remote(
         f"{CLUSTER_DEFAULT.peer_python()} -",

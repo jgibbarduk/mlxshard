@@ -319,3 +319,47 @@ def test_prune_dry_run_reports_a_refusal_without_sending_anything(prune_env):
     assert sync.prune_peer([""], shell, dry_run=True) == 0
     assert shell.deleted == []
     assert sync.removed_names() == []
+
+
+class TestPeerPullUsesTheChosenFiles:
+    """C3: the peer downloaded the whole allowlist, not the plan's file set.
+
+    `plan_pull` prices and selects an exact list; the peer used to be sent the
+    glob allowlist unconditionally, so for a repo carrying several
+    quantisations it fetched more than the model needs and different bytes from
+    this Mac.
+    """
+
+    def _run(self, monkeypatch, files):
+        from mlxshard import cli
+        from mlxshard.models import PullPlan
+
+        sent: dict[str, str] = {}
+
+        class Shell:
+            def remote(self, command, timeout=0, stdin=None):
+                sent["program"] = stdin or ""
+                return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        monkeypatch.setattr(cli, "Shell", Shell)
+        plan = PullPlan(
+            repo="me/Foo",
+            name="Foo",
+            revision="abc",
+            total_bytes=0,
+            free_bytes=0,
+            files=files,
+        )
+        assert cli._pull_peer(plan) is True
+        return sent["program"]
+
+    def test_the_peers_download_is_the_chosen_files_not_the_glob_allowlist(self, monkeypatch):
+        program = self._run(monkeypatch, ("config.json", "model-00001.safetensors"))
+        assert "allow_patterns=['config.json', 'model-00001.safetensors']" in program
+        # The glob fallback must not appear when an exact list exists.
+        assert "*.safetensors" not in program
+        assert "*.npz" not in program
+
+    def test_an_unplanned_pull_still_falls_back_to_the_allowlist(self, monkeypatch):
+        program = self._run(monkeypatch, ())
+        assert "*.safetensors" in program
