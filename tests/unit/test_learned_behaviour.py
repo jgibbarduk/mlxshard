@@ -2313,6 +2313,31 @@ class TestOmpAdvertisesTheServableWindow:
         entry = self._entry(tmp_path, model_type="qwen3")
         assert omp.omp_context_window(entry) == 32768
 
+    def test_an_unknown_window_is_still_capped_by_the_pair_wall(self, tmp_path, monkeypatch):
+        """An unreadable config does not make the PAIR's limit unknown (C20).
+
+        The flat 32768 this falls back to sat 768 tokens past the proven step-256
+        ceiling of 32,000 for a sharded model: not catastrophic, because the
+        failure is loud, but a window the pair cannot hold.
+        """
+        from shardly import models, omp, pair
+
+        monkeypatch.setattr(pair, "local_working_set", lambda: 0)
+        monkeypatch.setattr(pair, "weights_bytes", lambda p: 0)
+        monkeypatch.setattr(models, "prefill_ceiling", lambda mode: 24000)
+        entry = self._entry(tmp_path, model_type="qwen3")
+        assert omp.omp_context_window(entry, mode="shard") == 24000
+
+    def test_single_mode_keeps_the_conservative_default(self, tmp_path, monkeypatch):
+        """`prefill_ceiling` answers 0 for single mode — no pair term applies."""
+        from shardly import models, omp, pair
+
+        monkeypatch.setattr(pair, "local_working_set", lambda: 0)
+        monkeypatch.setattr(pair, "weights_bytes", lambda p: 0)
+        monkeypatch.setattr(models, "prefill_ceiling", lambda mode: 0)
+        entry = self._entry(tmp_path, model_type="qwen3")
+        assert omp.omp_context_window(entry, mode="single") == 32768
+
     def test_an_entry_with_a_custom_path_uses_that_path(self, tmp_path):
         """`mlx pull --name` and hand-placed models record `entry.path`, which
         need not be the registry-derived directory. Reading the config from the

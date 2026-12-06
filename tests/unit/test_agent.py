@@ -887,3 +887,47 @@ class TestTheRelayPresentsTheAdmittedBytes:
         response = server.request("POST", "/start", token="test-token-123")
         assert response.status == 200
         assert seen[0]["bearer"] == "test-token-123"
+
+
+class TestThePeerProcessesEndpointFiltersToServers:
+    """MLXS-65: a wrapper must not count as a server on the PEER.
+
+    Rank 1 is launched as `ssh <peer> ... mlx_lm.server ...`, so the ssh client
+    matches the server pattern. The local half learned to keep only python
+    processes; the peer's `/processes` answer did not, so `peer_kill` waited out
+    all ten retries and reported "still running after SIGKILL".
+    """
+
+    def _answer(self, monkeypatch, pattern, filtered, raw):
+        from shardly import agent, pair
+
+        seen = {}
+
+        def fake_filtered(*a, **k):
+            seen["filtered"] = True
+            return [(p, 0.0, "") for p in filtered]
+
+        def fake_raw(p):
+            seen["raw"] = True
+            return [str(p) for p in raw]
+
+        monkeypatch.setattr(pair, "_local_server_pids", fake_filtered)
+        monkeypatch.setattr(pair, "local_pids", fake_raw)
+
+        handler = agent.AgentHandler.__new__(agent.AgentHandler)
+        handler._send = lambda code, payload: seen.update(payload=payload)
+        handler._processes({"pattern": [pattern]})
+        return seen
+
+    def test_the_server_pattern_is_filtered(self, monkeypatch):
+        from shardly import config
+
+        seen = self._answer(monkeypatch, config.SERVER_PATTERN, filtered=[200], raw=[100, 200])
+        assert seen["payload"]["pids"] == ["200"]
+        assert "filtered" in seen
+
+    def test_a_diagnostic_pattern_is_answered_unfiltered(self, monkeypatch):
+        """`shardly doctor` asks other patterns; "nothing matches that" is the answer."""
+        seen = self._answer(monkeypatch, "some-other-thing", filtered=[], raw=[7])
+        assert seen["payload"]["pids"] == ["7"]
+        assert "raw" in seen

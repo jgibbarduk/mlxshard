@@ -328,7 +328,13 @@ def omp_context_window(entry: ModelEntry, *, mode: str = "") -> int:
 
     trained = context_window(path)
     if not trained:
-        return 32768
+        # No readable config, so the model's own window is unknown. The PAIR's
+        # wall is not unknown, though: a sharded model dies at the same prefill
+        # whatever its config says, and the old flat 32768 sat 768 tokens past
+        # the proven step-256 ceiling of 32,000 — in the fail-loud direction, but
+        # still a window the pair cannot hold. Use the pair figure when there is
+        # one, and only fall back to a conservative constant when there is not.
+        return models.prefill_ceiling(mode) or 32768
 
     servable = models.context_budget(path, mode=mode)
     # context_budget falls back to min(target, window) when it cannot measure

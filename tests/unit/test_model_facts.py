@@ -110,3 +110,51 @@ class TestListTable:
         rows = m.list_rows()
         assert [r["name"] for r in rows] == ["broken"]
         assert rows[0]["kind"] == "unknown"
+
+
+class TestANonLlmPackHasFacts:
+    """`list` showed kind=unknown for packs whose runtime `kinds` could name.
+
+    `model_facts` only read `config.json`, which an mflux or LTX pack does not
+    have, so a perfectly identifiable model was reported as unknown and could not
+    be gated or served by kind.
+    """
+
+    def _pack(self, tmp_path, kind):
+        """A directory whose artifacts make `kinds.kind_of_path` say `kind`."""
+        d = tmp_path / f"{kind}-pack"
+        d.mkdir()
+        (d / "transformer").mkdir()
+        (d / "transformer" / "0.safetensors").write_bytes(b"x" * 2048)
+        if kind == "image":
+            (d / "model_index.json").write_text('{"_class_name": "QwenImage21Pipeline"}')
+        return d
+
+    def test_an_image_pack_is_named_not_unknown(self, tmp_path, monkeypatch):
+        from shardly import kinds, models
+
+        d = self._pack(tmp_path, "image")
+        monkeypatch.setattr(kinds, "kind_of_path", lambda p: "image")
+        facts = models.model_facts(d)
+        assert facts is not None
+        assert facts.arch == "image pack"
+        assert facts.layers == 0
+
+    def test_a_pack_weight_size_is_recursive(self, tmp_path, monkeypatch):
+        """An mflux pack keeps weights below the top level; a flat glob reads 0."""
+        from shardly import kinds, models
+
+        d = self._pack(tmp_path, "image")
+        monkeypatch.setattr(kinds, "kind_of_path", lambda p: "image")
+        facts = models.model_facts(d)
+        assert facts is not None
+        assert facts.gib > 0, "a nested pack must not price as 0 B"
+
+    def test_a_directory_that_is_no_kind_at_all_is_still_unknown(self, tmp_path, monkeypatch):
+        """Debris must not be reported as a model."""
+        from shardly import kinds, models
+
+        d = tmp_path / "junk"
+        d.mkdir()
+        monkeypatch.setattr(kinds, "kind_of_path", lambda p: kinds.DEFAULT_KIND)
+        assert models.model_facts(d) is None

@@ -98,3 +98,25 @@ def test_every_guarded_site_falls_back(
     monkeypatch.setenv(name, "bad")
     importlib.reload(config)
     assert getattr(config, attr) == default
+
+
+def test_a_zero_lamq_context_falls_back_to_the_default(
+    monkeypatch: pytest.MonkeyPatch, reloaded: None
+) -> None:
+    """`0` must not become the enforced window (C21).
+
+    `packed.context_window()` IS this value, and `omp._hard_ceiling` reads 0 as
+    "unknown, clamp nothing" — so a stray `0` did not disable the limit, it
+    removed the clamp and let `--context` write a window the packed server would
+    refuse every request past. Falling back to the default is the same treatment
+    an unusable value already gets.
+    """
+    monkeypatch.setenv("SHARDLY_LAMQ_CONTEXT", "0")
+    importlib.reload(config)
+    assert config.LAMQ_CONTEXT == 32768
+
+
+def test_a_real_lamq_context_is_honoured(monkeypatch: pytest.MonkeyPatch, reloaded: None) -> None:
+    monkeypatch.setenv("SHARDLY_LAMQ_CONTEXT", "16384")
+    importlib.reload(config)
+    assert config.LAMQ_CONTEXT == 16384

@@ -994,9 +994,7 @@ def list_rows() -> list[dict]:
                     "arch": "?",
                     "kind": "unknown",
                     "layers": 0,
-                    "gib": sum(f.stat().st_size for f in path.glob("*.safetensors")) / 2**30
-                    if list(path.glob("*.safetensors"))
-                    else 0.0,
+                    "gib": _weight_gib(path),
                 }
             )
         else:
@@ -1039,13 +1037,24 @@ def model_facts(path) -> ModelFacts | None:
 
     Returns None when the config cannot be read, so a caller can skip a broken
     directory instead of reporting invented facts.
+
+    A non-LLM pack (mflux image, LTX video, a TTS pack) has no `config.json` at
+    all, so this returned None and `list` showed it as `kind=unknown` even though
+    `kinds.kind_of_path` could name its runtime from its own artifacts. Those
+    packs are reported with their runtime as the arch and no layer count, which
+    is the truth: they are not transformer stacks and have nothing to shard.
     """
 
     path = Path(path)
     try:
         config = json.loads((path / "config.json").read_text())
     except (OSError, ValueError):
-        return None
+        from . import kinds as kinds_module
+
+        kind = kinds_module.kind_of_path(path)
+        if kind == kinds_module.DEFAULT_KIND:
+            return None
+        return ModelFacts(arch=f"{kind} pack", kind="dense", layers=0, gib=_weight_gib(path))
 
     # Deliberately the opposite preference to `config.model_type_of`, which takes
     # the wrapper type first because that is what selects the mlx-lm module.
@@ -1065,11 +1074,22 @@ def model_facts(path) -> ModelFacts | None:
         or 0
     )
     moe = any(key in config or key in text for key in _MOE_KEYS)
-    try:
-        gib = sum(f.stat().st_size for f in path.glob("*.safetensors")) / 2**30
-    except OSError:
-        gib = 0.0
-    return ModelFacts(arch=arch, kind="MoE" if moe else "dense", layers=layers, gib=gib)
+    return ModelFacts(
+        arch=arch, kind="MoE" if moe else "dense", layers=layers, gib=_weight_gib(path)
+    )
+
+
+def _weight_gib(path: Path) -> float:
+    """Total weight size under `path`, in GiB; 0 when it cannot be read.
+
+    Delegates to `pair.sum_weight_bytes`, which is the one walk in the codebase:
+    recursive (an mflux pack keeps its weights in `transformer/`, `text_encoder/`
+    and `vae/`, so a top-level glob reads a 9.4 GB pack as 0 B) and tolerant of a
+    single unreadable entry. A second copy here is how the two drift.
+    """
+    from .pair import sum_weight_bytes
+
+    return sum_weight_bytes(path) / 2**30
 
 
 def supports_sharding(path: str) -> tuple[bool, str]:
