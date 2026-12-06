@@ -422,6 +422,64 @@ def model_dir(name: str) -> Path:
     return MODELS / name
 
 
+def is_deletable(target: Path) -> bool:
+    """False for the models root itself, and for anything that resolves to it.
+
+    `model_dir` refuses a *name* that names the root, but a delete can arrive
+    with a path that never went through the join: `entry.path` is a string from
+    `registry.json`, and `prune_peer` is handed names from `removed.json` and
+    from the `sync prune` argument. One predicate, asked by every delete site,
+    gives "never delete the root" one definition.
+
+    Identity is established with `os.path.realpath(..., strict=True)`, never with
+    `Path.resolve()`: on a symlink loop `resolve()` raises `RuntimeError` on 3.12
+    but silently returns the loop path on 3.14, and `requires-python` is >=3.11.
+    `realpath(strict=True)` raises `OSError(errno 62)` on both, so any `OSError`
+    here means "identity unknown" and is refused.
+
+    The comparison itself is inode-based, not resolve-equality. APFS is
+    case-insensitive and `Path.resolve()` does not canonicalise case, so a
+    recorded `.../Models` has the root's `st_dev`/`st_ino` while `resolve() ==`
+    is **False** (measured: dev 16777232 / ino 97342143, equality False). A
+    delete of that spelling would rmtree the root. `os.stat` follows symlinks,
+    so a link to the root is caught by the same comparison.
+
+    The `FileNotFoundError` fallback compares NON-strict realpath, and that
+    asymmetry is deliberate -- do not "simplify" it to strict equality only.
+    Measured: `models/absent/..` has no tail, so strict raises, but non-strict
+    realpath collapses the `..` to `models` and the branch correctly refuses it.
+    A dangling symlink whose `..` escapes *before* the missing tail resolves
+    outside the root and returns True -- that path does not dereference to
+    anything, so `rmtree` on it is a no-op. The fallback never returns True for a
+    spelling whose non-strict realpath IS the root.
+    """
+    try:
+        os.path.realpath(target, strict=True)
+    except FileNotFoundError:
+        # Nothing at `target`; deleting nothing is harmless. Refuse only when
+        # the spelling still names the root (`models/missing/..`), which non-strict
+        # realpath collapses even though the tail does not exist.
+        return os.path.realpath(target) != os.path.realpath(MODELS)
+    except OSError:
+        # ELOOP from a symlink loop (and EACCES, and every other failure): the
+        # identity of what would be deleted is unknown, so fail closed.
+        return False
+    try:
+        root_stat = os.stat(MODELS)
+    except FileNotFoundError:
+        # No models root exists, so nothing can be it. Any real target is safe to
+        # delete; refusing here would make an external store undeletable on an
+        # install that has no `models/` directory yet.
+        return True
+    except OSError:
+        return False
+    try:
+        target_stat = os.stat(target)
+    except OSError:
+        return False
+    return (target_stat.st_dev, target_stat.st_ino) != (root_stat.st_dev, root_stat.st_ino)
+
+
 def weights_dir(target: object) -> Path:
     """A registry name or an already-absolute weights path, as a directory.
 

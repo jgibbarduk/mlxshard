@@ -29,7 +29,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from .config import CLUSTER_DEFAULT, model_dir
+from .config import CLUSTER_DEFAULT, is_deletable, model_dir
 from .registry import load_registry
 from .shell import PROBE_BUDGETS, Shell, int_field, log, run_shell_local, transport_answer
 from .store import read_json, update_json
@@ -284,11 +284,43 @@ def prune_peer(names: list[str], shell: Shell, *, dry_run: bool) -> int:
 
     done = 0
     for name in names:
+        # Validate BEFORE sending anything. `model_dir` raises for `'.'`, `'..'`
+        # and an absolute path, and deliberately maps the empty name to the models
+        # root (`sync` lists through it). Measured: `mlxshard sync prune ""`
+        # reaches here as `['']` and would send `rm -rf <peer models root>`.
+        # A refusal is reported per name and the loop continues, so one bad
+        # tombstone cannot abort the whole prune the way an uncaught ValueError
+        # did (`name='.'` used to raise straight out of this function).
+        try:
+            target = model_dir(name)
+        except (ValueError, RuntimeError) as exc:
+            log(f"{name!r}: refused: {exc}")
+            forget_removed(name)
+            continue
+        if not is_deletable(target):
+            log(f"{name!r}: refused: {target} is the models directory")
+            # The distinction is NAME-usability, not which check fired.
+            #
+            # An empty name is permanently unusable: the peer's keys are real
+            # directory basenames, so `""` can never name a copy, and a retained
+            # tombstone would be invisible residue (`model_dir("")` deliberately
+            # returns the root, so it arrives here rather than raising).
+            #
+            # Any OTHER name arriving here resolved to the root because of the
+            # LOCAL filesystem -- a self-symlink at `models/<name>`, which is
+            # repairable -- while the peer may genuinely still hold a real
+            # `models/<name>`. Forgetting would lose the only record of a copy
+            # that still needs pruning, and nothing re-creates it.
+            # `pending_prunes` re-offers the name once the local state is fixed.
+            if not name:
+                forget_removed(name)
+            continue
+
         if dry_run:
             log(f"{name}: would delete from peer")
             done += 1
             continue
-        res = shell.remote(f"rm -rf {shlex.quote(str(model_dir(name)))}", timeout=600)
+        res = shell.remote(f"rm -rf {shlex.quote(str(target))}", timeout=600)
         if res.returncode != 0:
             log(f"{name}: delete failed: {(res.stderr or '')[-200:]}")
             continue

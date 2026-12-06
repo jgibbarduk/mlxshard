@@ -30,6 +30,7 @@ from .config import (
     DEFAULT_MODEL_ID,
     PROVIDER,
     entry_path,
+    is_deletable,
     model_dir,
 )
 from .exits import FAIL as EXIT_FAIL, OK as EXIT_OK, USAGE as EXIT_USAGE
@@ -1343,6 +1344,12 @@ def cmd_rm(name: str) -> int:
     if paths is None:
         return EXIT_FAIL
     target, peer_target = paths
+    if not is_deletable(target):
+        # Before `drafter_for`: it iterates `resolved.parent`, so a target that is
+        # the models root turns a `*-drafter` lookup into a scan of the cluster
+        # root. `_rm_paths` already refused; this is the belt for a future caller.
+        log(f"refusing to delete {name!r}: {target} is the models directory")
+        return EXIT_FAIL
     # Resolve the drafter first: it is found through the model's manifest, which
     # this function is about to delete.
     from . import packed
@@ -1391,13 +1398,27 @@ def _delete_here(target: Path) -> int:
     asked for the bytes to go and a dangling link would still show in `list`.
     """
     if target.is_symlink():
+        # Both, not just the target: `target` is a link under the models tree and
+        # `real` is what `rmtree` actually walks. A link recorded as pointing at
+        # the models root passes a target-only check and deletes every model.
+        # `target` first, because `resolve()` on a loop raises on 3.12 and returns
+        # the loop path on 3.14; `is_deletable` fails closed on both.
+        if not is_deletable(target):
+            log(f"refusing to delete {target}: it resolves to the models directory")
+            return 0
         real = target.resolve()
+        if not is_deletable(real):
+            log(f"refusing to delete {target}: it resolves to the models directory")
+            return 0
         freed = _dir_bytes(real)
         shutil.rmtree(real)
         target.unlink()
         print(f"deleted symlinked weights at {real} ({human_size(freed)})")
         return freed
     if target.exists():
+        if not is_deletable(target):
+            log(f"refusing to delete {target}: it is the models directory")
+            return 0
         freed = _dir_bytes(target)
         shutil.rmtree(target)
         return freed
@@ -1413,6 +1434,14 @@ def _delete_on_peer(shell: Shell, target: Path) -> bool:
     place while `rm` printed "deleted" -- and `sync status` then said nothing was
     missing, because the peer's copy has no counterpart here to compare against.
     """
+    if not is_deletable(target):
+        # The peer runs `rm -rf` unguarded, and this side computed the path. The
+        # registry-derived target is a join of `entry.name`, but a mirrored
+        # registry can carry anything, so the refusal happens here too. False, not
+        # True: a tombstone for this name would be residue nothing can ever
+        # satisfy, and `_rm_paths` refuses such an entry before we get here.
+        log(f"refusing to delete {target} on the peer: it is the models directory")
+        return False
     peer = shell.remote(f"rm -rf {shlex.quote(str(target))}", timeout=120)
     if peer.returncode == 0 or not CLUSTER_DEFAULT.peer_configured:
         return False
@@ -1430,6 +1459,9 @@ def _delete_drafter(drafter: str) -> int:
     model alone would leave 179 MB that `list` never shows.
     """
     if not Path(drafter).is_dir():
+        return 0
+    if not is_deletable(Path(drafter)):
+        log(f"refusing to delete the drafter at {drafter}: it is the models directory")
         return 0
     try:
         freed = _dir_bytes(Path(drafter))
@@ -1464,6 +1496,12 @@ def _rm_paths(entry: ModelEntry) -> tuple[Path, Path] | None:
     local = _entry_dir(entry)
     if local is None:
         log(f"cannot resolve a weights directory for {entry.name!r}: not a usable model name")
+        return None
+    if not is_deletable(local):
+        # `entry.path` comes straight out of `registry.json` and never meets
+        # `model_dir`; a recorded models root is refused here, before any delete
+        # call, so the message names the entry rather than a generic rmtree error.
+        log(f"refusing to delete {entry.name!r}: {local} is the models directory")
         return None
     try:
         return local, model_dir(entry.name)
