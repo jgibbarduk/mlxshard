@@ -43,7 +43,7 @@ const docs = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>shardly — one MLX model on your Mac, or across two</title>
+    <title>shardly: one MLX model on your Mac, or across two</title>
     <meta
       name="description"
       content="shardly pulls MLX weights, proves the model can serve a coding agent, runs it behind an OpenAI-compatible endpoint, and points your editor at it. One Mac is a complete install; a second Mac is used only for models too large for one."
@@ -51,7 +51,7 @@ const docs = [
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="canonical" href="https://shardly.dev/" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="shardly — one MLX model on your Mac, or across two" />
+    <meta property="og:title" content="shardly: one MLX model on your Mac, or across two" />
     <meta
       property="og:description"
       content="Local model serving for coding agents on Apple Silicon. Pull, verify, serve, and point your agent at it."
@@ -94,7 +94,7 @@ const docs = [
           <h1>A model too big for one Mac is still <em>your</em> model.</h1>
           <p class="lede">
             <strong>shardly</strong> runs MLX models locally behind an OpenAI-compatible
-            endpoint, on one Mac or <strong>pipeline-sharded across two</strong> — and refuses to
+            endpoint, on one Mac or <strong>pipeline-sharded across two</strong>. It refuses to
             hand your coding agent a model it has not proven can serve one.
           </p>
 
@@ -187,10 +187,10 @@ generate: <span class="good">one token in reply</span></pre>
       <section>
         <div class="wrap">
           <p class="kicker">Two Macs, one model</p>
-          <h2>Sharding is for the models that do not fit, not the ones that do.</h2>
+          <h2>Sharding is for models that do not fit one Mac.</h2>
           <p class="section-lede">
             A 16.9 GB checkpoint does not load into a 16 GiB Mac. Sharded across a 24 GiB and a
-            16 GiB machine it runs — costing about a fifth of decode speed, because every token
+            16 GiB machine it runs, costing about a fifth of decode speed, because every token
             crosses the link, and gaining it back on prompt processing.
           </p>
           <div class="table-scroll">
@@ -247,7 +247,7 @@ generate: <span class="good">one token in reply</span></pre>
       <section>
         <div class="wrap">
           <p class="kicker">The honest part</p>
-          <h2>Context windows are a lie you can measure.</h2>
+          <h2>What the window actually holds.</h2>
           <p class="section-lede">
             A model advertising 262,000 tokens served 20,679 on this pair, because weights take most
             of the Metal working set and attention memory binds before the KV cache does.{' '}
@@ -257,15 +257,15 @@ generate: <span class="good">one token in reply</span></pre>
           <div class="grid3">
             <div class="card">
               <h3>Advertised</h3>
-              <p><code>262,144</code> tokens — what the checkpoint's config says.</p>
+              <p><code>262,144</code> tokens. What the checkpoint's config says.</p>
             </div>
             <div class="card">
               <h3>Served</h3>
-              <p><code>24,000</code> — 8-bit KV with small prefill steps, past the swap guard halved.</p>
+              <p><code>24,000</code>. 8-bit KV with small prefill steps, halved past the swap guard.</p>
             </div>
             <div class="card">
               <h3>Required</h3>
-              <p><code>~30,000</code> — an agent's tool schemas, before it reads your prompt.</p>
+              <p><code>~30,000</code>. An agent's tool schemas, before it reads your prompt.</p>
             </div>
           </div>
           <p style="color:var(--faint);font-size:13px;margin:16px 0 0">

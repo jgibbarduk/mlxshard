@@ -20,7 +20,7 @@ Start with `shardly doctor`. It exits `1` on a problem and names the check that 
 | requests never return | a rank is wedged | `shardly ps --check` names it, then `shardly serve` |
 | `404` on every request, server healthy | the prompt exceeded the window | see below |
 
-## The `404` that is not a routing problem
+## `404` on every request
 
 A verified pair, healthy by every probe, answers `404 generation thread died` to
 everything. The cause is a prompt larger than the served window: `mlx_lm.server` kills its

@@ -3,7 +3,7 @@ title: What shardly is
 description: A local MLX model server with verification gates, an OpenAI-compatible endpoint, and optional two-Mac pipeline sharding.
 template: splash
 hero:
-  tagline: One model on your Mac, or across two — proven to serve a coding agent before it is served at all.
+  tagline: Run one model on your Mac, or across two. Each one passes five gates before your agent can reach it.
   image:
     file: ../../../assets/mascot-square.png
     alt: A small otter holding a glowing processor
@@ -64,8 +64,9 @@ large to fit on one machine.
 
 </Steps>
 
-`use` refuses a model that has not passed `test`. That refusal is the whole point of the
-tool: a model that loads is not a model that serves.
+`use` refuses a model that has not passed `test`. A model can load and still fail:
+`/health` answers 200 on a sharded pair whose second rank has died, and only a
+completion reveals it.
 
 ## Where to go next
 
