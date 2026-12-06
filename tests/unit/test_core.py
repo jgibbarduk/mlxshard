@@ -348,6 +348,11 @@ def test_rank1_launches_only_after_rank0_listens(monkeypatch, tmp_path):
         def peer_kill(self, pattern="mlx_lm.server"):
             pass
 
+        def probe(self, kind, **params):
+            # `stop` asks the agent whether rank 1 is gone; answer "gone" so the
+            # subject (start ordering) is what this test exercises.
+            return {"running": False} if kind == "processes" else None
+
         def local(self, cmd, **kwargs):
             return None
 
@@ -381,6 +386,9 @@ def test_start_fails_clearly_when_rank0_never_listens(monkeypatch, tmp_path):
 
         def peer_kill(self, pattern="mlx_lm.server"):
             pass
+
+        def probe(self, kind, **params):
+            return {"running": False} if kind == "processes" else None
 
         def local(self, cmd, **kwargs):
             return None
@@ -528,6 +536,9 @@ class TestServingMode:
 
             def peer_kill(self, pattern="mlx_lm.server"):
                 pass
+
+            def probe(self, kind, **params):
+                return {"running": False} if kind == "processes" else None
 
             def local(self, cmd, **kwargs):
                 return None

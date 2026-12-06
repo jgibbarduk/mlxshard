@@ -130,6 +130,9 @@ class TestStartUsesTheContext:
             def peer_kill(self, pattern="mlx_lm.server"):
                 pass
 
+            def probe(self, kind, **params):
+                return {"running": False} if kind == "processes" else None
+
             def local(self, cmd, **kwargs):
                 return None
 
