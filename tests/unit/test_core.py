@@ -1876,16 +1876,29 @@ class TestSupervisorRepairsACollapsedPair:
             sup_obj.idle.in_flight = 1
         sup_obj._repair_if_collapsed()
 
-    def test_a_single_mac_pair_is_never_repaired_by_this_path(self, monkeypatch):
+    def test_a_wedged_single_mac_model_is_restarted(self, monkeypatch):
+        """A single-Mac model is repaired by the same path as a sharded pair.
+
+        This test replaces one that asserted the opposite ("a single mac pair is
+        never repaired by this path"), which pinned `_repair_if_collapsed`'s
+        `self._mode != "shard"` gate. That gate protected nothing: the safety
+        conditions the repair needs are mode-independent — `running()` keeps a
+        deliberately-stopped model stopped, `in_flight` keeps a busy one alive,
+        and `_pair_usable` probes generation. A frozen single-Mac model is just
+        as unservable as a frozen pair, and with the gate it stayed wedged until
+        something else happened to restart it.
+        """
         from mlxshard import supervisor as sup
 
+        rebuilt: list = []
         sup_obj = sup.Supervisor()
         sup_obj._mode = "single"
         monkeypatch.setattr(sup_obj, "running", lambda: True)
-        monkeypatch.setattr(
-            sup_obj, "_kill", lambda: pytest.fail("single-Mac has no rank 1 to repair")
-        )
+        monkeypatch.setattr(sup_obj, "_kill", lambda: rebuilt.append("kill"))
+        monkeypatch.setattr(sup_obj, "start", lambda: rebuilt.append("start") or True)
+        monkeypatch.setattr(sup, "_healthy_once", lambda port: False)
         sup_obj._repair_if_collapsed()
+        assert rebuilt == ["kill", "start"]
 
     def test_an_in_flight_request_is_not_a_collapse(self, monkeypatch):
         """A busy pair answers health slowly; restarting it would kill the turn."""
